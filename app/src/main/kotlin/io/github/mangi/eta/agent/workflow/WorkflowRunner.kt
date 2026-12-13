@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -22,6 +23,7 @@ import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.data.model.selectedOrFirstModel
 import io.github.mangi.eta.data.repository.ProviderRepository
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
+import io.github.mangi.eta.data.repository.SecretVaultRepository
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -31,8 +33,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 工作流执行器：按 Definition 顺序执行每一步，步骤间通过 `{{prev}}` / `{{stepN}}` 传递输出。
+ * 工作流执行器：按 Definition 顺序执行每一步，步骤间通过 `{{input}}` / `{{prev}}` / `{{stepN}}` 传递输出。
  *
+ * - `{{input}}` 由调用方通过 `userInput` 提供；`{{prev}}` / `{{stepN}}` / `{{input}}` 与
+ *   （仅 HTTP / SHELL 的）`{{secret:alias}}` 都在**同一次**正则替换中完成，且只扫描 `step.template`；
+ * - 替换值本身按数据插入、绝不再被扫描：上游模型输出 / HTTP 正文 / `userInput` 里的
+ *   `{{secret:alias}}` 字面量不会在后续 HTTP / SHELL 步骤被解密注入；
+ * - 仅 HTTP / SHELL 步骤解析 `{{secret:alias}}`，缺失别名会让该步直接失败；
+ * - 本次运行解析出的明文会在单步输出、异常、最终结果与错误信息中统一替换为 `***`；
  * - 每步开始/结束都会回调 [run] 的 `onStepProgress`（`result == null` 表示开始），UI 据此实时渲染；
  * - 任一步失败立即中断，返回 `success = false` 与已完成的步骤结果；
  * - 所有阻塞 IO（Shell / OkHttp）都在 [Dispatchers.IO] 上执行，回调仍回到调用方上下文。
@@ -51,11 +59,72 @@ internal object WorkflowRunner {
     /** SHELL 步骤被权限闸门拦下时的固定失败文案。 */
     private const val SHELL_BLOCKED_MESSAGE = "未开启终端工具权限，已阻止执行 SHELL 步骤"
 
+    /**
+     * 步骤模板占位符：`{{prev}}` / `{{stepN}}` / `{{input}}` / `{{secret:alias}}`。
+     *
+     * 四类占位符共用这一条正则，保证「渲染上游输出」与「解密密钥」在同一次 [Regex.replace]
+     * 中完成——替换进去的文本不会被再次扫描，从而杜绝上游输出 / 网页正文 / `userInput`
+     * 中的 `{{secret:alias}}` 字面量被后续 HTTP / SHELL 步骤二次注入。
+     * 别名保持模板里的原始大小写（[RegexOption.IGNORE_CASE] 只放宽关键字匹配）。
+     */
+    private val STEP_PLACEHOLDER = Regex(
+        pattern = """\{\{\s*(prev|step(\d+)|input|secret:([A-Za-z0-9_.-]+))\s*\}\}""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
     suspend fun run(
         context: Context,
         workflow: WorkflowDefinition,
+        userInput: String = "",
         allowShell: Boolean = true,
         onStepProgress: (Int, WorkflowStepRunResult?) -> Unit = { _, _ -> },
+    ): WorkflowRunResult = runInternal(
+        context = context,
+        workflow = workflow,
+        userInput = userInput,
+        allowShell = allowShell,
+        onStepProgress = onStepProgress,
+        dispatcher = defaultDispatcher,
+    )
+
+    /**
+     * 单测专用入口：注入 [WorkflowStepDispatcher]，避免真正发起 HTTP / Shell / 模型调用，
+     * 同时完整走一遍生产环境的模板渲染、密钥解析与全链路脱敏。
+     */
+    @VisibleForTesting
+    internal suspend fun runWithDispatcher(
+        context: Context,
+        workflow: WorkflowDefinition,
+        userInput: String = "",
+        allowShell: Boolean = true,
+        onStepProgress: (Int, WorkflowStepRunResult?) -> Unit = { _, _ -> },
+        dispatcher: WorkflowStepDispatcher,
+    ): WorkflowRunResult = runInternal(
+        context = context,
+        workflow = workflow,
+        userInput = userInput,
+        allowShell = allowShell,
+        onStepProgress = onStepProgress,
+        dispatcher = dispatcher,
+    )
+
+    private val defaultDispatcher = WorkflowStepDispatcher { context, workflow, step, rendered, allowShell ->
+        executeStep(
+            context = context,
+            workflow = workflow,
+            step = step,
+            rendered = rendered,
+            allowShell = allowShell,
+        )
+    }
+
+    private suspend fun runInternal(
+        context: Context,
+        workflow: WorkflowDefinition,
+        userInput: String,
+        allowShell: Boolean,
+        onStepProgress: (Int, WorkflowStepRunResult?) -> Unit,
+        dispatcher: WorkflowStepDispatcher,
     ): WorkflowRunResult = withContext(Dispatchers.IO) {
         if (workflow.steps.isEmpty()) {
             return@withContext WorkflowRunResult(
@@ -70,20 +139,52 @@ internal object WorkflowRunner {
         val appContext = context.applicationContext
         val stepOutputs = mutableListOf<String>()
         val stepResults = mutableListOf<WorkflowStepRunResult>()
+        // 本次运行实际解析出的明文秘钥：只用于脱敏，绝不写回模板、结果或 UI。
+        val resolvedSecrets = mutableListOf<String>()
 
         workflow.steps.forEachIndexed { index, step ->
             onStepProgress(index, null)
             val previous = stepOutputs.lastOrNull().orEmpty()
-            val rendered = renderWorkflowTemplate(step.template, previous, stepOutputs)
+            // 单次正则替换：只扫描 step.template，{{prev}} / {{stepN}} / {{input}} 的替换值
+            // 一律按数据插入、绝不再展开，避免上游输出里的 {{secret:alias}} 被二次解密注入。
+            val stepSecrets = mutableListOf<String>()
+            val missingAliases = LinkedHashSet<String>()
+            val rendered = renderStepTemplate(
+                context = appContext,
+                step = step,
+                prevOutput = previous,
+                stepOutputs = stepOutputs,
+                userInput = userInput,
+                resolvedValues = stepSecrets,
+                missingAliases = missingAliases,
+            )
             val startedAt = SystemClock.elapsedRealtime()
             val outcome = try {
-                executeStep(
-                    context = appContext,
-                    workflow = workflow,
-                    step = step,
-                    rendered = rendered,
-                    allowShell = allowShell,
-                )
+                if (missingAliases.isNotEmpty()) {
+                    WorkflowStepOutcome(
+                        success = false,
+                        output = "缺少秘钥别名：${missingAliases.joinToString("、")}；" +
+                            "请先在「密钥保险箱」中保存对应别名",
+                    )
+                } else {
+                    resolvedSecrets += stepSecrets
+                    if (stepSecrets.isNotEmpty()) {
+                        // 之前步骤的输出可能回显了本次才解析到的值：进入下一步前再统一脱敏一次。
+                        for (outputIndex in stepOutputs.indices) {
+                            stepOutputs[outputIndex] = SecretVaultRepository.redactValues(
+                                text = stepOutputs[outputIndex],
+                                secretValues = resolvedSecrets,
+                            )
+                        }
+                    }
+                    dispatcher.dispatch(
+                        context = appContext,
+                        workflow = workflow,
+                        step = step,
+                        rendered = rendered,
+                        allowShell = allowShell,
+                    )
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -92,35 +193,120 @@ internal object WorkflowRunner {
                     output = "步骤执行异常：${failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName}",
                 )
             }
+            val safeOutput = SecretVaultRepository.redactValues(
+                text = outcome.output,
+                secretValues = resolvedSecrets,
+            )
             val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
             val stepResult = WorkflowStepRunResult(
                 stepId = step.id,
                 title = step.title.ifBlank { step.type.defaultTitle() },
                 type = step.type,
                 success = outcome.success,
-                output = outcome.output.take(STEP_OUTPUT_MAX_CHARS),
+                output = safeOutput.take(STEP_OUTPUT_MAX_CHARS),
                 elapsedMs = elapsedMs,
             )
             stepResults += stepResult
             onStepProgress(index, stepResult)
 
             if (!outcome.success) {
-                return@withContext WorkflowRunResult(
-                    workflowId = workflow.id,
-                    success = false,
-                    stepResults = stepResults.toList(),
-                    finalOutput = stepOutputs.lastOrNull().orEmpty(),
-                    errorMessage = "第 ${index + 1} 步「${stepResult.title}」失败：${outcome.output.take(300)}",
+                return@withContext redactResult(
+                    result = WorkflowRunResult(
+                        workflowId = workflow.id,
+                        success = false,
+                        stepResults = stepResults.toList(),
+                        finalOutput = stepOutputs.lastOrNull().orEmpty(),
+                        errorMessage = "第 ${index + 1} 步「${stepResult.title}」失败：${safeOutput.take(300)}",
+                    ),
+                    secretValues = resolvedSecrets,
                 )
             }
-            stepOutputs += outcome.output
+            stepOutputs += safeOutput
         }
 
-        WorkflowRunResult(
-            workflowId = workflow.id,
-            success = true,
-            stepResults = stepResults.toList(),
-            finalOutput = stepOutputs.lastOrNull().orEmpty(),
+        redactResult(
+            result = WorkflowRunResult(
+                workflowId = workflow.id,
+                success = true,
+                stepResults = stepResults.toList(),
+                finalOutput = stepOutputs.lastOrNull().orEmpty(),
+            ),
+            secretValues = resolvedSecrets,
+        )
+    }
+
+    /**
+     * 单次正则替换渲染步骤模板。
+     *
+     * 只扫描 [step] 的 `template`：
+     * - `{{prev}}` → 上一步输出；`{{stepN}}` → 第 N 步输出；`{{input}}` → [userInput]；
+     *   三者一律按数据插入，替换结果不再参与匹配；
+     * - `{{secret:alias}}` 仅在 HTTP / SHELL 步骤解密，命中后把明文记入 [resolvedValues] 供脱敏；
+     *   别名不存在时记入 [missingAliases] 并保留原样；其余步骤类型保留字面量，不解析、不记录。
+     *
+     * 越界或无法识别的占位符保持原样，避免把用户模板悄悄改写成空串。
+     */
+    private fun renderStepTemplate(
+        context: Context,
+        step: WorkflowStep,
+        prevOutput: String,
+        stepOutputs: List<String>,
+        userInput: String,
+        resolvedValues: MutableList<String>,
+        missingAliases: MutableCollection<String>,
+    ): String {
+        val secretAllowed = step.type == WorkflowStepType.HTTP || step.type == WorkflowStepType.SHELL
+        return STEP_PLACEHOLDER.replace(step.template) { match ->
+            val token = match.groupValues[1]
+            when {
+                token.equals("prev", ignoreCase = true) -> prevOutput
+                token.equals("input", ignoreCase = true) -> userInput
+                match.groupValues[3].isNotEmpty() -> {
+                    // 别名字符集已由正则限定；读取失败（别名非法 / 密文不可解）按缺失处理。
+                    val alias = match.groupValues[3]
+                    if (!secretAllowed) {
+                        match.value
+                    } else {
+                        val secret = runCatching {
+                            SecretVaultRepository.getSecret(context, alias)
+                        }.getOrNull()
+                        if (secret == null) {
+                            missingAliases += alias
+                            match.value
+                        } else {
+                            resolvedValues += secret
+                            secret
+                        }
+                    }
+                }
+                else -> {
+                    val index = match.groupValues[2].toIntOrNull()
+                    if (index == null || index < 1) {
+                        match.value
+                    } else {
+                        stepOutputs.getOrNull(index - 1) ?: match.value
+                    }
+                }
+            }
+        }
+    }
+
+    /** 结果集兜底脱敏：后解析出的秘钥也要从早先步骤的输出与错误信息中抹掉。 */
+    private fun redactResult(
+        result: WorkflowRunResult,
+        secretValues: Collection<String>,
+    ): WorkflowRunResult {
+        if (secretValues.isEmpty()) return result
+        return result.copy(
+            stepResults = result.stepResults.map { step ->
+                step.copy(
+                    output = SecretVaultRepository.redactValues(step.output, secretValues),
+                )
+            },
+            finalOutput = SecretVaultRepository.redactValues(result.finalOutput, secretValues),
+            errorMessage = result.errorMessage?.let { message ->
+                SecretVaultRepository.redactValues(message, secretValues)
+            },
         )
     }
 
@@ -376,7 +562,29 @@ internal object WorkflowRunner {
     }
 }
 
-private data class WorkflowStepOutcome(
+/**
+ * 可替换的步骤执行后端：生产路径始终委托 [WorkflowRunner] 的真实执行器，
+ * 单测注入后可在不起网络 / 进程的前提下覆盖密钥注入与脱敏契约。
+ */
+internal class WorkflowStepDispatcher(
+    private val dispatchBlock: suspend (
+        context: Context,
+        workflow: WorkflowDefinition,
+        step: WorkflowStep,
+        rendered: String,
+        allowShell: Boolean,
+    ) -> WorkflowStepOutcome,
+) {
+    suspend fun dispatch(
+        context: Context,
+        workflow: WorkflowDefinition,
+        step: WorkflowStep,
+        rendered: String,
+        allowShell: Boolean,
+    ): WorkflowStepOutcome = dispatchBlock(context, workflow, step, rendered, allowShell)
+}
+
+internal data class WorkflowStepOutcome(
     val success: Boolean,
     val output: String,
 )
