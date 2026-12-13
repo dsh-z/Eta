@@ -5,6 +5,7 @@ import io.github.mangi.eta.data.datastore.SettingsDataStore
 import io.github.mangi.eta.data.model.AppearanceAccentColor
 import io.github.mangi.eta.data.model.AppearanceSettings
 import io.github.mangi.eta.data.model.AppearanceThemeMode
+import io.github.mangi.eta.data.model.AppearanceUiStyle
 import java.util.UUID
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -23,6 +24,7 @@ class AppearanceSettingsRepositoryTest {
         val providerId = "provider-${UUID.randomUUID()}"
         val modelId = "model-${UUID.randomUUID()}"
         val appearance = AppearanceSettings(
+            uiStyle = AppearanceUiStyle.IOS_LIQUID_GLASS,
             themeMode = AppearanceThemeMode.DARK,
             monetEnabled = true,
             accentColor = AppearanceAccentColor.TEAL,

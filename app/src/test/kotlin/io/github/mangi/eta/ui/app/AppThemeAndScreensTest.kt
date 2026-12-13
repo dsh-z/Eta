@@ -36,6 +36,9 @@ import io.github.mangi.eta.agent.overlay.AgentOverlayStatus
 import io.github.mangi.eta.agent.overlay.ui.AgentResultCard
 import io.github.mangi.eta.data.model.AppearanceSettings
 import io.github.mangi.eta.data.model.AppearanceThemeMode
+import io.github.mangi.eta.data.model.AppearanceUiStyle
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.ui.graphics.Color
 import io.github.mangi.eta.ui.screens.settings.AppearanceSettingsScreen
 import io.github.mangi.eta.ui.screens.settings.SettingsScreen
 import io.github.mangi.eta.ui.model.AgentMemoryUiState
@@ -171,6 +174,72 @@ class AppThemeAndScreensTest {
             assertEquals("edited-draft-1", latestDraft)
             assertEquals(baseDensity, pageDensity, 0.001f)
             assertEquals(baseDensity, activity.resources.displayMetrics.density, 0.001f)
+        } finally {
+            recomposer.cancel()
+            scope.cancel()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun switchingUiStyleToIosAppliesLiquidGlassPaletteWithoutRemounting() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup().visible()
+        val activity = controller.get()
+        val looper = shadowOf(Looper.getMainLooper())
+
+        var appearance by mutableStateOf(AppearanceSettings(themeMode = AppearanceThemeMode.LIGHT))
+        var primaryColor by mutableStateOf(Color.Unspecified)
+        var backgroundColor by mutableStateOf(Color.Unspecified)
+        var surfaceContainerColor by mutableStateOf(Color.Unspecified)
+        var mountCount = 0
+
+        val frameClock = BroadcastFrameClock()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + frameClock)
+        val recomposer = Recomposer(scope.coroutineContext)
+
+        fun settle() {
+            repeat(6) {
+                Snapshot.sendApplyNotifications()
+                looper.idleFor(Duration.ofMillis(16))
+                frameClock.sendFrame(SystemClock.uptimeMillis() * 1_000_000L)
+                forceLayoutTree(activity.window.decorView)
+                measureAndLayoutActivity(activity)
+                looper.idle()
+            }
+        }
+
+        try {
+            scope.launch { recomposer.runRecomposeAndApplyChanges() }
+            val view = ComposeView(activity)
+            view.setParentCompositionContext(recomposer)
+            view.setContent {
+                AgentAppTheme(appearance = appearance) {
+                    LaunchedEffect(Unit) { mountCount += 1 }
+                    primaryColor = MiuixTheme.colorScheme.primary
+                    backgroundColor = MiuixTheme.colorScheme.background
+                    surfaceContainerColor = MiuixTheme.colorScheme.surfaceContainer
+                    Box(Modifier.size(80.dp))
+                }
+            }
+            activity.setContentView(view)
+            settle()
+
+            assertEquals(1, mountCount)
+
+            appearance = appearance.copy(uiStyle = AppearanceUiStyle.IOS_LIQUID_GLASS)
+            settle()
+
+            assertEquals(1, mountCount)
+            assertEquals(Color(0xFF007AFF), primaryColor)
+            assertEquals(Color(0xFFF2F2F7), backgroundColor)
+            assertEquals(Color.White, surfaceContainerColor)
+
+            appearance = appearance.copy(themeMode = AppearanceThemeMode.DARK)
+            settle()
+
+            assertEquals(1, mountCount)
+            assertEquals(Color(0xFF0A84FF), primaryColor)
+            assertEquals(Color(0xFF1C1C1E), surfaceContainerColor)
         } finally {
             recomposer.cancel()
             scope.cancel()

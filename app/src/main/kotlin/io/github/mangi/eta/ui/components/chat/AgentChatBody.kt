@@ -109,7 +109,6 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.glassPress
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.ArrowDown
@@ -128,7 +127,9 @@ import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 import kotlin.math.exp
 import kotlin.math.min
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import io.github.mangi.eta.ui.components.CharacterAvatar
+import io.github.mangi.eta.ui.components.EtaGlassIconButton
 import io.github.mangi.eta.ui.components.LocalAgentBrowserSession
 import io.github.mangi.eta.ui.components.LocalRoleplayChat
 import io.github.mangi.eta.ui.components.captureGlassBackdrop
@@ -194,6 +195,12 @@ internal fun AgentChatBody(
     topInset: Dp = 0.dp,
     emptyContent: (@Composable (Modifier) -> Unit)? = null,
     inputPlaceholderOverride: String? = null,
+    onOpenModelArena: () -> Unit = {},
+    onNewConversation: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
+    conversationId: String? = null,
+    revealMessageId: String? = null,
+    onRevealMessageConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val visibleMessages = remember(messages, messageEdit?.targetMessageId, messageEdit?.preserveFollowingMessages) {
@@ -323,6 +330,12 @@ internal fun AgentChatBody(
             topInset = topInset,
             emptyContent = emptyContent,
             inputPlaceholderOverride = inputPlaceholderOverride,
+            onOpenModelArena = onOpenModelArena,
+            onNewConversation = onNewConversation,
+            onOpenContextInspector = onOpenContextInspector,
+            conversationId = conversationId,
+            revealMessageId = revealMessageId,
+            onRevealMessageConsumed = onRevealMessageConsumed,
             modifier = modifier,
         )
     }
@@ -386,6 +399,12 @@ private fun AgentChatScaffold(
     topInset: Dp,
     emptyContent: (@Composable (Modifier) -> Unit)? = null,
     inputPlaceholderOverride: String? = null,
+    onOpenModelArena: () -> Unit = {},
+    onNewConversation: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
+    conversationId: String? = null,
+    revealMessageId: String? = null,
+    onRevealMessageConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val chatBackdrop = rememberGlassBackdrop()
@@ -433,6 +452,10 @@ private fun AgentChatScaffold(
                 onRemoveFileReference = onRemoveFileReference,
                 onCancelMessageEdit = onCancelMessageEdit,
                 placeholderOverride = inputPlaceholderOverride,
+                onOpenModelArena = onOpenModelArena,
+                onNewConversation = onNewConversation,
+                onOpenContextInspector = onOpenContextInspector,
+                conversationId = conversationId,
             )
         },
     ) { innerPadding ->
@@ -481,6 +504,8 @@ private fun AgentChatScaffold(
                     historyLoadState = historyLoadState,
                     onLoadEarlierMessages = onLoadEarlierMessages,
                     onHistoryViewportChanged = onHistoryViewportChanged,
+                    revealMessageId = revealMessageId,
+                    onRevealMessageConsumed = onRevealMessageConsumed,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -516,6 +541,8 @@ internal fun AgentConversationMessages(
     historyLoadState: ConversationHistoryLoadState = ConversationHistoryLoadState.Idle,
     onLoadEarlierMessages: () -> Unit = {},
     onHistoryViewportChanged: (Boolean) -> Unit = {},
+    revealMessageId: String? = null,
+    onRevealMessageConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // 上一版条目只作复用比对，不参与组合观察。
@@ -560,6 +587,35 @@ internal fun AgentConversationMessages(
     }
     val earlierMessagesItemCount = if (hasEarlierMessages) 1 else 0
     val bottomItemIndex = timelineEntries.size + earlierMessagesItemCount
+    // 消息级搜索直达：先取消底部锚定再定位条目，避免跟底逻辑在同帧把视口拉回尾部。
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
+    var handledRevealMessageId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(revealMessageId, timelineEntries) {
+        val target = revealMessageId
+        if (target == null) {
+            handledRevealMessageId = null
+            return@LaunchedEffect
+        }
+        if (handledRevealMessageId == target) return@LaunchedEffect
+        val targetIndex = timelineEntries.indexOfFirst { entry ->
+            when (entry) {
+                is AgentTimelineEntry.Message -> entry.message.id == target
+                is AgentTimelineEntry.WorkProcess -> entry.messages.any { it.id == target }
+            }
+        }
+        // 消息尚未进入当前窗口时保持待直达状态，由上层继续补载更早消息。
+        if (targetIndex < 0) return@LaunchedEffect
+        handledRevealMessageId = target
+        onBottomAnchorChanged(false)
+        scrollState.animateScrollToItem(targetIndex + earlierMessagesItemCount)
+        highlightedMessageId = target
+    }
+    LaunchedEffect(highlightedMessageId) {
+        val target = highlightedMessageId ?: return@LaunchedEffect
+        delay(REVEAL_HIGHLIGHT_MS)
+        if (highlightedMessageId == target) highlightedMessageId = null
+        onRevealMessageConsumed()
+    }
     val isUserDragging by scrollState.interactionSource.collectIsDraggedAsState()
     val isAtBottom by remember(scrollState) {
         derivedStateOf { !scrollState.canScrollForward }
@@ -850,6 +906,7 @@ internal fun AgentConversationMessages(
                                 showBranchAction = !assistantOverlay && message.id in branchMessageIds,
                                 onBranchMessage = onBranchMessage,
                                 isEditing = message.id == editTargetMessageId,
+                                isHighlighted = message.id == highlightedMessageId,
                                 onEditMessage = onEditMessage,
                                 onDeleteMessage = onDeleteMessage,
                                 onRegenerateMessage = onRegenerateMessage,
@@ -917,7 +974,7 @@ internal fun AgentConversationMessages(
                     }
                 }
                 // 淡入淡出期间离屏层需通过 outsets 扩出阴影边界，避免 GlassShadows.Regular 被裁出方形四边。
-                GlassIconButton(
+                EtaGlassIconButton(
                     onClick = scrollToBottom,
                     backdrop = messagesBackdrop,
                     shadow = shadow,
@@ -1114,6 +1171,10 @@ internal fun AgentChatBottomBar(
     onRemoveFileReference: (String) -> Unit,
     onCancelMessageEdit: () -> Unit,
     placeholderOverride: String? = null,
+    conversationId: String? = null,
+    onOpenModelArena: () -> Unit = {},
+    onNewConversation: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
 ) {
     val surface = MiuixTheme.colorScheme.surface
     val bottomBarInsets = rememberFloatingBottomBarInsets(
@@ -1176,8 +1237,12 @@ internal fun AgentChatBottomBar(
                 onAttachFilePath = onAttachFilePath,
                 onRemoveFileReference = onRemoveFileReference,
                 onCancelMessageEdit = onCancelMessageEdit,
+                onOpenModelArena = onOpenModelArena,
+                onNewConversation = onNewConversation,
+                onOpenContextInspector = onOpenContextInspector,
                 glassBackdrop = glassBackdrop,
                 placeholderOverride = placeholderOverride,
+                conversationId = conversationId,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -1191,6 +1256,7 @@ private const val BOTTOM_FOLLOW_MIN_STEP_PX = 0.5f
 private const val BOTTOM_FOLLOW_SNAP_DISTANCE_PX = 0.75f
 private const val EXPAND_REANCHOR_SUPPRESS_MS = 350L
 private const val BOTTOM_SETTLE_TIMEOUT_MS = 600L
+private const val REVEAL_HIGHLIGHT_MS = 2_500L
 
 private class TimelineEntriesCache {
     var entries: List<AgentTimelineEntry> = emptyList()
@@ -1348,14 +1414,24 @@ private fun SuggestionCard(
     modifier: Modifier = Modifier,
 ) {
     val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    val isIos = isIosLiquidGlassSkin()
     val ink = MiuixTheme.colorScheme.onSurface.copy(alpha = 1f)
-    val fill = ink.copy(alpha = if (isDark) 0.055f else 0.028f)
-    val border = ink.copy(alpha = if (isDark) 0.10f else 0.065f)
+    val fill = if (isIos) {
+        MiuixTheme.colorScheme.surfaceContainer.copy(alpha = if (isDark) 0.92f else 0.96f)
+    } else {
+        ink.copy(alpha = if (isDark) 0.055f else 0.028f)
+    }
+    val border = if (isIos) {
+        if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.06f)
+    } else {
+        ink.copy(alpha = if (isDark) 0.10f else 0.065f)
+    }
+    val cardRadius = if (isIos) 18.dp else 15.dp
     val interactionSource = remember { MutableInteractionSource() }
     val shapeModifier = Modifier
         .glassPress(interactionSource)
-        .squircleSurface(color = fill, cornerRadius = 15.dp)
-        .squircleBorder(width = 0.5.dp, color = border, cornerRadius = 15.dp)
+        .squircleSurface(color = fill, cornerRadius = cardRadius)
+        .squircleBorder(width = 0.5.dp, color = border, cornerRadius = cardRadius)
         .clickable(
             interactionSource = interactionSource,
             indication = null,

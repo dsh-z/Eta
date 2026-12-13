@@ -43,6 +43,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.ui.platform.LocalContext
+import io.github.mangi.eta.data.repository.ContextSnippetsRepository
+import io.github.mangi.eta.data.repository.SlashCommandRepository
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -83,6 +86,9 @@ import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.repository.SpeechSettingsRepository
+import io.github.mangi.eta.ui.app.EtaSkinGlass
+import io.github.mangi.eta.ui.app.currentGlassStrength
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import io.github.mangi.eta.ui.markdown.EditorialLineHeightStyle
 import io.github.mangi.eta.ui.model.AgentContextUsageUi
 import io.github.mangi.eta.ui.model.PendingFileReferenceUi
@@ -106,10 +112,6 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.Send
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
-import top.yukonga.miuix.kmp.material.GlassDefaults
-import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
-import top.yukonga.miuix.kmp.material.GlassMaterials
-import top.yukonga.miuix.kmp.material.GlassShadows
 import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.squircle.squircleBorder
@@ -166,14 +168,29 @@ internal fun AgentChatInputBar(
     onAttachFilePath: (String) -> Unit,
     onRemoveFileReference: (String) -> Unit,
     onCancelMessageEdit: () -> Unit,
+    onOpenModelArena: () -> Unit = {},
+    onNewConversation: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
     glassBackdrop: Backdrop? = null,
     placeholderOverride: String? = null,
+    conversationId: String? = null,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     val hapticFeedback = LocalHapticFeedback.current
     val focusRequester = remember { FocusRequester() }
     val textFieldState = rememberTextFieldState(initialText = input)
+    val customSnippets by SlashCommandRepository.customSnippetsFlow.collectAsStateWithLifecycle()
+    val contextSnippets by ContextSnippetsRepository.snippetsFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { ContextSnippetsRepository.ensureLoaded(context) }
+    var showSnippetManager by remember { mutableStateOf(false) }
+    var showRagManager by remember { mutableStateOf(false) }
+    var showContextChipsManager by remember { mutableStateOf(false) }
+    val slashMatches = remember(textFieldState.text.toString(), customSnippets, isEditingMessage) {
+        if (isEditingMessage) emptyList()
+        else SlashCommandRepository.matchInput(textFieldState.text.toString(), customSnippets)
+    }
     val speechSettings by remember { SpeechSettingsRepository.settingsFlow() }.collectAsStateWithLifecycle(initialValue = null)
     val recognitionEnabled = speechSettings?.recognitionEnabled == true
     val dictation = rememberSpeechInput(
@@ -325,13 +342,56 @@ internal fun AgentChatInputBar(
             )
         }
 
-        val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-        val inputBg = if (!isDark && MiuixTheme.colorScheme.surfaceContainer == MiuixTheme.colorScheme.surface) {
-            Color(0xFFF5F6F8)
-        } else {
-            MiuixTheme.colorScheme.surfaceContainer
+        val executeSlashCommand: (io.github.mangi.eta.data.repository.SlashCommandItem) -> Unit = { item ->
+            textFieldState.setTextAndPlaceCursorAtEnd(item.promptBody)
+            focusRequester.requestFocus()
+            keyboard?.show()
         }
-        val defaultInputBorderColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.5f)
+
+        SlashCommandSuggestionOverlay(
+            visible = slashMatches.isNotEmpty(),
+            commands = slashMatches,
+            onManageSnippets = { showSnippetManager = true },
+            onSelectCommand = executeSlashCommand,
+        )
+
+        SlashSnippetManagerDialog(
+            show = showSnippetManager,
+            backdrop = glassBackdrop,
+            customSnippets = customSnippets,
+            onSnippetsChanged = { /* Flow 已同步刷新 */ },
+            onDismiss = { showSnippetManager = false },
+        )
+
+        LocalRagManagerDialog(
+            show = showRagManager,
+            context = context,
+            backdrop = glassBackdrop,
+            onDismiss = { showRagManager = false },
+            conversationId = conversationId,
+        )
+
+        ContextSnippetsManagerDialog(
+            show = showContextChipsManager,
+            context = context,
+            backdrop = glassBackdrop,
+            onDismiss = { showContextChipsManager = false },
+        )
+
+        val isDark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+        val isIos = isIosLiquidGlassSkin()
+        val glassStrength = currentGlassStrength()
+        val inputBg = when {
+            isIos && isDark -> Color(0xFF1C1C1E).copy(alpha = 0.94f)
+            isIos -> Color.White.copy(alpha = 0.94f)
+            !isDark && MiuixTheme.colorScheme.surfaceContainer == MiuixTheme.colorScheme.surface -> Color(0xFFF5F6F8)
+            else -> MiuixTheme.colorScheme.surfaceContainer
+        }
+        val defaultInputBorderColor = if (isIos) {
+            if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
+        } else {
+            MiuixTheme.colorScheme.outline.copy(alpha = 0.5f)
+        }
         val inputBorderColor by animateColorAsState(
             targetValue = when {
                 isHoldingSpeech && holdCancelling -> StatusError.copy(alpha = 0.45f)
@@ -346,7 +406,8 @@ internal fun AgentChatInputBar(
             animationSpec = tween(durationMillis = 160),
             label = "input_container_border_width",
         )
-        val inputShape = remember { GlassShape(24.dp) }
+        val inputCornerRadius = if (isIos) 28.dp else 24.dp
+        val inputShape = remember(inputCornerRadius) { GlassShape(inputCornerRadius) }
         var inputContainerTopPx by remember { mutableFloatStateOf(0f) }
         Box(
             modifier = Modifier
@@ -361,24 +422,20 @@ internal fun AgentChatInputBar(
                     .glassPanel(
                         backdrop = glassBackdrop,
                         shape = inputShape,
-                        style = GlassDefaults.style(isDark),
-                        material = GlassMaterials.puredThinGlass(isDark),
-                        stroke = GlassEdgeStrokes.forTheme(
-                            isDark = isDark,
-                            light = GlassEdgeStrokes.SmallLight,
-                            dark = GlassEdgeStrokes.SmallDark,
-                        ),
-                        shadow = GlassShadows.Regular,
+                        style = EtaSkinGlass.glassStyle(isDark, isIos, glassStrength),
+                        material = EtaSkinGlass.inputMaterial(isDark, isIos, glassStrength),
+                        stroke = EtaSkinGlass.edgeStroke(isDark, isIos, large = true, strength = glassStrength),
+                        shadow = EtaSkinGlass.shadow(isIos, floating = isIos),
                         shading = false,
                         fallback = Modifier
                             .squircleSurface(
                                 color = inputBg,
-                                cornerRadius = 24.dp,
+                                cornerRadius = inputCornerRadius,
                             )
                             .squircleBorder(
                                 width = inputBorderWidth,
                                 color = inputBorderColor,
-                                cornerRadius = 24.dp,
+                                cornerRadius = inputCornerRadius,
                             ),
                     )
                     .then(
@@ -483,7 +540,15 @@ internal fun AgentChatInputBar(
                                     inputContainerTopPx = inputContainerTopPx,
                                     onEffortChange = onReasoningEffortChange,
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
                             }
+
+                            val activeSnippetCount = contextSnippets.count { it.enabled }
+                            ContextSnippetCapsuleChip(
+                                activeCount = activeSnippetCount,
+                                enabled = !isStreaming,
+                                onClick = { showContextChipsManager = true },
+                            )
                         }
 
                         Spacer(modifier = Modifier.weight(1f))
@@ -510,13 +575,18 @@ internal fun AgentChatInputBar(
                         val showStreamingSend = isStreaming && !isCompacting && canSend
                         val submitCurrentDraft: (Boolean) -> Unit = { interrupt ->
                             if (canSend) {
-                                dictation.cancel()
-                                val submittedText = textFieldState.text.toString()
-                                textFieldState.clearText()
-                                if (interrupt) {
-                                    onInterruptAndSubmit(submittedText)
+                                val trimmed = textFieldState.text.toString().trim()
+                                if (trimmed == "/" && pendingImages.isEmpty() && pendingFileReferences.isEmpty()) {
+                                    // 仅输入斜杠时不误发空指令给模型。
                                 } else {
-                                    onSubmit(submittedText)
+                                    dictation.cancel()
+                                    val submittedText = textFieldState.text.toString()
+                                    textFieldState.clearText()
+                                    if (interrupt) {
+                                        onInterruptAndSubmit(submittedText)
+                                    } else {
+                                        onSubmit(submittedText)
+                                    }
                                 }
                             }
                         }
@@ -923,3 +993,38 @@ private fun PendingImageStrip(
 }
 
 private const val PendingImagesGroupKey = "pending_images_strip"
+
+@Composable
+private fun ContextSnippetCapsuleChip(
+    activeCount: Int,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val isDark = colors.surface.luminance() < 0.5f
+    val ink = colors.onSurface.copy(alpha = 1f)
+    val active = activeCount > 0
+    val contentColor = if (active) colors.primary else ink.copy(alpha = if (isDark) 0.58f else 0.54f)
+    val bgColor = if (active) colors.primary.copy(alpha = if (isDark) 0.18f else 0.10f) else ink.copy(alpha = if (isDark) 0.06f else 0.038f)
+    val borderColor = if (active) colors.primary.copy(alpha = if (isDark) 0.30f else 0.22f) else ink.copy(alpha = if (isDark) 0.10f else 0.065f)
+    val shape = RoundedCornerShape(999.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(bgColor)
+            .border(0.75.dp, borderColor, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (active) "片段·$activeCount" else "片段",
+            style = MiuixTheme.textStyles.footnote2.copy(
+                fontSize = 11.5.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = contentColor,
+            maxLines = 1,
+        )
+    }
+}

@@ -84,19 +84,31 @@ fun AgentAppTheme(
 
     MiuixTheme(controller = controller) {
         val baseColors = MiuixTheme.colorScheme
+        val baseTextStyles = MiuixTheme.textStyles
+        val isIosSkin = appearance.isIosLiquidGlass()
         val pureBlack = appearance.monetEnabled && appearance.pureBlackEnabled && isDark
-        val themedColors = remember(baseColors, pureBlack) {
-            if (pureBlack) {
-                baseColors.copy(
+        val themedColors = remember(baseColors, appearance, isDark, isIosSkin, pureBlack) {
+            when {
+                isIosSkin -> applyIosLiquidGlassColors(
+                    baseColors = baseColors,
+                    appearance = appearance,
+                    isDark = isDark,
+                )
+                pureBlack -> baseColors.copy(
                     background = Color.Black,
                     surface = Color.Black,
                 )
-            } else {
-                baseColors
+                else -> baseColors
             }
         }
+        val themedTextStyles = remember(baseTextStyles, isIosSkin) {
+            if (isIosSkin) applyIosLiquidGlassTextStyles(baseTextStyles) else baseTextStyles
+        }
 
-        MiuixTheme(colors = themedColors) {
+        MiuixTheme(
+            colors = themedColors,
+            textStyles = themedTextStyles,
+        ) {
             CompositionLocalProvider(
                 LocalContentColor provides themedColors.onBackground,
                 LocalAppearanceSettings provides appearance,

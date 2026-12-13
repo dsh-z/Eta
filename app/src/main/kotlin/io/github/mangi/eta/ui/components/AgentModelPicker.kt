@@ -64,7 +64,10 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
+import io.github.mangi.eta.ui.app.EtaSkinGlass
 import io.github.mangi.eta.ui.app.LocalGlassPageBackdrop
+import io.github.mangi.eta.ui.app.currentGlassStrength
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import io.github.mangi.eta.ui.model.AgentModelOptionUi
 import io.github.mangi.eta.ui.model.AgentModelPickerUiState
 import io.github.mangi.eta.ui.model.filterGroups
@@ -91,10 +94,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Ok
 import top.yukonga.miuix.kmp.icon.symbol.Router
 import top.yukonga.miuix.kmp.symbol.SymbolWeights
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
-import top.yukonga.miuix.kmp.material.GlassDefaults
-import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
-import top.yukonga.miuix.kmp.material.GlassMaterials
-import top.yukonga.miuix.kmp.material.GlassShadows
 import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.squircle.squircleSurface
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -266,25 +265,30 @@ internal fun AgentTopBarChatHeader(
             }
 
             else -> {
-                val pillShape = GlassShape(20.dp)
+                val isIos = isIosLiquidGlassSkin()
+                val glassStrength = currentGlassStrength()
+                val pillRadius = if (isIos) 22.dp else 20.dp
+                val pillShape = GlassShape(pillRadius)
                 val capsuleModifier = Modifier
                     .heightIn(min = 40.dp)
                     .glassPress(interactionSource, enabled = enabled)
                     .glassPanel(
                         backdrop = pageBackdrop,
                         shape = pillShape,
-                        style = GlassDefaults.style(isDark),
-                        material = GlassMaterials.puredThinGlass(isDark),
-                        stroke = GlassEdgeStrokes.forTheme(
-                            isDark = isDark,
-                            light = GlassEdgeStrokes.SmallLight,
-                            dark = GlassEdgeStrokes.SmallDark,
-                        ),
-                        shadow = GlassShadows.Float,
+                        style = EtaSkinGlass.glassStyle(isDark, isIos, glassStrength),
+                        material = EtaSkinGlass.capsuleMaterial(isDark, isIos, glassStrength),
+                        stroke = EtaSkinGlass.edgeStroke(isDark, isIos, strength = glassStrength),
+                        shadow = EtaSkinGlass.shadow(isIos, floating = true),
                         shading = false,
                         fallback = Modifier
                             .clip(CircleShape)
-                            .background(GlassTopAppBarDefaults.buttonFill()),
+                            .background(
+                                if (isIos) {
+                                    MiuixTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f)
+                                } else {
+                                    GlassTopAppBarDefaults.buttonFill()
+                                },
+                            ),
                     )
                     .padding(start = 13.dp, end = if (enabled) 10.dp else 14.dp, top = 8.dp, bottom = 8.dp)
                 Row(

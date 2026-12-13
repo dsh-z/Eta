@@ -15,7 +15,9 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -69,6 +71,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
 import io.github.mangi.eta.R
+import io.github.mangi.eta.ui.app.EtaSkinGlass
+import io.github.mangi.eta.ui.app.currentGlassStrength
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
+import io.github.mangi.eta.ui.components.EtaGlassIconButton
 import io.github.mangi.eta.ui.layout.rememberFloatingBottomBarInsets
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InputField
@@ -76,13 +82,14 @@ import top.yukonga.miuix.kmp.basic.SearchBar
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.glassPanel
 import top.yukonga.miuix.kmp.glass.glassPress
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Favorites
+import top.yukonga.miuix.kmp.icon.symbol.Folder
 import top.yukonga.miuix.kmp.icon.symbol.MoveFile
 import top.yukonga.miuix.kmp.icon.symbol.NewMessage
 import top.yukonga.miuix.kmp.icon.symbol.Search
@@ -320,7 +327,7 @@ private fun androidx.compose.foundation.layout.RowScope.PaneSelectionTopBarConte
         stringResource(R.string.conversation_select_title)
     }
 
-    GlassIconButton(
+    EtaGlassIconButton(
         onClick = onCancel,
         backdrop = backdrop,
         size = GlassTopAppBarDefaults.ButtonSize,
@@ -346,17 +353,11 @@ private fun androidx.compose.foundation.layout.RowScope.PaneSelectionTopBarConte
         modifier = Modifier
             .height(GlassTopAppBarDefaults.ButtonSize)
             .glassPress(toggleInteraction)
-            .glassPanel(
+            .panePillGlassPanel(
                 backdrop = activeBackdrop,
                 shape = toggleShape,
-                style = GlassDefaults.style(isDark),
-                material = GlassTopAppBarDefaults.buttonMaterial(),
-                stroke = GlassTopAppBarDefaults.buttonStroke(),
-                shadow = GlassShadows.Regular,
-                shading = false,
-                fallback = Modifier
-                    .clip(CircleShape)
-                    .background(fallbackBg),
+                isDark = isDark,
+                fallbackBg = fallbackBg,
             )
             .clip(CircleShape)
             .clickable(
@@ -385,7 +386,7 @@ private fun PaneNewChatButton(
 ) {
     val description = stringResource(R.string.action_new_conversation)
     val colors = MiuixTheme.colorScheme
-    GlassIconButton(
+    EtaGlassIconButton(
         onClick = onClick,
         backdrop = backdrop,
         size = GlassTopAppBarDefaults.ButtonSize,
@@ -417,6 +418,8 @@ internal fun ConversationPaneBottomDock(
     selectedCount: Int = 0,
     onBatchMove: () -> Unit = {},
     onBatchDelete: () -> Unit = {},
+    onBatchFavorite: () -> Unit = {},
+    onBatchArchive: () -> Unit = {},
 ) {
     // 仅在侧边栏实际展开且当前窗口持有焦点时避让 IME，防止弹窗或主聊天页键盘触发侧栏重排。
     val applyIme = isRevealed && !selectionMode && LocalWindowInfo.current.isWindowFocused
@@ -544,17 +547,11 @@ internal fun ConversationPaneBottomDock(
                                 textStyle = MiuixTheme.textStyles.body1.copy(fontSize = 15.sp),
                                 modifier = Modifier
                                     .height(ConversationPanelMetrics.BottomDockHeight)
-                                    .glassPanel(
+                                    .panePillGlassPanel(
                                         backdrop = activeBackdrop,
                                         shape = pillShape,
-                                        style = GlassDefaults.style(isDark),
-                                        material = GlassTopAppBarDefaults.buttonMaterial(),
-                                        stroke = GlassTopAppBarDefaults.buttonStroke(),
-                                        shadow = GlassShadows.Regular,
-                                        shading = false,
-                                        fallback = Modifier
-                                            .clip(CircleShape)
-                                            .background(fallbackBg),
+                                        isDark = isDark,
+                                        fallbackBg = fallbackBg,
                                     ),
                                 leadingIcon = {
                                     Icon(
@@ -600,7 +597,7 @@ internal fun ConversationPaneBottomDock(
                                     bottom = 16.dp,
                                 ),
                             ) {
-                                GlassIconButton(
+                                EtaGlassIconButton(
                                     onClick = { setSearchExpanded(false) },
                                     backdrop = activeBackdrop,
                                     size = ConversationPanelMetrics.DockButtonSize,
@@ -654,6 +651,8 @@ internal fun ConversationPaneBottomDock(
                             isDark = isDark,
                             onBatchMove = { if (selectionMode) onBatchMove() },
                             onBatchDelete = { if (selectionMode) onBatchDelete() },
+                            onBatchFavorite = { if (selectionMode) onBatchFavorite() },
+                            onBatchArchive = { if (selectionMode) onBatchArchive() },
                         )
                     }
                 }
@@ -671,6 +670,8 @@ private fun PaneSelectionBottomBar(
     isDark: Boolean,
     onBatchMove: () -> Unit,
     onBatchDelete: () -> Unit,
+    onBatchFavorite: () -> Unit,
+    onBatchArchive: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
     val enabled = selectedCount > 0
@@ -695,29 +696,55 @@ private fun PaneSelectionBottomBar(
         stringResource(R.string.action_delete)
     }
 
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding + 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PaneBatchCollectionButton(
+                label = "收藏",
+                symbol = MiuixIcons.Symbol.Favorites,
+                enabled = enabled,
+                contentColor = moveContentColor,
+                backdrop = backdrop,
+                pillShape = pillShape,
+                fallbackBg = fallbackBg,
+                isDark = isDark,
+                onClick = onBatchFavorite,
+            )
+            PaneBatchCollectionButton(
+                label = "归档",
+                symbol = MiuixIcons.Symbol.Folder,
+                enabled = enabled,
+                contentColor = moveContentColor,
+                backdrop = backdrop,
+                pillShape = pillShape,
+                fallbackBg = fallbackBg,
+                isDark = isDark,
+                onClick = onBatchArchive,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
         Row(
             modifier = Modifier
                 .weight(1f)
                 .height(ConversationPanelMetrics.BottomDockHeight)
                 .glassPress(moveInteraction, enabled = enabled)
-                .glassPanel(
+                .panePillGlassPanel(
                     backdrop = backdrop,
                     shape = pillShape,
-                    style = GlassDefaults.style(isDark),
-                    material = GlassTopAppBarDefaults.buttonMaterial(),
-                    stroke = GlassTopAppBarDefaults.buttonStroke(),
-                    shadow = GlassShadows.Regular,
-                    shading = false,
-                    fallback = Modifier
-                        .clip(CircleShape)
-                        .background(fallbackBg),
+                    isDark = isDark,
+                    fallbackBg = fallbackBg,
                 )
                 .clip(CircleShape)
                 .clickable(
@@ -751,17 +778,11 @@ private fun PaneSelectionBottomBar(
                 .weight(1f)
                 .height(ConversationPanelMetrics.BottomDockHeight)
                 .glassPress(deleteInteraction, enabled = enabled)
-                .glassPanel(
+                .panePillGlassPanel(
                     backdrop = backdrop,
                     shape = pillShape,
-                    style = GlassDefaults.style(isDark),
-                    material = GlassTopAppBarDefaults.buttonMaterial(),
-                    stroke = GlassTopAppBarDefaults.buttonStroke(),
-                    shadow = GlassShadows.Regular,
-                    shading = false,
-                    fallback = Modifier
-                        .clip(CircleShape)
-                        .background(fallbackBg),
+                    isDark = isDark,
+                    fallbackBg = fallbackBg,
                 )
                 .clip(CircleShape)
                 .background(deleteOverlay)
@@ -791,6 +812,59 @@ private fun PaneSelectionBottomBar(
                 maxLines = 1,
             )
         }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.PaneBatchCollectionButton(
+    label: String,
+    symbol: VariableSymbol,
+    enabled: Boolean,
+    contentColor: Color,
+    backdrop: Backdrop?,
+    pillShape: GlassShape,
+    fallbackBg: Color,
+    isDark: Boolean,
+    onClick: () -> Unit,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Row(
+        modifier = Modifier
+            .weight(1f)
+            .height(ConversationPanelMetrics.BottomDockHeight)
+            .glassPress(interaction, enabled = enabled)
+            .panePillGlassPanel(
+                backdrop = backdrop,
+                shape = pillShape,
+                isDark = isDark,
+                fallbackBg = fallbackBg,
+            )
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painter = rememberSymbolPainter(symbol),
+            contentDescription = null,
+            modifier = Modifier.size(19.dp),
+            tint = contentColor,
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.body1.copy(fontSize = 15.sp),
+            fontWeight = FontWeight.SemiBold,
+            color = contentColor,
+            maxLines = 1,
+        )
     }
 }
 
@@ -910,7 +984,7 @@ private fun PaneDockCircleButton(
     val badgeBorderColor = GlassTopAppBarDefaults.buttonFill()
 
     Box(modifier = Modifier.size(ConversationPanelMetrics.DockButtonSize)) {
-        GlassIconButton(
+        EtaGlassIconButton(
             onClick = { if (enabled) onClick() },
             backdrop = backdrop,
             size = ConversationPanelMetrics.DockButtonSize,
@@ -938,4 +1012,29 @@ private fun PaneDockCircleButton(
             )
         }
     }
+}
+
+@Composable
+private fun Modifier.panePillGlassPanel(
+    backdrop: Backdrop?,
+    shape: GlassShape,
+    isDark: Boolean,
+    fallbackBg: Color,
+): Modifier {
+    val isIos = isIosLiquidGlassSkin()
+    val strength = currentGlassStrength()
+    return glassPanel(
+        backdrop = backdrop,
+        shape = shape,
+        style = EtaSkinGlass.glassStyle(isDark, isIos, strength),
+        material = if (isIos) EtaSkinGlass.capsuleMaterial(isDark, true, strength) else GlassTopAppBarDefaults.buttonMaterial(),
+        stroke = if (isIos) EtaSkinGlass.edgeStroke(isDark, true, strength = strength) else GlassTopAppBarDefaults.buttonStroke(),
+        shadow = EtaSkinGlass.shadow(isIos, floating = isIos),
+        shading = false,
+        fallback = Modifier
+            .clip(CircleShape)
+            .background(
+                if (isIos) MiuixTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f) else fallbackBg,
+            ),
+    )
 }

@@ -15,11 +15,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.data.model.AppearanceAccentColor
+import io.github.mangi.eta.data.model.AppearanceBackdropPreset
+import io.github.mangi.eta.data.model.AppearanceGlassStrength
 import io.github.mangi.eta.data.model.AppearancePaletteStyle
 import io.github.mangi.eta.data.model.AppearanceSettings
 import io.github.mangi.eta.data.model.AppearanceThemeMode
+import io.github.mangi.eta.data.model.AppearanceUiStyle
 import io.github.mangi.eta.data.repository.AppearanceSettingsRepository
 import io.github.mangi.eta.ui.app.LocalAppearanceSettings
+import io.github.mangi.eta.ui.app.isIosLiquidGlass
 import io.github.mangi.eta.ui.components.ScaffoldPage
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import kotlinx.coroutines.launch
@@ -40,6 +44,25 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
         }
     }
 
+    val uiStyles = AppearanceUiStyle.entries
+    val uiStyleLabels = listOf(
+        stringResource(R.string.appearance_ui_style_default),
+        stringResource(R.string.appearance_ui_style_ios),
+    )
+    val backdropPresets = AppearanceBackdropPreset.entries
+    val backdropPresetLabels = listOf(
+        stringResource(R.string.appearance_backdrop_none),
+        stringResource(R.string.appearance_backdrop_aurora_blue),
+        stringResource(R.string.appearance_backdrop_sunset_glass),
+        stringResource(R.string.appearance_backdrop_emerald_mist),
+        stringResource(R.string.appearance_backdrop_lavender_silk),
+    )
+    val glassStrengths = AppearanceGlassStrength.entries
+    val glassStrengthLabels = listOf(
+        stringResource(R.string.appearance_glass_strength_subtle),
+        stringResource(R.string.appearance_glass_strength_balanced),
+        stringResource(R.string.appearance_glass_strength_crystal),
+    )
     val themeModes = AppearanceThemeMode.entries
     val themeModeLabels = listOf(
         stringResource(R.string.appearance_theme_system),
@@ -85,6 +108,70 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
                     .padding(bottom = 12.dp),
             ) {
                 GlassDropdownPreference(
+                    title = stringResource(R.string.appearance_ui_style),
+                    summary = if (appearance.isIosLiquidGlass()) {
+                        stringResource(R.string.appearance_ui_style_ios_summary)
+                    } else {
+                        null
+                    },
+                    items = uiStyleLabels,
+                    selectedIndex = appearance.uiStyle.ordinal,
+                    backdrop = backdrop,
+                    onSelectedIndexChange = { index ->
+                        uiStyles.getOrNull(index)?.let { style ->
+                            update { current -> current.copy(uiStyle = style) }
+                        }
+                    },
+                )
+                AnimatedVisibility(
+                    visible = appearance.isIosLiquidGlass(),
+                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                ) {
+                    Column {
+                        GlassDropdownPreference(
+                            title = stringResource(R.string.appearance_backdrop_preset),
+                            summary = stringResource(R.string.appearance_backdrop_preset_summary),
+                            items = backdropPresetLabels,
+                            selectedIndex = appearance.backdropPreset.ordinal,
+                            backdrop = backdrop,
+                            onSelectedIndexChange = { index ->
+                                backdropPresets.getOrNull(index)?.let { preset ->
+                                    update { current -> current.copy(backdropPreset = preset) }
+                                }
+                            },
+                        )
+                        GlassDropdownPreference(
+                            title = stringResource(R.string.appearance_glass_strength),
+                            summary = stringResource(R.string.appearance_glass_strength_summary),
+                            items = glassStrengthLabels,
+                            selectedIndex = appearance.glassStrength.ordinal,
+                            backdrop = backdrop,
+                            onSelectedIndexChange = { index ->
+                                glassStrengths.getOrNull(index)?.let { strength ->
+                                    update { current -> current.copy(glassStrength = strength) }
+                                }
+                            },
+                        )
+                        SwitchPreference(
+                            title = "液态玻璃折射高光",
+                            summary = "为卡片与悬浮控件叠加 iOS 26 风格边缘高光",
+                            checked = appearance.glassSpecularHighlightEnabled,
+                            onCheckedChange = { enabled ->
+                                update { current -> current.copy(glassSpecularHighlightEnabled = enabled) }
+                            },
+                        )
+                        SwitchPreference(
+                            title = "高刷列表节流降级",
+                            summary = "滑动时降低多层玻璃模糊与阴影开销，提升帧率与续航",
+                            checked = appearance.lowPowerGlassThrottleEnabled,
+                            onCheckedChange = { enabled ->
+                                update { current -> current.copy(lowPowerGlassThrottleEnabled = enabled) }
+                            },
+                        )
+                    }
+                }
+                GlassDropdownPreference(
                     title = stringResource(R.string.appearance_theme_mode),
                     items = themeModeLabels,
                     selectedIndex = appearance.themeMode.ordinal,
@@ -107,18 +194,24 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
                     enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                     exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
                 ) {
+                    GlassDropdownPreference(
+                        title = stringResource(R.string.appearance_palette_style),
+                        items = paletteLabels,
+                        selectedIndex = appearance.paletteStyle.ordinal,
+                        backdrop = backdrop,
+                        onSelectedIndexChange = { index ->
+                            paletteStyles.getOrNull(index)?.let { style ->
+                                update { current -> current.copy(paletteStyle = style) }
+                            }
+                        },
+                    )
+                }
+                AnimatedVisibility(
+                    visible = appearance.monetEnabled || appearance.isIosLiquidGlass(),
+                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                ) {
                     Column {
-                        GlassDropdownPreference(
-                            title = stringResource(R.string.appearance_palette_style),
-                            items = paletteLabels,
-                            selectedIndex = appearance.paletteStyle.ordinal,
-                            backdrop = backdrop,
-                            onSelectedIndexChange = { index ->
-                                paletteStyles.getOrNull(index)?.let { style ->
-                                    update { current -> current.copy(paletteStyle = style) }
-                                }
-                            },
-                        )
                         GlassDropdownPreference(
                             title = stringResource(R.string.appearance_accent_color),
                             items = accentLabels,
@@ -149,6 +242,14 @@ internal fun AppearanceSettingsScreen(onBack: () -> Unit) {
                     .padding(horizontal = 12.dp)
                     .padding(bottom = 12.dp),
             ) {
+                SwitchPreference(
+                    title = stringResource(R.string.appearance_extended_pane_shortcuts),
+                    summary = stringResource(R.string.appearance_extended_pane_shortcuts_summary),
+                    checked = appearance.showExtendedPaneShortcuts,
+                    onCheckedChange = { enabled ->
+                        update { current -> current.copy(showExtendedPaneShortcuts = enabled) }
+                    },
+                )
                 SwitchPreference(
                     title = stringResource(R.string.appearance_swipe_dismiss),
                     checked = appearance.swipeDismissEnabled,

@@ -57,15 +57,20 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +79,12 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.mangi.eta.R
+import io.github.mangi.eta.data.repository.ConversationCollectionTab
+import io.github.mangi.eta.data.repository.ConversationFavoriteArchiveRepository
+import io.github.mangi.eta.data.repository.ConversationSearchRepository
+import io.github.mangi.eta.data.repository.MessageSearchHit
+import io.github.mangi.eta.ui.app.LocalAppearanceSettings
+import io.github.mangi.eta.ui.app.LocalConversationMessageReveal
 import io.github.mangi.eta.ui.model.ConversationPaneUiState
 import io.github.mangi.eta.ui.model.ConversationSummaryUi
 import io.github.mangi.eta.ui.model.ProjectSummaryUi
@@ -95,11 +106,15 @@ import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.AddFolder
 import top.yukonga.miuix.kmp.icon.symbol.Bookmark
 import top.yukonga.miuix.kmp.icon.symbol.Computer
+import top.yukonga.miuix.kmp.icon.symbol.Contacts
 import top.yukonga.miuix.kmp.icon.symbol.Delete
 import top.yukonga.miuix.kmp.icon.symbol.Download
 import top.yukonga.miuix.kmp.icon.symbol.Edit
 import top.yukonga.miuix.kmp.icon.symbol.ExpandList
+import top.yukonga.miuix.kmp.icon.symbol.Favorites
+import top.yukonga.miuix.kmp.icon.symbol.FavoritesFill
 import top.yukonga.miuix.kmp.icon.symbol.Folder
+import top.yukonga.miuix.kmp.icon.symbol.FolderFill
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.MoveFile
 import top.yukonga.miuix.kmp.icon.symbol.MultiSelect
@@ -107,6 +122,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Processor
 import top.yukonga.miuix.kmp.icon.symbol.Remove2
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.icon.symbol.Waiting
+import top.yukonga.miuix.kmp.icon.symbol.Widget
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import io.github.mangi.eta.ui.components.rememberSymbolVector
@@ -123,6 +139,8 @@ import io.github.mangi.eta.ui.components.label
 import io.github.mangi.eta.ui.components.rememberGlassBackdrop
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
 
 @Stable
 private class PaneBarInsets {
@@ -164,25 +182,55 @@ internal fun ConversationPanePanel(
     onOpenPermissions: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // 兼容上层接口保留的跳转参数；角色、工具与 Skills 统一收口到设置页。
+    val showExtendedShortcuts = LocalAppearanceSettings.current.showExtendedPaneShortcuts
+    // 兼容上层接口保留的跳转参数。
     @Suppress("UNUSED_VARIABLE")
-    val unusedEntries = activeModelLabel to (onOpenCharacters to (onOpenTools to onOpenSkills))
+    val unusedEntries = activeModelLabel
     // state.conversations 已由 AgentAppState 按标题、预览与消息内容过滤。
     val query = state.searchQuery.trim()
     val isSearching = query.isNotBlank()
-    val pinnedConversations = remember(state.conversations) {
-        state.conversations.filter { it.isPinned }
+    val context = LocalContext.current
+    val collectionRevision by ConversationFavoriteArchiveRepository.revisionFlow.collectAsStateWithLifecycle()
+    val favoriteIds = remember(collectionRevision) {
+        ConversationFavoriteArchiveRepository.getFavoriteIds(context)
     }
-    val historyConversations = remember(state.conversations, isSearching) {
-        if (isSearching) {
-            state.conversations.filterNot { it.isPinned }
-        } else {
-            // 非搜索模式下，项目内对话直接收纳在对应可折叠项目文件夹下，历史对话只展示独立对话。
-            state.conversations.filter { !it.isPinned && it.projectId == null }
+    val archivedIds = remember(collectionRevision) {
+        ConversationFavoriteArchiveRepository.getArchivedIds(context)
+    }
+    var collectionTab by rememberSaveable { mutableStateOf(ConversationCollectionTab.ALL) }
+    val collectedConversations = remember(state.conversations, favoriteIds, archivedIds, collectionTab, isSearching) {
+        ConversationFavoriteArchiveRepository.filterByCollectionTab(
+            items = state.conversations,
+            tab = collectionTab,
+            isSearching = isSearching,
+            isFavorite = { conversation -> conversation.id in favoriteIds },
+            isArchived = { conversation -> conversation.id in archivedIds },
+        ).map { conversation ->
+            conversation.copy(
+                isFavorite = conversation.id in favoriteIds,
+                isArchived = conversation.id in archivedIds,
+            )
         }
     }
-    val conversationsByProjectId = remember(state.conversations) {
-        state.conversations
+    val favoriteCount = remember(state.conversations, favoriteIds) {
+        state.conversations.count { it.id in favoriteIds }
+    }
+    val archivedCount = remember(state.conversations, archivedIds) {
+        state.conversations.count { it.id in archivedIds }
+    }
+    val pinnedConversations = remember(collectedConversations) {
+        collectedConversations.filter { it.isPinned }
+    }
+    val historyConversations = remember(collectedConversations, isSearching) {
+        if (isSearching) {
+            collectedConversations.filterNot { it.isPinned }
+        } else {
+            // 非搜索模式下，项目内对话直接收纳在对应可折叠项目文件夹下，历史对话只展示独立对话。
+            collectedConversations.filter { !it.isPinned && it.projectId == null }
+        }
+    }
+    val conversationsByProjectId = remember(collectedConversations) {
+        collectedConversations
             .filter { it.projectId != null }
             .groupBy { requireNotNull(it.projectId) }
     }
@@ -294,6 +342,51 @@ internal fun ConversationPanePanel(
             onConversationsDelete(targets, exitSelectionMode)
         }
     }
+    // 批量收藏/归档采用「全选中即取消、否则全部置位」的语义，一次点击即可双向操作。
+    val requestBatchFavorite: () -> Unit = {
+        val targets = state.conversations.filter { it.id in selectedIds }
+        if (targets.isNotEmpty()) {
+            ConversationFavoriteArchiveRepository.setFavoriteBatch(
+                context = context,
+                ids = targets.map { it.id },
+                favorite = !targets.all { it.id in favoriteIds },
+            )
+            exitSelectionMode()
+        }
+    }
+    val requestBatchArchive: () -> Unit = {
+        val targets = state.conversations.filter { it.id in selectedIds }
+        if (targets.isNotEmpty()) {
+            ConversationFavoriteArchiveRepository.setArchivedBatch(
+                context = context,
+                ids = targets.map { it.id },
+                archived = !targets.all { it.id in archivedIds },
+            )
+            exitSelectionMode()
+        }
+    }
+    // 消息命中直达：Scaffold 参数固定，这里经 CompositionLocal 取到上层「选中会话并定位消息」的能力。
+    val messageReveal = LocalConversationMessageReveal.current
+    val selectAtMessage: (String, String) -> Unit = { conversationId, messageId ->
+        val callback = messageReveal?.onSelectMessage
+        if (callback != null) callback(conversationId, messageId) else onConversationSelected(conversationId)
+    }
+    val conversationTitles = remember(state.conversations) {
+        state.conversations.associate { conversation ->
+            conversation.id to conversation.title.ifBlank { conversation.preview }
+        }
+    }
+    var messageHits by remember { mutableStateOf<List<MessageSearchHit>>(emptyList()) }
+    LaunchedEffect(query, isSearching, conversationTitles) {
+        if (!isSearching) {
+            if (messageHits.isNotEmpty()) messageHits = emptyList()
+            return@LaunchedEffect
+        }
+        delay(SEARCH_HIT_DEBOUNCE_MS)
+        messageHits = runCatching {
+            ConversationSearchRepository.searchMessageHits(context, query, conversationTitles)
+        }.getOrDefault(emptyList())
+    }
     val selectionBackState = rememberNavigationEventState(NavigationEventInfo.None)
     NavigationBackHandler(
         state = selectionBackState,
@@ -349,12 +442,24 @@ internal fun ConversationPanePanel(
                             overscrollEffect = null,
                         ) {
                             if (!isSearching) {
+                                item(key = "pane_collection_tabs") {
+                                    ConversationCollectionTabBar(
+                                        activeTab = collectionTab,
+                                        favoriteCount = favoriteCount,
+                                        archivedCount = archivedCount,
+                                        onTabSelected = { collectionTab = it },
+                                    )
+                                }
                                 // 多选期间保留快捷入口占位并柔和降权，避免 LazyColumn 首项删插引发滚动锚点跳动。
                                 item(key = "pane_shortcuts") {
                                     PaneShortcutsSection(
                                         enabled = !selectionMode,
                                         selectionProgress = selectionProgressProvider,
+                                        showExtendedShortcuts = showExtendedShortcuts,
                                         onOpenModelProviders = onOpenModelProviders,
+                                        onOpenCharacters = onOpenCharacters,
+                                        onOpenTools = onOpenTools,
+                                        onOpenSkills = onOpenSkills,
                                         onOpenScheduledTasks = onOpenScheduledTasks,
                                     )
                                 }
@@ -399,6 +504,12 @@ internal fun ConversationPanePanel(
                                                 }
                                             },
                                             onTogglePin = { onConversationTogglePin(conversation) },
+                                            onToggleFavorite = {
+                                                ConversationFavoriteArchiveRepository.toggleFavorite(context, conversation.id)
+                                            },
+                                            onToggleArchive = {
+                                                ConversationFavoriteArchiveRepository.toggleArchived(context, conversation.id)
+                                            },
                                             onRename = { onConversationRename(conversation) },
                                             onMoveToProject = { onConversationMoveToProject(conversation) },
                                             onRemoveFromProject = { onConversationRemoveFromProject(conversation) },
@@ -541,6 +652,12 @@ internal fun ConversationPanePanel(
                                                                 }
                                                             },
                                                             onTogglePin = { onConversationTogglePin(conversation) },
+                                                            onToggleFavorite = {
+                                                                ConversationFavoriteArchiveRepository.toggleFavorite(context, conversation.id)
+                                                            },
+                                                            onToggleArchive = {
+                                                                ConversationFavoriteArchiveRepository.toggleArchived(context, conversation.id)
+                                                            },
                                                             onRename = { onConversationRename(conversation) },
                                                             onMoveToProject = { onConversationMoveToProject(conversation) },
                                                             onRemoveFromProject = { onConversationRemoveFromProject(conversation) },
@@ -614,6 +731,12 @@ internal fun ConversationPanePanel(
                                             }
                                         },
                                         onTogglePin = { onConversationTogglePin(conversation) },
+                                        onToggleFavorite = {
+                                            ConversationFavoriteArchiveRepository.toggleFavorite(context, conversation.id)
+                                        },
+                                        onToggleArchive = {
+                                            ConversationFavoriteArchiveRepository.toggleArchived(context, conversation.id)
+                                        },
                                         onRename = { onConversationRename(conversation) },
                                         onMoveToProject = { onConversationMoveToProject(conversation) },
                                         onRemoveFromProject = { onConversationRemoveFromProject(conversation) },
@@ -625,9 +748,36 @@ internal fun ConversationPanePanel(
                                         onDelete = { onConversationDelete(conversation) },
                                     )
                                 }
-                            } else if (pinnedConversations.isEmpty() && (isSearching || state.projects.isEmpty())) {
+                            } else if (
+                                messageHits.isEmpty() &&
+                                pinnedConversations.isEmpty() &&
+                                (isSearching || state.projects.isEmpty())
+                            ) {
                                 item(key = "pane_empty_conversations") {
                                     EmptyConversations(isSearching = isSearching)
+                                }
+                            }
+
+                            if (isSearching && messageHits.isNotEmpty()) {
+                                item(key = "section-message-hits") {
+                                    PaneSectionHeader(
+                                        label = "消息命中",
+                                        isFirstSection = false,
+                                        hasShortcutsAbove = false,
+                                        collapsible = false,
+                                        expanded = true,
+                                        onToggleExpand = {},
+                                    )
+                                }
+                                items(
+                                    items = messageHits,
+                                    key = { "message-hit-${it.messageId}" },
+                                ) { hit ->
+                                    MessageSearchHitRow(
+                                        hit = hit,
+                                        query = query,
+                                        onClick = { selectAtMessage(hit.conversationId, hit.messageId) },
+                                    )
                                 }
                             }
                         }
@@ -661,6 +811,8 @@ internal fun ConversationPanePanel(
                         selectedCount = selectedIds.size,
                         onBatchMove = requestBatchMove,
                         onBatchDelete = requestBatchDelete,
+                        onBatchFavorite = requestBatchFavorite,
+                        onBatchArchive = requestBatchArchive,
                     )
                 },
             ) { measurables, constraints ->
@@ -701,22 +853,53 @@ private data class PaneShortcutEntry(
 private fun PaneShortcutsSection(
     enabled: Boolean,
     selectionProgress: () -> Float,
+    showExtendedShortcuts: Boolean,
     onOpenModelProviders: () -> Unit,
+    onOpenCharacters: () -> Unit,
+    onOpenTools: () -> Unit,
+    onOpenSkills: () -> Unit,
     onOpenScheduledTasks: () -> Unit,
 ) {
     val colors = MiuixTheme.colorScheme
-    val entries = listOf(
-        PaneShortcutEntry(
-            icon = MiuixIcons.Symbol.Processor,
-            title = stringResource(R.string.conversation_dock_models),
-            onClick = onOpenModelProviders,
-        ),
-        PaneShortcutEntry(
-            icon = MiuixIcons.Symbol.Waiting,
-            title = stringResource(R.string.route_scheduled_tasks),
-            onClick = onOpenScheduledTasks,
-        ),
-    )
+    val entries = buildList {
+        add(
+            PaneShortcutEntry(
+                icon = MiuixIcons.Symbol.Processor,
+                title = stringResource(R.string.conversation_dock_models),
+                onClick = onOpenModelProviders,
+            ),
+        )
+        if (showExtendedShortcuts) {
+            add(
+                PaneShortcutEntry(
+                    icon = MiuixIcons.Symbol.Contacts,
+                    title = stringResource(R.string.conversation_dock_characters),
+                    onClick = onOpenCharacters,
+                ),
+            )
+            add(
+                PaneShortcutEntry(
+                    icon = MiuixIcons.Symbol.Widget,
+                    title = stringResource(R.string.route_tools),
+                    onClick = onOpenTools,
+                ),
+            )
+            add(
+                PaneShortcutEntry(
+                    icon = MiuixIcons.Symbol.Bookmark,
+                    title = stringResource(R.string.route_skills),
+                    onClick = onOpenSkills,
+                ),
+            )
+        }
+        add(
+            PaneShortcutEntry(
+                icon = MiuixIcons.Symbol.Waiting,
+                title = stringResource(R.string.route_scheduled_tasks),
+                onClick = onOpenScheduledTasks,
+            ),
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -1202,6 +1385,8 @@ private fun ConversationHistoryRow(
     backdrop: Backdrop?,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
+    onToggleFavorite: () -> Unit = {},
+    onToggleArchive: () -> Unit = {},
     onRename: () -> Unit,
     onMoveToProject: () -> Unit,
     onRemoveFromProject: () -> Unit,
@@ -1408,6 +1593,8 @@ private fun ConversationHistoryRow(
                 R.string.action_pin_conversation
             },
         )
+        val favoriteText = if (conversation.isFavorite) "取消收藏" else "收藏"
+        val archiveText = if (conversation.isArchived) "取消归档" else "归档"
         val renameText = stringResource(R.string.action_rename)
         val moveText = stringResource(R.string.project_move_action)
         val removeFromProjectText = stringResource(R.string.project_remove_action)
@@ -1422,6 +1609,34 @@ private fun ConversationHistoryRow(
                 onClick = {
                     showActionMenu = false
                     onTogglePin()
+                },
+            )
+            GlassPopupItem(
+                text = favoriteText,
+                icon = rememberSymbolVector(
+                    if (conversation.isFavorite) {
+                        MiuixIcons.Symbol.FavoritesFill
+                    } else {
+                        MiuixIcons.Symbol.Favorites
+                    },
+                ),
+                onClick = {
+                    showActionMenu = false
+                    onToggleFavorite()
+                },
+            )
+            GlassPopupItem(
+                text = archiveText,
+                icon = rememberSymbolVector(
+                    if (conversation.isArchived) {
+                        MiuixIcons.Symbol.FolderFill
+                    } else {
+                        MiuixIcons.Symbol.Folder
+                    },
+                ),
+                onClick = {
+                    showActionMenu = false
+                    onToggleArchive()
                 },
             )
             GlassPopupItem(
@@ -1570,3 +1785,127 @@ private fun EmptyConversations(isSearching: Boolean) {
         }
     }
 }
+
+/** 轻量胶囊筛选条：全部 / 收藏(N) / 归档(N)，仅非搜索态出现。 */
+@Composable
+private fun ConversationCollectionTabBar(
+    activeTab: ConversationCollectionTab,
+    favoriteCount: Int,
+    archivedCount: Int,
+    onTabSelected: (ConversationCollectionTab) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CollectionTabChip(
+            label = "全部",
+            active = activeTab == ConversationCollectionTab.ALL,
+            onClick = { onTabSelected(ConversationCollectionTab.ALL) },
+        )
+        CollectionTabChip(
+            label = "收藏($favoriteCount)",
+            active = activeTab == ConversationCollectionTab.FAVORITES,
+            onClick = { onTabSelected(ConversationCollectionTab.FAVORITES) },
+        )
+        CollectionTabChip(
+            label = "归档($archivedCount)",
+            active = activeTab == ConversationCollectionTab.ARCHIVED,
+            onClick = { onTabSelected(ConversationCollectionTab.ARCHIVED) },
+        )
+    }
+}
+
+@Composable
+private fun CollectionTabChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(CircleShape)
+            .background(
+                if (active) colors.primary.copy(alpha = 0.16f) else conversationPaneCardColor(),
+            )
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (active) colors.primary else colors.onSurfaceVariantSummary,
+            style = MiuixTheme.textStyles.footnote1.copy(fontSize = 12.sp),
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 消息级命中行：会话标题 + 关键词高亮的上下文摘录。 */
+@Composable
+private fun MessageSearchHitRow(
+    hit: MessageSearchHit,
+    query: String,
+    onClick: () -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = ConversationPanelMetrics.PaneHorizontalPadding)
+            .squircleSurface(
+                color = conversationPaneCardColor(),
+                cornerRadius = ConversationPanelMetrics.RowCornerRadius,
+            )
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(
+                horizontal = ConversationPanelMetrics.RowHorizontalPadding,
+                vertical = 8.dp,
+            ),
+    ) {
+        Text(
+            text = hit.conversationTitle.ifBlank { hit.conversationId },
+            color = colors.onSurface,
+            style = MiuixTheme.textStyles.body1.copy(fontSize = 14.sp),
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = highlightedSnippet(hit.snippet, query, colors.primary),
+            color = colors.onSurfaceVariantSummary,
+            style = MiuixTheme.textStyles.footnote1.copy(fontSize = 12.sp),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+    }
+}
+
+private fun highlightedSnippet(text: String, query: String, accent: Color): AnnotatedString {
+    val needle = query.trim()
+    if (needle.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        var index = 0
+        while (index < text.length) {
+            val found = text.indexOf(needle, index, ignoreCase = true)
+            if (found < 0) {
+                append(text.substring(index))
+                break
+            }
+            if (found > index) append(text.substring(index, found))
+            withStyle(SpanStyle(color = accent, fontWeight = FontWeight.SemiBold)) {
+                append(text.substring(found, found + needle.length))
+            }
+            index = found + needle.length
+        }
+    }
+}
+
+private const val SEARCH_HIT_DEBOUNCE_MS = 220L

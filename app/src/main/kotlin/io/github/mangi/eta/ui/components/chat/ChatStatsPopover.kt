@@ -426,7 +426,7 @@ internal fun ContextUsageStatsPopoverPopup(
                 onDismissRequest = onDismissRequest,
                 anchor = anchor,
                 backdrop = overlayBackdrop,
-                sizing = GlassPopupSizing(minWidth = 256.dp, maxWidth = 328.dp),
+                sizing = GlassPopupSizing(minWidth = 256.dp, maxWidth = 328.dp, maxHeight = 520.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 anchorContent = anchorContent,
