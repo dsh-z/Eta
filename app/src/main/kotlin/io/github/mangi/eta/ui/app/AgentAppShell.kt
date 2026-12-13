@@ -669,5 +669,6 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.DeepResearch -> "深度研究"
     is AppRoute.Workflows -> "可视化工作流"
     is AppRoute.AssistantMarketplace -> "助手市场"
+    is AppRoute.SecretVault -> "密钥保险箱"
     null -> stringResource(R.string.app_name)
 }

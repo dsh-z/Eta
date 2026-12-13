@@ -500,6 +500,11 @@ private fun SettingsPageContent(
                     summary = "编排多步任务并复用为固定流程",
                     onClick = onOpenWorkflows,
                 )
+                ArrowPreference(
+                    title = "密钥保险箱",
+                    summary = "管理本地 AES-GCM 加密秘钥（仅工作流 HTTP/SHELL 使用）",
+                    onClick = { onNavigate(AppRoute.SecretVault) },
+                )
             }
         }
 

@@ -93,6 +93,8 @@ import java.util.UUID
 internal fun ScheduledTaskEditorScreen(
     taskId: String? = null,
     presetId: String? = null,
+    initialName: String? = null,
+    initialPrompt: String? = null,
     onSaved: (String) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -107,12 +109,14 @@ internal fun ScheduledTaskEditorScreen(
     val primaryModelId by RuntimeConfigRepository.selectedModelIdFlow().collectAsStateWithLifecycle(initialValue = null)
 
     var loadedExisting by remember(taskId) { mutableStateOf<ScheduledTask?>(null) }
-    var initialized by remember(taskId, presetId) { mutableStateOf(false) }
+    var initialized by remember(taskId, presetId, initialName, initialPrompt) { mutableStateOf(false) }
 
     val presetDefaultName = preset?.let { stringResource(it.defaultNameRes) }.orEmpty()
     val presetPrompt = preset?.let { stringResource(it.promptRes) }.orEmpty()
-    val nameState = remember(taskId, presetId) { TextFieldState(presetDefaultName) }
-    val promptState = remember(taskId, presetId) { TextFieldState(presetPrompt) }
+    val defaultName = initialName?.takeIf { it.isNotBlank() } ?: presetDefaultName
+    val defaultPrompt = initialPrompt?.takeIf { it.isNotBlank() } ?: presetPrompt
+    val nameState = remember(taskId, presetId, initialName) { TextFieldState(defaultName) }
+    val promptState = remember(taskId, presetId, initialPrompt) { TextFieldState(defaultPrompt) }
     var triggerKind by remember { mutableStateOf(preset?.schedule?.kind ?: ScheduledTaskTriggerKind.DAILY) }
     var hour by remember { mutableIntStateOf(preset?.schedule?.hour ?: 9) }
     var minute by remember { mutableIntStateOf(preset?.schedule?.minute ?: 0) }

@@ -54,6 +54,7 @@ import io.github.mangi.eta.data.model.Project
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import io.github.mangi.eta.ui.screens.settings.AppearanceSettingsScreen
 import io.github.mangi.eta.ui.screens.arena.ModelArenaScreen
+import io.github.mangi.eta.ui.screens.settings.SecretVaultScreen
 import io.github.mangi.eta.ui.screens.settings.UsageDashboardScreen
 import io.github.mangi.eta.ui.IncomingShareRequest
 import io.github.mangi.eta.ui.screens.settings.SettingsScreen
@@ -1078,6 +1079,8 @@ fun AgentAppRoot(
                         ScheduledTaskEditorScreen(
                             taskId = route.taskId,
                             presetId = route.presetId,
+                            initialName = route.initialName,
+                            initialPrompt = route.initialPrompt,
                             onSaved = { savedId ->
                                 if (route.taskId.isNullOrBlank()) {
                                     navigator.replace(AppRoute.ScheduledTaskDetail(savedId))
@@ -1125,10 +1128,39 @@ fun AgentAppRoot(
                         )
                     }
                     entry<AppRoute.DeepResearch>(swipeDismiss = activeSwipeDismiss) {
-                        DeepResearchScreen(onBack = ::popRoute)
+                        DeepResearchScreen(
+                            onBack = ::popRoute,
+                            // 报告直接投递到主聊天：先入队发送，再退回会话首页让用户看到这一轮回复。
+                            onSendToChat = { text ->
+                                agentState.sendCurrentMessage(text)
+                                conversationPaneOpen = false
+                                navigator.popToHome()
+                            },
+                        )
                     }
                     entry<AppRoute.Workflows>(swipeDismiss = activeSwipeDismiss) {
-                        WorkflowsScreen(onBack = ::popRoute)
+                        WorkflowsScreen(
+                            onBack = ::popRoute,
+                            // 工作流试跑结果与深度研究同样落到主聊天，不在工作流页里另开对话。
+                            onSendToChat = { text ->
+                                agentState.sendCurrentMessage(text)
+                                conversationPaneOpen = false
+                                navigator.popToHome()
+                            },
+                            // 「复用为定时任务」：把工作流名与 workflow:<id> 提示词预填进创建页，仍走任务编辑器。
+                            onCreateScheduledTask = { name, prompt ->
+                                pushRoute(
+                                    AppRoute.ScheduledTaskEditor(
+                                        initialName = name,
+                                        initialPrompt = prompt,
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                    // 密钥保险箱只做本地 AES-GCM 秘钥管理，读写全部走 SecretVaultRepository。
+                    entry<AppRoute.SecretVault>(swipeDismiss = activeSwipeDismiss) {
+                        SecretVaultScreen(onBack = ::popRoute)
                     }
                     entry<AppRoute.AssistantMarketplace>(swipeDismiss = activeSwipeDismiss) {
                         AssistantMarketplaceScreen(

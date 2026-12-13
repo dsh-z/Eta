@@ -40,6 +40,8 @@ sealed interface AppRoute : NavKey {
     data class ScheduledTaskEditor(
         val taskId: String? = null,
         val presetId: String? = null,
+        val initialName: String? = null,
+        val initialPrompt: String? = null,
     ) : AppRoute
 
     @Serializable
@@ -149,6 +151,9 @@ sealed interface AppRoute : NavKey {
 
     @Serializable
     data object AssistantMarketplace : AppRoute
+
+    @Serializable
+    data object SecretVault : AppRoute
 }
 
 @Serializable
