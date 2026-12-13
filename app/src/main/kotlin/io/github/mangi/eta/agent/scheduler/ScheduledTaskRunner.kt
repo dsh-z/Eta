@@ -11,6 +11,8 @@ import io.github.mangi.eta.agent.runtime.AgentExecutionService
 import io.github.mangi.eta.agent.runtime.archive.AgentExternalArchivePayload
 import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeClient
 import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeWire
+import io.github.mangi.eta.agent.workflow.WorkflowRepository
+import io.github.mangi.eta.agent.workflow.WorkflowRunner
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.AppStrings
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 定时任务执行协调器。
@@ -297,6 +300,125 @@ internal object ScheduledTaskRunner {
         timeoutMs: Long,
         execution: ActiveExecution?,
     ) {
+        // 定时任务也可以直接触发工作流：提示词写 `workflow:<id>` 即可，无需任何 Room 迁移。
+        // 结果沿用本函数既有的通知与运行记录链路，失败时同样计入连续失败熔断。
+        val workflowPrompt = task.prompt.trim()
+        if (workflowPrompt.startsWith("workflow:", ignoreCase = true)) {
+            val workflowId = workflowPrompt.substring("workflow:".length).trim()
+            val workflow = workflowId.takeIf { it.isNotEmpty() }?.let { id ->
+                runCatching { WorkflowRepository.getWorkflow(context, id) }.getOrNull()
+            }
+            if (workflow == null) {
+                val message = if (workflowId.isEmpty()) {
+                    "定时任务提示词缺少工作流 ID，请写成 workflow:<id>"
+                } else {
+                    "未找到工作流「$workflowId」，请先在「工作流」页面创建或检查触发码"
+                }
+                val failedAt = System.currentTimeMillis()
+                val failedRun = ScheduledTaskRun(
+                    id = runId,
+                    taskId = task.id,
+                    triggerSource = triggerSource,
+                    scheduledForAt = scheduledForAt,
+                    startedAt = startedAt,
+                    finishedAt = failedAt,
+                    status = ScheduledTaskRunStatus.FAILED,
+                    summary = message,
+                    notified = false,
+                )
+                val commit = ScheduledTaskRepository.recordRunFinished(
+                    run = failedRun,
+                    advanceSchedule = advanceSchedule,
+                    nowMs = failedAt,
+                    context = context,
+                )
+                if (commit != null) {
+                    ScheduledTaskNotificationManager.notifyFailureOrAutoDisabled(
+                        context = context,
+                        task = commit.task,
+                        reason = commit.task.autoDisabledReason ?: message,
+                        autoDisabled = commit.autoDisabledNow,
+                    )
+                }
+                return
+            }
+
+            val workflowLabel = "工作流 / ${workflow.name.ifBlank { workflow.id }}"
+            ScheduledTaskRepository.recordRunStarted(
+                run = ScheduledTaskRun(
+                    id = runId,
+                    taskId = task.id,
+                    triggerSource = triggerSource,
+                    scheduledForAt = scheduledForAt,
+                    startedAt = startedAt,
+                    status = ScheduledTaskRunStatus.RUNNING,
+                    modelLabel = workflowLabel,
+                ),
+                context = context,
+            )
+            // 与 Runtime 路径一致：任务级硬超时仍然生效，超时按 TIMEOUT 记录。
+            // 工作流的 SHELL 步骤必须服从任务自身的终端权限：未勾选终端工具的任务不能借工作流越权执行命令。
+            val workflowResult = withTimeoutOrNull(timeoutMs) {
+                WorkflowRunner.run(
+                    context = context,
+                    workflow = workflow,
+                    allowShell = task.capabilities.terminalTools,
+                )
+            }
+            val finishedAt = System.currentTimeMillis()
+            val workflowSucceeded = workflowResult?.success == true
+            val summary = if (workflowResult == null) {
+                "工作流执行超时（${task.timeoutSeconds} 秒）"
+            } else if (!workflowResult.success) {
+                (workflowResult.errorMessage ?: "工作流执行失败").take(300)
+            } else {
+                workflowResult.finalOutput.take(300).ifBlank { "工作流执行完成（无输出）" }
+            }
+            val status = when {
+                workflowResult == null -> ScheduledTaskRunStatus.TIMEOUT
+                !workflowSucceeded -> ScheduledTaskRunStatus.FAILED
+                task.deliveryMode == ScheduledTaskDeliveryMode.SILENT -> ScheduledTaskRunStatus.NO_CHANGE
+                else -> ScheduledTaskRunStatus.DELIVERED
+            }
+            val finalRun = ScheduledTaskRun(
+                id = runId,
+                taskId = task.id,
+                triggerSource = triggerSource,
+                scheduledForAt = scheduledForAt,
+                startedAt = startedAt,
+                finishedAt = finishedAt,
+                status = status,
+                summary = summary.take(300),
+                notified = false,
+                modelLabel = workflowLabel,
+            )
+            val notified = if (workflowSucceeded && task.deliveryMode != ScheduledTaskDeliveryMode.SILENT) {
+                ScheduledTaskNotificationManager.notifyResult(
+                    context = context,
+                    task = task,
+                    run = finalRun,
+                    summaryText = summary,
+                )
+            } else {
+                false
+            }
+            val commit = ScheduledTaskRepository.recordRunFinished(
+                run = finalRun.copy(notified = notified),
+                advanceSchedule = advanceSchedule,
+                nowMs = finishedAt,
+                context = context,
+            )
+            if (commit != null && status.countsAsFailure) {
+                ScheduledTaskNotificationManager.notifyFailureOrAutoDisabled(
+                    context = context,
+                    task = commit.task,
+                    reason = commit.task.autoDisabledReason ?: summary,
+                    autoDisabled = commit.autoDisabledNow,
+                )
+            }
+            return
+        }
+
         val archiveKey = when (task.sessionMode) {
             ScheduledTaskSessionMode.DEDICATED ->
                 task.dedicatedConversationKey?.takeIf { it.isNotBlank() } ?: "task-${task.id}"

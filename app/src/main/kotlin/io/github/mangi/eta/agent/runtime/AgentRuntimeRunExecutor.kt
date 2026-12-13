@@ -9,6 +9,10 @@ import io.github.mangi.eta.agent.model.catalog.AgentConversationToolCatalog
 import io.github.mangi.eta.agent.tool.chat.ConversationHistoryTool
 import io.github.mangi.eta.data.db.EtaDatabase
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.data.repository.ContextSnippetsRepository
+import io.github.mangi.eta.data.repository.LocalRagRepository
+import io.github.mangi.eta.data.repository.ProviderLatencyAndFallbackRepository
+import kotlinx.coroutines.runBlocking
 import io.github.mangi.eta.agent.model.provider.AgentModelExecutionException
 import io.github.mangi.eta.agent.model.provider.AgentModelFailure
 import io.github.mangi.eta.agent.model.provider.AgentHttpClient
@@ -47,6 +51,7 @@ import io.github.mangi.eta.core.safeLogType
 import io.github.mangi.eta.data.repository.AgentMemoryRepository
 import io.github.mangi.eta.data.repository.ImageGenSettingsRepository
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
+import io.github.mangi.eta.ui.markdown.ETA_INLINE_UI_SYSTEM_PROMPT
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -448,51 +453,110 @@ internal class AgentRuntimeRunExecutor(
                     }
                 }
             }
-            val completedResponse = AgentModelClient.complete(
-                config = request.config,
-                sessionId = request.effectiveModelSessionId,
-                operationId = request.runId,
-                initialUserMessageId = uiPayload?.promptMessageId(request.runId) ?: "user-${request.runId}",
-                initialSupplementIndex = uiPayload?.lastSupplementIndex ?: 0,
-                roleplayContext = roleplayContext,
-                rewriteReply = request.operation == AgentRuntimeWire.OP_REWRITE_REPLY,
-                compactOnly = request.operation == AgentRuntimeWire.OP_COMPACT,
-                onContextSnapshot = { snapshot ->
-                    // 压缩会把历史里的记忆写入摘要掉，下一轮需要重新注入最新记忆。
-                    ConversationMemoryPins.forget(conversationId)
-                    val committed = snapshot.copy(operationId = request.runId)
-                    AgentRunCheckpointStore.saveContext(appContext, request.runId, committed)
-                    session.updateContext(committed)
+            val extraSystemContextText = listOfNotNull(
+                projectContext?.buildSystemGuidance()?.takeIf { it.isNotBlank() },
+                scheduledRunContext?.buildSystemGuidance()?.takeIf { it.isNotBlank() },
+                if (request.operation != AgentRuntimeWire.OP_COMPACT &&
+                    request.operation != AgentRuntimeWire.OP_REWRITE_REPLY
+                ) {
+                    runCatching {
+                        runBlocking {
+                            LocalRagRepository.formatContextInjection(
+                                LocalRagRepository.searchRelevantChunks(
+                                    appContext,
+                                    request.prompt,
+                                    currentConversationId = conversationId,
+                                ),
+                            )
+                        }
+                    }.getOrNull()
+                } else {
+                    null
                 },
-                onTranscript = { transcript ->
-                    AgentRunCheckpointStore.saveTranscript(appContext, request.runId, transcript)
-                    session.updateTranscript(transcript)
+                if (request.operation != AgentRuntimeWire.OP_COMPACT &&
+                    request.operation != AgentRuntimeWire.OP_REWRITE_REPLY
+                ) {
+                    runCatching {
+                        ContextSnippetsRepository.loadActiveInjectionText(appContext).takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                } else {
+                    null
                 },
-                capabilitiesProvider = { AgentToolCapabilities.capture(appContext) },
-                prompt = request.prompt,
-                assistantScreenContext = request.assistantScreenContext,
-                extraSystemContext = listOfNotNull(
-                    projectContext?.buildSystemGuidance()?.takeIf { it.isNotBlank() },
-                    scheduledRunContext?.buildSystemGuidance()?.takeIf { it.isNotBlank() },
-                ).joinToString("\n\n"),
-                toolFilter = scheduledToolFilter,
-                toolExecutor = runToolExecutor,
-                images = request.images,
-                history = request.history,
-                runController = runController,
-                skillContext = skillContext,
-                memoryContext = memoryContext,
-                additionalTools = runTools,
-                executionContext = executor.terminalExecutionContext,
-            ) { event ->
-                timing.accept(event)
-                acceptEvent(
-                    session,
-                    event,
-                    archivedEvents,
-                    entrySurfaceGuard,
-                    checkpointRecorder,
-                )
+                if (Prefs.isEnabled(Prefs.Keys.AGENT_INLINE_UI_ENABLED)) {
+                    ETA_INLINE_UI_SYSTEM_PROMPT
+                } else {
+                    null
+                },
+            ).joinToString("\n\n")
+
+            fun executeCompleteWithConfig(targetConfig: AgentModelClient.ModelConfig, onProgressEvent: (AgentEvent) -> Unit) =
+                AgentModelClient.complete(
+                    config = targetConfig,
+                    sessionId = request.effectiveModelSessionId,
+                    operationId = request.runId,
+                    initialUserMessageId = uiPayload?.promptMessageId(request.runId) ?: "user-${request.runId}",
+                    initialSupplementIndex = uiPayload?.lastSupplementIndex ?: 0,
+                    roleplayContext = roleplayContext,
+                    rewriteReply = request.operation == AgentRuntimeWire.OP_REWRITE_REPLY,
+                    compactOnly = request.operation == AgentRuntimeWire.OP_COMPACT,
+                    onContextSnapshot = { snapshot ->
+                        // 压缩会把历史里的记忆写入摘要掉，下一轮需要重新注入最新记忆。
+                        ConversationMemoryPins.forget(conversationId)
+                        val committed = snapshot.copy(operationId = request.runId)
+                        AgentRunCheckpointStore.saveContext(appContext, request.runId, committed)
+                        session.updateContext(committed)
+                    },
+                    onTranscript = { transcript ->
+                        AgentRunCheckpointStore.saveTranscript(appContext, request.runId, transcript)
+                        session.updateTranscript(transcript)
+                    },
+                    capabilitiesProvider = { AgentToolCapabilities.capture(appContext) },
+                    prompt = request.prompt,
+                    assistantScreenContext = request.assistantScreenContext,
+                    extraSystemContext = extraSystemContextText,
+                    toolFilter = scheduledToolFilter,
+                    toolExecutor = runToolExecutor,
+                    images = request.images,
+                    history = request.history,
+                    runController = runController,
+                    skillContext = skillContext,
+                    memoryContext = memoryContext,
+                    additionalTools = runTools,
+                    executionContext = executor.terminalExecutionContext,
+                ) { event ->
+                    timing.accept(event)
+                    onProgressEvent(event)
+                    acceptEvent(
+                        session,
+                        event,
+                        archivedEvents,
+                        entrySurfaceGuard,
+                        checkpointRecorder,
+                    )
+                }
+
+            var hasCommittedModelOutput = false
+            val completedResponse = try {
+                executeCompleteWithConfig(request.config) { event ->
+                    if (event is AgentEvent.AssistantBlockDelta || event is AgentEvent.ToolStarted || event is AgentEvent.HostedToolStarted) {
+                        hasCommittedModelOutput = true
+                    }
+                }
+            } catch (primaryFailure: Throwable) {
+                val canAutoFallback = request.operation == AgentRuntimeWire.OP_CHAT &&
+                    !hasCommittedModelOutput &&
+                    !runController.isCancelled &&
+                    ProviderLatencyAndFallbackRepository.isFallbackEligibleFailure(primaryFailure)
+                val fallbackResolved = if (canAutoFallback) {
+                    runBlocking { ProviderLatencyAndFallbackRepository.resolveFallbackConfig(appContext, request.config) }
+                } else null
+                if (fallbackResolved != null) {
+                    val (fallbackModel, fallbackConfig) = fallbackResolved
+                    AndroidAgentLogger.info("Auto fallback switched to model=${fallbackModel.displayName}")
+                    executeCompleteWithConfig(fallbackConfig) {}
+                } else {
+                    throw primaryFailure
+                }
             }
             response = completedResponse
             AgentRuntimeWire.RunResult(

@@ -1,0 +1,184 @@
+package io.github.mangi.eta.agent.workflow
+
+import android.content.Context
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+
+/**
+ * 工作流的轻量持久化：`SharedPreferences("eta_workflows_v1")` + kotlinx.serialization JSON。
+ *
+ * 刻意不建表、不动 Room schema：工作流只是「可执行配置」，与定时任务通过 `workflow:<id>`
+ * 提示词触发码解耦，避免升级时引入数据库迁移。
+ */
+internal object WorkflowRepository {
+    private const val PREFS_NAME = "eta_workflows_v1"
+    private const val KEY_WORKFLOWS = "workflows"
+    private const val KEY_SEEDED = "seeded_defaults"
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val workflowsSerializer = ListSerializer(WorkflowDefinition.serializer())
+    private val mutationLock = Any()
+
+    /** 读取全部工作流；首次且本地为空时自动预置开箱即用示例。 */
+    fun listWorkflows(context: Context): List<WorkflowDefinition> = synchronized(mutationLock) {
+        val prefs = preferences(context)
+        val stored = decode(prefs.getString(KEY_WORKFLOWS, null))
+        when {
+            stored.isNotEmpty() -> stored
+            prefs.getBoolean(KEY_SEEDED, false) -> emptyList()
+            else -> defaultWorkflows().also { seeded ->
+                prefs.edit()
+                    .putString(KEY_WORKFLOWS, encode(seeded))
+                    .putBoolean(KEY_SEEDED, true)
+                    .apply()
+            }
+        }
+    }
+
+    fun getWorkflow(context: Context, id: String): WorkflowDefinition? =
+        listWorkflows(context).firstOrNull { it.id == id }
+
+    /** 新建或按 id 覆盖；列表保持插入顺序，便于用户按创建顺序查看。 */
+    fun saveWorkflow(context: Context, workflow: WorkflowDefinition) {
+        val normalized = workflow.copy(
+            name = workflow.name.trim().ifBlank { "未命名工作流" },
+            steps = workflow.steps.map { step ->
+                step.copy(
+                    title = step.title.trim().ifBlank { step.type.defaultTitle() },
+                    timeoutSeconds = step.timeoutSeconds.coerceIn(1, 600),
+                )
+            },
+            updatedAt = System.currentTimeMillis(),
+        )
+        synchronized(mutationLock) {
+            val current = listWorkflows(context)
+            val next = if (current.any { it.id == normalized.id }) {
+                current.map { if (it.id == normalized.id) normalized else it }
+            } else {
+                current + normalized
+            }
+            persist(context, next)
+        }
+    }
+
+    fun deleteWorkflow(context: Context, id: String) {
+        synchronized(mutationLock) {
+            val next = listWorkflows(context).filterNot { it.id == id }
+            persist(context, next)
+        }
+    }
+
+    private fun persist(context: Context, workflows: List<WorkflowDefinition>) {
+        preferences(context).edit()
+            .putString(KEY_WORKFLOWS, encode(workflows))
+            .putBoolean(KEY_SEEDED, true)
+            .apply()
+    }
+
+    private fun preferences(context: Context) =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun decode(raw: String?): List<WorkflowDefinition> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { json.decodeFromString(workflowsSerializer, raw) }
+            .getOrDefault(emptyList())
+            .filter { it.id.isNotBlank() }
+    }
+
+    private fun encode(workflows: List<WorkflowDefinition>): String =
+        json.encodeToString(workflowsSerializer, workflows)
+
+    /** 三个开箱即用示例：模型+通知、终端+模型+通知、HTTP+模型摘要。 */
+    internal fun defaultWorkflows(): List<WorkflowDefinition> {
+        val now = System.currentTimeMillis()
+        return listOf(
+            WorkflowDefinition(
+                id = "wf-daily-brief",
+                name = "每日信息简报",
+                description = "用模型总结当天值得关注的动态，再推送一条系统通知。",
+                steps = listOf(
+                    WorkflowStep(
+                        id = "wf-daily-brief-step-1",
+                        type = WorkflowStepType.MODEL_PROMPT,
+                        title = "生成简报",
+                        template = "请用简洁中文总结今天值得关注的科技与 AI 行业动态，列 3 条，每条不超过 40 字。" +
+                            "只输出简报正文，不要解释你的过程。",
+                        timeoutSeconds = 120,
+                    ),
+                    WorkflowStep(
+                        id = "wf-daily-brief-step-2",
+                        type = WorkflowStepType.NOTIFY,
+                        title = "推送简报",
+                        template = "今日信息简报：\n{{prev}}",
+                        timeoutSeconds = 30,
+                    ),
+                ),
+                updatedAt = now,
+            ),
+            WorkflowDefinition(
+                id = "wf-storage-inspection",
+                name = "本机存储空间巡检",
+                description = "执行 df -h 读取存储快照，交给模型分析风险并推送结论。",
+                steps = listOf(
+                    WorkflowStep(
+                        id = "wf-storage-inspection-step-1",
+                        type = WorkflowStepType.SHELL,
+                        title = "读取存储快照",
+                        template = "df -h",
+                        timeoutSeconds = 30,
+                    ),
+                    WorkflowStep(
+                        id = "wf-storage-inspection-step-2",
+                        type = WorkflowStepType.MODEL_PROMPT,
+                        title = "分析空间风险",
+                        template = "下面是设备存储空间快照。请判断是否存在空间不足风险，" +
+                            "并给出 2~3 条可执行的清理建议，总字数控制在 200 字内：\n{{prev}}",
+                        timeoutSeconds = 120,
+                    ),
+                    WorkflowStep(
+                        id = "wf-storage-inspection-step-3",
+                        type = WorkflowStepType.NOTIFY,
+                        title = "推送巡检结论",
+                        template = "存储空间巡检：\n{{prev}}",
+                        timeoutSeconds = 30,
+                    ),
+                ),
+                updatedAt = now,
+            ),
+            WorkflowDefinition(
+                id = "wf-http-connectivity",
+                name = "网页/接口连通性检测",
+                description = "抓取一个网页或接口，再让模型用一句话概括可访问性与内容。",
+                steps = listOf(
+                    WorkflowStep(
+                        id = "wf-http-connectivity-step-1",
+                        type = WorkflowStepType.HTTP,
+                        title = "抓取目标页面",
+                        template = "GET https://www.example.com",
+                        timeoutSeconds = 30,
+                    ),
+                    WorkflowStep(
+                        id = "wf-http-connectivity-step-2",
+                        type = WorkflowStepType.MODEL_PROMPT,
+                        title = "生成连通性摘要",
+                        template = "下面是一次 HTTP 抓取结果（含状态码）。请判断目标是否可访问，" +
+                            "并用一句话概括页面内容或失败原因：\n{{prev}}",
+                        timeoutSeconds = 120,
+                    ),
+                ),
+                updatedAt = now,
+            ),
+        )
+    }
+}
+
+internal fun WorkflowStepType.defaultTitle(): String = when (this) {
+    WorkflowStepType.MODEL_PROMPT -> "模型提示词"
+    WorkflowStepType.SHELL -> "终端脚本"
+    WorkflowStepType.HTTP -> "HTTP 请求"
+    WorkflowStepType.NOTIFY -> "发送通知"
+    WorkflowStepType.DELAY -> "延时等待"
+}

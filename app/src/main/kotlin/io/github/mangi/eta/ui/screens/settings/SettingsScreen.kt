@@ -88,8 +88,14 @@ internal fun SettingsScreen(
     context: Context,
     onNavigate: (AppRoute) -> Unit,
     onBack: () -> Unit,
+    onOpenWorkflows: () -> Unit = {},
 ) {
-    SettingsPageContent(context = context, onNavigate = onNavigate, onBack = onBack)
+    SettingsPageContent(
+        context = context,
+        onNavigate = onNavigate,
+        onBack = onBack,
+        onOpenWorkflows = onOpenWorkflows,
+    )
 }
 
 @Composable
@@ -97,6 +103,7 @@ private fun SettingsPageContent(
     context: Context,
     onNavigate: (AppRoute) -> Unit,
     onBack: () -> Unit,
+    onOpenWorkflows: () -> Unit = {},
 ) {
     val coroutineScope = rememberCoroutineScope()
     val enhancementHistory = remember(context.applicationContext) { EnhancementSettingsHistory(context) }
@@ -432,6 +439,14 @@ private fun SettingsPageContent(
                     key = Prefs.Keys.AGENT_AUTO_COMPACTION_ENABLED,
                     history = enhancementHistory,
                 )
+                SwitchPref(
+                    context = context,
+                    prefs = agentPrefs,
+                    title = "对话内交互式组件（Inline UI）",
+                    summary = "允许助手在对话中输出可交互的按钮与表单",
+                    key = Prefs.Keys.AGENT_INLINE_UI_ENABLED,
+                    history = enhancementHistory,
+                )
                 ArrowPreference(
                     title = stringResource(R.string.conversation_title_settings_title),
                     summary = stringResource(R.string.settings_conversation_title_summary),
@@ -441,6 +456,11 @@ private fun SettingsPageContent(
                     title = stringResource(R.string.ui_memory_b55ff5),
                     summary = stringResource(R.string.settings_memory_summary),
                     onClick = { onNavigate(AppRoute.Memory) },
+                )
+                ArrowPreference(
+                    title = stringResource(R.string.usage_dashboard_title),
+                    summary = stringResource(R.string.settings_usage_dashboard_summary),
+                    onClick = { onNavigate(AppRoute.UsageDashboard) },
                 )
             }
         }
@@ -474,6 +494,11 @@ private fun SettingsPageContent(
                     title = stringResource(R.string.route_scheduled_tasks),
                     summary = stringResource(R.string.settings_scheduled_tasks_summary),
                     onClick = { onNavigate(AppRoute.ScheduledTasks) },
+                )
+                ArrowPreference(
+                    title = "可视化工作流",
+                    summary = "编排多步任务并复用为固定流程",
+                    onClick = onOpenWorkflows,
                 )
             }
         }

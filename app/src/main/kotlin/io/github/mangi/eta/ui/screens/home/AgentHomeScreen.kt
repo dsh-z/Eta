@@ -31,6 +31,9 @@ internal fun AgentHomeScreen(
     modelPickerState: AgentModelPickerUiState,
     conversationKey: String?,
     onAction: (AgentHomeAction) -> Unit,
+    currentConversationId: String? = conversationKey,
+    pendingRevealMessageId: String? = null,
+    onRevealMessageConsumed: () -> Unit = {},
     isLoadingConversation: Boolean = false,
     conversationLoadFailed: Boolean = false,
     historyLoadState: ConversationHistoryLoadState = ConversationHistoryLoadState.Idle,
@@ -39,6 +42,9 @@ internal fun AgentHomeScreen(
     topInset: Dp = 0.dp,
     emptyContent: (@Composable (Modifier) -> Unit)? = null,
     inputPlaceholderOverride: String? = null,
+    onOpenModelArena: () -> Unit = {},
+    onNewConversation: () -> Unit = {},
+    onOpenContextInspector: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     // key 内保持完整分支，避免提前返回遗留无法转换为 DEX 的编译器标记。
@@ -111,6 +117,12 @@ internal fun AgentHomeScreen(
                     isDrawerOpen = isDrawerOpen,
                     emptyContent = emptyContent,
                     inputPlaceholderOverride = inputPlaceholderOverride,
+                    onOpenModelArena = onOpenModelArena,
+                    onNewConversation = onNewConversation,
+                    onOpenContextInspector = onOpenContextInspector,
+                    conversationId = currentConversationId ?: conversationKey,
+                    revealMessageId = pendingRevealMessageId,
+                    onRevealMessageConsumed = onRevealMessageConsumed,
                     modifier = modifier,
                 )
             }

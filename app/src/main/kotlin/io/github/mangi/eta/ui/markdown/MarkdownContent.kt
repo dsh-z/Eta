@@ -203,7 +203,22 @@ private fun MarkdownBlockView(block: MarkdownBlock, scope: MarkdownRenderScope) 
             scope = scope,
             modifier = Modifier.semantics { heading() },
         )
-        is MarkdownCode -> MarkdownCodeBlock(block, scope)
+        is MarkdownCode -> {
+            // `eta-ui` 代码块在内容可完整解析时升级为交互卡片；流式未闭合或 JSON
+            // 损坏时 parseEtaUiSpec 返回 null，继续按普通代码块展示，不会闪崩。
+            val inlineUiSpec = remember(block.language, block.text.text) {
+                if (block.language.equals("eta-ui", ignoreCase = true)) {
+                    parseEtaUiSpec(block.text.text)
+                } else {
+                    null
+                }
+            }
+            if (inlineUiSpec != null) {
+                EtaUiCard(spec = inlineUiSpec, onAction = LocalOnInlineUiAction.current)
+            } else {
+                MarkdownCodeBlock(block, scope)
+            }
+        }
         is MarkdownMath -> MarkdownDisplayMathBlock(
             block = block,
             style = scope.style,
@@ -313,6 +328,12 @@ private fun MarkdownCodeBlock(block: MarkdownCode, scope: MarkdownRenderScope) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            val artifactSpec = remember(block.language, block.text.text) {
+                ArtifactPreviewEngine.detect(block.language, block.text.text)
+            }
+            if (artifactSpec != null) {
+                ArtifactPreviewButton(spec = artifactSpec)
+            }
             CopyButton(text = block.text.text, tint = style.secondaryColor)
         }
         Box(

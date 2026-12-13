@@ -37,6 +37,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Contacts
 import top.yukonga.miuix.kmp.icon.symbol.ErrorCorrection
 import top.yukonga.miuix.kmp.icon.symbol.Import
+import top.yukonga.miuix.kmp.icon.symbol.Store
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -48,6 +49,7 @@ internal fun CharacterLibraryScreen(
     store: CharacterLibraryStore,
     onNavigate: (AppRoute) -> Unit,
     onBack: () -> Unit,
+    onOpenMarketplace: () -> Unit = {},
 ) {
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) store.importCard(uri) { onNavigate(AppRoute.CharacterDetail(it)) }
@@ -82,6 +84,12 @@ internal fun CharacterLibraryScreen(
         title = libraryTitle,
         onBack = onBack,
         actions = {
+            TopBarActionButton(
+                icon = MiuixIcons.Symbol.Store,
+                contentDescription = "助手市场",
+                onClick = onOpenMarketplace,
+            )
+            Spacer(Modifier.width(8.dp))
             TopBarActionButton(
                 icon = MiuixIcons.Symbol.Import,
                 contentDescription = importCardDesc,

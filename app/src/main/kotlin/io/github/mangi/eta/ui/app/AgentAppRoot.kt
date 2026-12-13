@@ -53,9 +53,13 @@ import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.data.model.Project
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import io.github.mangi.eta.ui.screens.settings.AppearanceSettingsScreen
+import io.github.mangi.eta.ui.screens.arena.ModelArenaScreen
+import io.github.mangi.eta.ui.screens.settings.UsageDashboardScreen
 import io.github.mangi.eta.ui.IncomingShareRequest
 import io.github.mangi.eta.ui.screens.settings.SettingsScreen
 import io.github.mangi.eta.ui.components.ChatImagePreviewHost
+import io.github.mangi.eta.ui.components.chat.ConversationShareExportDialog
+import io.github.mangi.eta.ui.components.pane.ConversationContextInspectorPanel
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
@@ -83,6 +87,9 @@ import io.github.mangi.eta.ui.screens.characters.CharacterEditorScreen
 import io.github.mangi.eta.ui.screens.characters.CharacterLibraryScreen
 import io.github.mangi.eta.ui.screens.characters.CharacterMemoryScreen
 import io.github.mangi.eta.ui.screens.characters.CharacterPersonaScreen
+import io.github.mangi.eta.ui.screens.characters.AssistantMarketplaceScreen
+import io.github.mangi.eta.ui.screens.research.DeepResearchScreen
+import io.github.mangi.eta.ui.screens.workflow.WorkflowsScreen
 import io.github.mangi.eta.ui.screens.enhance.SystemEnhanceScreen
 import io.github.mangi.eta.ui.screens.home.AgentHomeScreen
 import io.github.mangi.eta.ui.screens.mcp.McpServerDetailScreen
@@ -151,7 +158,13 @@ fun AgentAppRoot(
     onSharedContentAccepted: () -> Unit = {},
     openSpeechSettings: Boolean = false,
     openTerminal: Boolean = false,
+    openQuickAsk: Boolean = false,
+    openUsageDashboard: Boolean = false,
+    openModelArena: Boolean = false,
     onTerminalOpened: () -> Unit = {},
+    onQuickAskOpened: () -> Unit = {},
+    onUsageDashboardOpened: () -> Unit = {},
+    onModelArenaOpened: () -> Unit = {},
     onSpeechSettingsOpened: () -> Unit = {},
     onAssistantConversationOpened: (Boolean) -> Unit = {},
 ) {
@@ -173,6 +186,7 @@ fun AgentAppRoot(
     }
     val navigator = remember(backStack) { AgentNavigator(backStack) }
     var navigationResetKey by rememberSaveable { mutableIntStateOf(0) }
+    var showShareExportDialog by remember { mutableStateOf(false) }
     val appViewModel = viewModel<AgentAppViewModel>()
     val agentState = appViewModel.state
     val skills = appViewModel.skills
@@ -203,6 +217,7 @@ fun AgentAppRoot(
     }
 
     var conversationPaneOpen by rememberSaveable { mutableStateOf(false) }
+    var isContextInspectorOpen by rememberSaveable { mutableStateOf(false) }
     var conversationRenameTarget by remember { mutableStateOf<ConversationSummaryUi?>(null) }
     var conversationDeleteTarget by remember { mutableStateOf<ConversationSummaryUi?>(null) }
     var conversationBatchDeleteTarget by remember { mutableStateOf<BatchConversationDeleteRequest?>(null) }
@@ -247,6 +262,32 @@ fun AgentAppRoot(
 
     LaunchedEffect(Unit) {
         RuntimeConfigRepository.ensureDefaults(EtaApp.serviceInstance)
+    }
+
+    LaunchedEffect(openQuickAsk) {
+        if (openQuickAsk) {
+            focusManager.clearFocus()
+            agentState.createConversation()
+            navigator.popToHome()
+            conversationPaneOpen = false
+            onQuickAskOpened()
+        }
+    }
+
+    LaunchedEffect(openUsageDashboard) {
+        if (openUsageDashboard) {
+            conversationPaneOpen = false
+            navigator.push(AppRoute.UsageDashboard)
+            onUsageDashboardOpened()
+        }
+    }
+
+    LaunchedEffect(openModelArena) {
+        if (openModelArena) {
+            conversationPaneOpen = false
+            navigator.push(AppRoute.ModelArena)
+            onModelArenaOpened()
+        }
     }
 
     LaunchedEffect(requestedArchivedConversation) {
@@ -357,13 +398,28 @@ fun AgentAppRoot(
             conversationPaneState = agentState.conversationPaneState,
             isConversationPaneOpen = conversationPaneOpen,
             onBack = { popRoute() },
-            onOpenConversationPane = { conversationPaneOpen = true },
+            onOpenConversationPane = {
+                isContextInspectorOpen = false
+                conversationPaneOpen = true
+            },
             onDismissConversationPane = { conversationPaneOpen = false },
             onSearchConversations = { query -> agentState.updateSearchQuery(query) },
             onNewConversation = { createConversation() },
             onOpenTerminal = { pushRoute(AppRoute.Terminal) },
             onOpenBrowser = { openConversationBrowser() },
+            onOpenModelArena = { pushRoute(AppRoute.ModelArena) },
+            onOpenDeepResearch = { pushRoute(AppRoute.DeepResearch) },
+            onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
             onSelectConversation = { conversationId -> selectConversation(conversationId) },
+            onSelectConversationAtMessage = { conversationId, messageId ->
+                focusManager.clearFocus()
+                agentState.selectConversationAtMessage(conversationId, messageId)
+                navigator.popToHome()
+                conversationPaneOpen = false
+            },
+            currentConversationId = agentState.conversationPaneState.selectedConversationId,
+            pendingRevealMessageId = agentState.pendingRevealMessageId,
+            onRevealMessageConsumed = { agentState.clearPendingRevealMessageId() },
             onConversationTogglePin = { conversation ->
                 agentState.toggleConversationPin(conversation.id)
             },
@@ -454,6 +510,38 @@ fun AgentAppRoot(
                         openAfterCreate = false,
                     )
                 }
+            },
+            isContextInspectorOpen = isHome && isContextInspectorOpen,
+            onOpenContextInspector = {
+                conversationPaneOpen = false
+                isContextInspectorOpen = true
+            },
+            onDismissContextInspector = { isContextInspectorOpen = false },
+            onOpenShareExport = if (isHome && agentState.homeState.messages.isNotEmpty()) {
+                { showShareExportDialog = true }
+            } else {
+                null
+            },
+            contextInspectorPanel = if (isHome) {
+                { panelWidth, isRevealed, onClose ->
+                    ConversationContextInspectorPanel(
+                        width = panelWidth,
+                        isRevealed = isRevealed,
+                        messages = agentState.homeState.messages,
+                        modelName = agentState.modelPickerState.selectedModel?.displayName.orEmpty(),
+                        contextWindowTokens = agentState.modelPickerState.selectedModel?.contextWindow,
+                        canCompact = agentState.homeState.canCompactContext,
+                        isCompacting = agentState.homeState.isCompacting,
+                        onCompactContext = { agentState.compactCurrentContext() },
+                        onOpenUsageDashboard = { pushRoute(AppRoute.UsageDashboard) },
+                        onOpenModelArena = { pushRoute(AppRoute.ModelArena) },
+                        onClose = onClose,
+                        conversationId = agentState.conversationPaneState.selectedConversationId,
+                        onSelectConversation = { id -> selectConversation(id) },
+                    )
+                }
+            } else {
+                null
             },
         ) { padding ->
             Box(
@@ -550,6 +638,9 @@ fun AgentAppRoot(
                                 modelPickerState = agentState.modelPickerState,
                                 isBranching = agentState.isBranchingCurrentConversation,
                                 conversationKey = agentState.conversationPaneState.selectedConversationId,
+                                currentConversationId = agentState.conversationPaneState.selectedConversationId,
+                                pendingRevealMessageId = agentState.pendingRevealMessageId,
+                                onRevealMessageConsumed = { agentState.clearPendingRevealMessageId() },
                                 topInset = shellPadding.calculateTopPadding(),
                                 onAction = handleChatAction,
                                 isLoadingConversation = agentState.isLoadingConversation,
@@ -575,6 +666,12 @@ fun AgentAppRoot(
                                 inputPlaceholderOverride = if (isBlankProjectDraft) {
                                     stringResource(R.string.project_hub_input_placeholder, activeProject.name)
                                 } else null,
+                                onOpenModelArena = { pushRoute(AppRoute.ModelArena) },
+                                onNewConversation = { createConversation(projectId = activeProject?.id) },
+                                onOpenContextInspector = {
+                                    conversationPaneOpen = false
+                                    isContextInspectorOpen = true
+                                },
                             )
                         }
                     }
@@ -656,7 +753,12 @@ fun AgentAppRoot(
                         LaunchedEffect(Unit) {
                             characterStore.loadLibrary()
                         }
-                        CharacterLibraryScreen(characterStore, { if (navigator.current() == AppRoute.Characters) pushRoute(it) }, ::popRoute)
+                        CharacterLibraryScreen(
+                            store = characterStore,
+                            onNavigate = { if (navigator.current() == AppRoute.Characters) pushRoute(it) },
+                            onBack = ::popRoute,
+                            onOpenMarketplace = { pushRoute(AppRoute.AssistantMarketplace) },
+                        )
                     }
                     entry<AppRoute.CharacterDetail>(swipeDismiss = activeSwipeDismiss) { route ->
                         LaunchedEffect(route.characterId) {
@@ -821,7 +923,8 @@ fun AgentAppRoot(
                         SettingsScreen(
                             context = context,
                             onNavigate = { route -> pushRoute(route) },
-                            onBack = ::popRoute
+                            onBack = ::popRoute,
+                            onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
                         )
                     }
                     entry<AppRoute.SpeechSettings>(swipeDismiss = activeSwipeDismiss) {
@@ -995,6 +1098,46 @@ fun AgentAppRoot(
                         ModelProviderDetailScreen(
                             newType = route.providerType,
                             onBack = ::popRoute
+                        )
+                    }
+                    entry<AppRoute.UsageDashboard>(swipeDismiss = activeSwipeDismiss) {
+                        UsageDashboardScreen(
+                            context = context,
+                            onBack = ::popRoute,
+                            onOpenConversation = { conversationId -> selectConversation(conversationId) },
+                        )
+                    }
+                    entry<AppRoute.ModelArena>(swipeDismiss = activeSwipeDismiss) {
+                        ModelArenaScreen(
+                            preferredModelId = agentState.homeState.modelId,
+                            onBack = ::popRoute,
+                            onAdoptReply = { modelLocalId, _, prompt, reasoning, answer, usage ->
+                                agentState.adoptArenaTurn(
+                                    modelLocalId = modelLocalId,
+                                    prompt = prompt,
+                                    reasoning = reasoning,
+                                    answer = answer,
+                                    usage = usage,
+                                )
+                                navigator.popToHome()
+                                conversationPaneOpen = false
+                            },
+                        )
+                    }
+                    entry<AppRoute.DeepResearch>(swipeDismiss = activeSwipeDismiss) {
+                        DeepResearchScreen(onBack = ::popRoute)
+                    }
+                    entry<AppRoute.Workflows>(swipeDismiss = activeSwipeDismiss) {
+                        WorkflowsScreen(onBack = ::popRoute)
+                    }
+                    entry<AppRoute.AssistantMarketplace>(swipeDismiss = activeSwipeDismiss) {
+                        AssistantMarketplaceScreen(
+                            onBack = ::popRoute,
+                            onStartCharacter = { binding, greeting ->
+                                agentState.startCharacterConversation(binding, greeting)
+                                conversationPaneOpen = false
+                                navigator.popToHome()
+                            },
                         )
                     }
             }
@@ -1340,12 +1483,20 @@ fun AgentAppRoot(
             onCancel = { projectDeleteTarget = null },
             onConfirm = {
                 retainedProjectDelete?.let { project ->
-                    agentState.deleteProject(project.id)
-                }
-                projectDeleteTarget = null
-            },
-        )
+                agentState.deleteProject(project.id)
+            }
+            projectDeleteTarget = null
+        },
+    )
     }
+
+    ConversationShareExportDialog(
+        visible = showShareExportDialog,
+        title = agentState.currentConversationTitle.orEmpty(),
+        modelName = agentState.modelPickerState.selectedModel?.displayName.orEmpty(),
+        messages = agentState.homeState.messages,
+        onDismiss = { showShareExportDialog = false },
+    )
 }
 
 private val CorePermissionAttentionIds = setOf(

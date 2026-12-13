@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
@@ -83,11 +84,14 @@ import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.imagegen.ImageGenToolCatalog
 import io.github.mangi.eta.agent.model.AgentFileReferencePromptCodec
 import io.github.mangi.eta.agent.overlay.toolDisplayName
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import io.github.mangi.eta.ui.markdown.EditorialLineHeightStyle
+import io.github.mangi.eta.ui.markdown.LocalOnInlineUiAction
 import io.github.mangi.eta.ui.markdown.MarkdownTone
 import io.github.mangi.eta.ui.markdown.StaticMarkdown
 import io.github.mangi.eta.ui.markdown.StreamingMarkdown
 import io.github.mangi.eta.ui.markdown.StreamingMarkdownState
+import io.github.mangi.eta.ui.markdown.WorkspaceArtifactPreviewRow
 import io.github.mangi.eta.ui.markdown.THINKING_LINE_HEIGHT_SP
 import io.github.mangi.eta.ui.model.AgentChatMessageUi
 import io.github.mangi.eta.ui.model.AgentMessageUi
@@ -277,6 +281,7 @@ internal fun ChatMessageItem(
     showBranchAction: Boolean = false,
     messageActionsEnabled: Boolean = true,
     isEditing: Boolean = false,
+    isHighlighted: Boolean = false,
     onEditMessage: (String) -> Unit = {},
     onDeleteMessage: (String) -> Unit = {},
     onRegenerateMessage: (String) -> Unit = {},
@@ -284,15 +289,25 @@ internal fun ChatMessageItem(
     onSelectReplyCandidate: (String, Int) -> Unit = { _, _ -> },
     onEditGeneratedImage: ((String) -> Unit)? = null,
 ) {
+    // 消息级搜索直达：短时高亮整条消息，位置与编辑态外框保持一致但不参与排版测量。
+    val itemModifier = if (isHighlighted) {
+        val accent = MiuixTheme.colorScheme.primary
+        modifier
+            .background(accent.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+    } else {
+        modifier
+    }
     when (message) {
         is UserMessageUi -> UserMessageBubble(
             message = message,
             assistantOverlay = assistantOverlay,
             actionsEnabled = messageActionsEnabled,
             isEditing = isEditing,
+            isHighlighted = isHighlighted,
             onEdit = { onEditMessage(message.id) },
             onDelete = { onDeleteMessage(message.id) },
-            modifier = modifier,
+            modifier = itemModifier,
         )
         is AgentMessageUi -> AgentMessageBlock(
             message = message,
@@ -308,10 +323,11 @@ internal fun ChatMessageItem(
             onRegenerate = { onRegenerateMessage(message.id) },
             onEdit = { onEditMessage(message.id) },
             onSelectCandidate = { onSelectReplyCandidate(message.id, it) },
-            modifier = modifier,
+            onSuggestionClick = onSuggestionClick,
+            modifier = itemModifier,
         )
         is SystemNoticeMessageUi -> if (message.code == SystemNoticeCode.ContextCompaction) {
-            ContextCompactionMarker(message = message, modifier = modifier)
+            ContextCompactionMarker(message = message, modifier = itemModifier)
         } else {
             AgentMessageBlock(
                 message = AgentMessageUi(
@@ -343,34 +359,34 @@ internal fun ChatMessageItem(
                 messageActionsEnabled = messageActionsEnabled,
                 onDelete = { onDeleteMessage(message.id) },
                 onRegenerate = { onRegenerateMessage(message.id) },
-                modifier = modifier,
+                modifier = itemModifier,
             )
         }
         is ThinkingMessageUi -> ThinkingRow(
             message = message,
             retainedStreamingState = retainedStreamingState,
-            modifier = modifier,
+            modifier = itemModifier,
             compact = compact,
         )
-        is RunTraceMessageUi -> RunTraceRow(message = message, onClick = onRunTraceClick, modifier = modifier)
+        is RunTraceMessageUi -> RunTraceRow(message = message, onClick = onRunTraceClick, modifier = itemModifier)
         is ToolActivityMessageUi -> if (message.toolName == ImageGenToolCatalog.TOOL_NAME) {
             GeneratedImageMessageCard(
                 message = message,
                 assistantOverlay = assistantOverlay,
                 onEditImage = onEditGeneratedImage,
-                modifier = modifier,
+                modifier = itemModifier,
             )
         } else {
             ToolActivityInline(
                 message = message,
                 onOpenBrowser = onOpenBrowser,
                 showBrowserShortcut = showBrowserShortcut,
-                modifier = modifier,
+                modifier = itemModifier,
                 compact = compact,
             )
         }
-        is ToolSummaryMessageUi -> ToolSummaryInline(message = message, modifier = modifier, compact = compact)
-        is SuggestionChipsMessageUi -> SuggestionChipsRow(message = message, onSuggestionClick = onSuggestionClick, modifier = modifier)
+        is ToolSummaryMessageUi -> ToolSummaryInline(message = message, modifier = itemModifier, compact = compact)
+        is SuggestionChipsMessageUi -> SuggestionChipsRow(message = message, onSuggestionClick = onSuggestionClick, modifier = itemModifier)
     }
 }
 
@@ -383,6 +399,7 @@ private fun UserMessageBubble(
     assistantOverlay: Boolean,
     actionsEnabled: Boolean,
     isEditing: Boolean,
+    isHighlighted: Boolean = false,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
@@ -405,6 +422,14 @@ private fun UserMessageBubble(
         AgentFileReferencePromptCodec.parse(message.content)
     }
     val isDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
+    val isIos = isIosLiquidGlassSkin()
+    val useIosBubble = isIos && !assistantOverlay
+    val bubbleTextColor = if (useIosBubble) MiuixTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.onSurface
+    val bubbleSubTextColor = if (useIosBubble) {
+        MiuixTheme.colorScheme.onPrimary.copy(alpha = 0.78f)
+    } else {
+        MiuixTheme.colorScheme.onSurfaceVariantSummary
+    }
     val overlayBubbleColor = if (isDark) Color(0xFF37393D) else Color(0xFFE5E7EA)
     val imagePreviewer = LocalChatImagePreviewer.current
     val hasTextBubble = visiblePrompt.references.isNotEmpty() || visiblePrompt.request.isNotBlank()
@@ -426,7 +451,7 @@ private fun UserMessageBubble(
                         lineHeight = 23.sp,
                         lineHeightStyle = EditorialLineHeightStyle,
                     ),
-                    color = MiuixTheme.colorScheme.onSurface,
+                    color = bubbleTextColor,
                 )
             }
         }
@@ -434,7 +459,7 @@ private fun UserMessageBubble(
             Text(
                 text = stringResource(R.string.ui_edited_c36776),
                 style = MiuixTheme.textStyles.body2,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                color = bubbleSubTextColor,
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
@@ -502,30 +527,40 @@ private fun UserMessageBubble(
                         messageId = message.id,
                         images = message.images,
                         assistantOverlay = assistantOverlay,
-                        highlightBorder = isEditing && !hasTextBubble,
+                        highlightBorder = (isEditing || isHighlighted) && !hasTextBubble,
                         highlightColor = MiuixTheme.colorScheme.primary,
                         previewer = imagePreviewer.takeUnless { assistantOverlay },
                     )
                 }
                 if (hasTextBubble) {
-                    val bubbleShape = if (assistantOverlay) OverlayUserBubbleShape else UserBubbleShape
+                    val bubbleShape = when {
+                        assistantOverlay -> OverlayUserBubbleShape
+                        useIosBubble -> IosUserBubbleShape
+                        else -> UserBubbleShape
+                    }
+                    val bubbleBg = when {
+                        assistantOverlay -> overlayBubbleColor
+                        useIosBubble -> MiuixTheme.colorScheme.primary
+                        else -> MiuixTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val editBorderColor = if (useIosBubble) {
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                    } else {
+                        MiuixTheme.colorScheme.primary
+                    }
                     Column(
                         modifier = Modifier
                             .widthIn(max = 316.dp)
                             .clip(bubbleShape)
                             .background(
-                                color = if (assistantOverlay) {
-                                    overlayBubbleColor
-                                } else {
-                                    MiuixTheme.colorScheme.surfaceContainerHigh
-                                },
+                                color = bubbleBg,
                                 shape = bubbleShape,
                             )
                             .then(
-                                if (isEditing) {
+                                if (isEditing || isHighlighted) {
                                     Modifier.border(
-                                        width = 1.dp,
-                                        color = MiuixTheme.colorScheme.primary,
+                                        width = if (useIosBubble) 1.5.dp else 1.dp,
+                                        color = editBorderColor,
                                         shape = bubbleShape,
                                     )
                                 } else {
@@ -557,6 +592,13 @@ private val UserBubbleShape = RoundedCornerShape(
     topEnd = 22.dp,
     bottomEnd = 4.dp,
     bottomStart = 22.dp,
+)
+
+private val IosUserBubbleShape = RoundedCornerShape(
+    topStart = 20.dp,
+    topEnd = 20.dp,
+    bottomEnd = 6.dp,
+    bottomStart = 20.dp,
 )
 
 private val OverlayUserBubbleShape = RoundedCornerShape(
@@ -841,6 +883,7 @@ private fun AgentMessageBlock(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit = {},
     onSelectCandidate: (Int) -> Unit = {},
+    onSuggestionClick: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     @Suppress("DEPRECATION")
@@ -893,23 +936,27 @@ private fun AgentMessageBlock(
                 )
             }
             streamingState != null && !revealComplete -> {
-                StreamingMarkdown(
-                    state = streamingState,
-                    content = message.content,
-                    isStreaming = message.isStreaming,
-                    tone = MarkdownTone.Answer,
-                    onRevealCompleteChange = { streamingRevealComplete = it },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                CompositionLocalProvider(LocalOnInlineUiAction provides onSuggestionClick) {
+                    StreamingMarkdown(
+                        state = streamingState,
+                        content = message.content,
+                        isStreaming = message.isStreaming,
+                        tone = MarkdownTone.Answer,
+                        onRevealCompleteChange = { streamingRevealComplete = it },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
             message.renderMarkdown -> {
                 SelectionContainer {
-                    StaticMarkdown(
-                        content = message.content,
-                        tone = MarkdownTone.Answer,
-                        parsed = completedDocument,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    CompositionLocalProvider(LocalOnInlineUiAction provides onSuggestionClick) {
+                        StaticMarkdown(
+                            content = message.content,
+                            tone = MarkdownTone.Answer,
+                            parsed = completedDocument,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
             message.content.isNotBlank() -> {
@@ -924,6 +971,10 @@ private fun AgentMessageBlock(
                     )
                 }
             }
+        }
+
+        if (!message.isStreaming && revealComplete && message.content.isNotBlank()) {
+            WorkspaceArtifactPreviewRow(content = message.content)
         }
 
         AnimatedVisibility(

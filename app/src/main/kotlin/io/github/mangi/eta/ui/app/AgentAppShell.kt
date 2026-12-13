@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +33,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.data.model.TtsProvider
@@ -38,6 +41,7 @@ import io.github.mangi.eta.data.repository.SpeechSettingsRepository
 import io.github.mangi.eta.ui.components.AdaptiveTopAppBar
 import io.github.mangi.eta.ui.components.AgentTopBarChatHeader
 import io.github.mangi.eta.ui.components.ChatImagePreviewHost
+import io.github.mangi.eta.ui.components.EtaGlassIconButton
 import io.github.mangi.eta.ui.components.pane.ConversationSidePaneScaffold
 import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
 import io.github.mangi.eta.ui.components.RoleplayChatUi
@@ -61,7 +65,6 @@ import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassPopupItem
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.GlassTransformPopup
@@ -72,9 +75,12 @@ import io.github.mangi.eta.ui.components.rememberSymbolVector
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Computer
 import top.yukonga.miuix.kmp.icon.symbol.Edit
+import top.yukonga.miuix.kmp.icon.symbol.ExpandList
 import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.NewMessage
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.Share
 import top.yukonga.miuix.kmp.icon.symbol.Sidebar
 import top.yukonga.miuix.kmp.icon.symbol.VolumeOff
 import top.yukonga.miuix.kmp.icon.symbol.VolumeUp
@@ -83,6 +89,21 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import io.github.mangi.eta.ui.state.displayName
+
+/**
+ * 消息命中直达回调的桥接：侧边栏面板由 [ConversationSidePaneScaffold] 以固定参数装配，
+ * 这里用 CompositionLocal 把「点击消息命中 → 选中会话并直达该消息」的能力透传给面板，
+ * 不改动 Scaffold 的公开参数与抽屉结构。
+ */
+@Immutable
+internal data class ConversationMessageReveal(
+    val currentConversationId: String?,
+    val pendingMessageId: String?,
+    val onRevealConsumed: () -> Unit,
+    val onSelectMessage: (conversationId: String, messageId: String) -> Unit,
+)
+
+internal val LocalConversationMessageReveal = staticCompositionLocalOf<ConversationMessageReveal?> { null }
 
 /**
  * Agent App 统一壳层。
@@ -105,7 +126,14 @@ internal fun AgentAppShell(
     onNewConversation: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onOpenModelArena: () -> Unit = {},
+    onOpenDeepResearch: () -> Unit = {},
+    onOpenWorkflows: () -> Unit = {},
     onSelectConversation: (String) -> Unit,
+    onSelectConversationAtMessage: (String, String) -> Unit = { _, _ -> },
+    currentConversationId: String? = conversationPaneState?.selectedConversationId,
+    pendingRevealMessageId: String? = null,
+    onRevealMessageConsumed: () -> Unit = {},
     onConversationTogglePin: (ConversationSummaryUi) -> Unit,
     onConversationRename: (ConversationSummaryUi) -> Unit,
     onConversationExport: (ConversationSummaryUi) -> Unit,
@@ -136,6 +164,11 @@ internal fun AgentAppShell(
     onOpenCharacter: () -> Unit = {},
     onHomeNewConversationInContext: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
+    isContextInspectorOpen: Boolean = false,
+    onOpenContextInspector: () -> Unit = {},
+    onDismissContextInspector: () -> Unit = {},
+    contextInspectorPanel: (@Composable (width: Dp, isRevealed: Boolean, onClose: () -> Unit) -> Unit)? = null,
+    onOpenShareExport: (() -> Unit)? = null,
     content: @Composable (PaddingValues) -> Unit,
 ) {
     val pageContent: @Composable () -> Unit = {
@@ -159,6 +192,10 @@ internal fun AgentAppShell(
                         onNewConversation = onHomeNewConversationInContext ?: onNewConversation,
                         onOpenTerminal = onOpenTerminal,
                         onOpenBrowser = onOpenBrowser,
+                        onOpenModelArena = onOpenModelArena,
+                        onOpenDeepResearch = onOpenDeepResearch,
+                        onOpenWorkflows = onOpenWorkflows,
+                        onOpenContextInspector = if (contextInspectorPanel != null) onOpenContextInspector else null,
                         homeTitle = homeTitle,
                         homeCharacter = homeCharacter,
                         homeModelPickerState = homeModelPickerState,
@@ -166,6 +203,7 @@ internal fun AgentAppShell(
                         onHomeModelSelected = onHomeModelSelected,
                         onOpenCharacter = onOpenCharacter,
                         onEditCurrentProject = onEditCurrentProject,
+                        onOpenShareExport = onOpenShareExport,
                     )
                 }
             },
@@ -180,6 +218,9 @@ internal fun AgentAppShell(
                             else Modifier,
                         ),
                 ) {
+                    if (currentRoute is AppRoute.Home) {
+                        IosAmbientBackdrop()
+                    }
                     content(padding)
                 }
             }
@@ -188,6 +229,20 @@ internal fun AgentAppShell(
 
     val shellContent: @Composable () -> Unit = {
         if (conversationPaneState != null && currentRoute is AppRoute.Home) {
+            val messageReveal = remember(
+                onSelectConversationAtMessage,
+                currentConversationId,
+                pendingRevealMessageId,
+                onRevealMessageConsumed,
+            ) {
+                ConversationMessageReveal(
+                    currentConversationId = currentConversationId,
+                    pendingMessageId = pendingRevealMessageId,
+                    onRevealConsumed = onRevealMessageConsumed,
+                    onSelectMessage = onSelectConversationAtMessage,
+                )
+            }
+            CompositionLocalProvider(LocalConversationMessageReveal provides messageReveal) {
             ConversationSidePaneScaffold(
                 state = conversationPaneState,
                 visible = isConversationPaneOpen,
@@ -220,8 +275,13 @@ internal fun AgentAppShell(
                 onOpenPermissions = onOpenPermissions,
                 activeModelLabel = homeModelPickerState?.selectedModel?.displayName,
                 hasPermissionAttention = hasPermissionAttention,
+                rightVisible = isContextInspectorOpen,
+                onOpenRight = onOpenContextInspector,
+                onDismissRight = onDismissContextInspector,
+                rightPanel = contextInspectorPanel,
             ) {
                 pageContent()
+            }
             }
         } else {
             pageContent()
@@ -250,6 +310,10 @@ private fun AgentTopBar(
     onNewConversation: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onOpenModelArena: () -> Unit,
+    onOpenDeepResearch: () -> Unit,
+    onOpenWorkflows: () -> Unit,
+    onOpenContextInspector: (() -> Unit)? = null,
     homeTitle: String?,
     homeCharacter: RoleplayChatUi?,
     homeModelPickerState: AgentModelPickerUiState?,
@@ -257,6 +321,7 @@ private fun AgentTopBar(
     onHomeModelSelected: (String) -> Unit,
     onOpenCharacter: () -> Unit,
     onEditCurrentProject: (() -> Unit)? = null,
+    onOpenShareExport: (() -> Unit)? = null,
 ) {
     val isHome = route is AppRoute.Home
     if (isHome && homeModelPickerState != null) {
@@ -267,7 +332,12 @@ private fun AgentTopBar(
             onNewConversation = onNewConversation,
             onOpenTerminal = onOpenTerminal,
             onOpenBrowser = onOpenBrowser,
+            onOpenModelArena = onOpenModelArena,
+            onOpenDeepResearch = onOpenDeepResearch,
+            onOpenWorkflows = onOpenWorkflows,
+            onOpenContextInspector = onOpenContextInspector,
             onEditCurrentProject = onEditCurrentProject,
+            onOpenShareExport = onOpenShareExport,
         ) {
             AgentTopBarChatHeader(
                 conversationTitle = homeTitle,
@@ -299,7 +369,12 @@ private fun HomeTopBar(
     onNewConversation: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onOpenModelArena: () -> Unit,
+    onOpenDeepResearch: () -> Unit = {},
+    onOpenWorkflows: () -> Unit = {},
+    onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
+    onOpenShareExport: (() -> Unit)? = null,
     centerContent: @Composable () -> Unit,
 ) {
     val surfaceColor = MiuixTheme.colorScheme.surface
@@ -343,7 +418,7 @@ private fun HomeTopBar(
                 .padding(horizontal = GlassTopAppBarDefaults.HorizontalPadding),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassIconButton(
+            EtaGlassIconButton(
                 onClick = onOpenConversationPane,
                 backdrop = buttonBackdrop,
             ) {
@@ -368,7 +443,12 @@ private fun HomeTopBar(
                 onNewConversation = onNewConversation,
                 onOpenTerminal = onOpenTerminal,
                 onOpenBrowser = onOpenBrowser,
+                onOpenModelArena = onOpenModelArena,
+                onOpenDeepResearch = onOpenDeepResearch,
+                onOpenWorkflows = onOpenWorkflows,
+                onOpenContextInspector = onOpenContextInspector,
                 onEditCurrentProject = onEditCurrentProject,
+                onOpenShareExport = onOpenShareExport,
             )
         }
     }
@@ -381,7 +461,12 @@ private fun TopBarOverflowMenu(
     onNewConversation: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenBrowser: () -> Unit,
+    onOpenModelArena: () -> Unit,
+    onOpenDeepResearch: () -> Unit = {},
+    onOpenWorkflows: () -> Unit = {},
+    onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
+    onOpenShareExport: (() -> Unit)? = null,
 ) {
     var showMenu by remember { mutableStateOf(false) }
     LaunchedEffect(isCurrentRoute) {
@@ -400,7 +485,7 @@ private fun TopBarOverflowMenu(
     )
     val overlayBackdrop = currentGlassOverlayBackdrop() ?: backdrop
 
-    GlassIconButton(
+    EtaGlassIconButton(
         onClick = { showMenu = true },
         backdrop = backdrop,
         modifier = Modifier.glassPopupAnchor(
@@ -443,6 +528,50 @@ private fun TopBarOverflowMenu(
                         onNewConversation()
                     },
                 )
+                GlassPopupItem(
+                    text = stringResource(R.string.arena_title),
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
+                    onClick = {
+                        showMenu = false
+                        onOpenModelArena()
+                    },
+                )
+                GlassPopupItem(
+                    text = "深度研究",
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.Search),
+                    onClick = {
+                        showMenu = false
+                        onOpenDeepResearch()
+                    },
+                )
+                GlassPopupItem(
+                    text = "可视化工作流",
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
+                    onClick = {
+                        showMenu = false
+                        onOpenWorkflows()
+                    },
+                )
+                if (onOpenContextInspector != null) {
+                    GlassPopupItem(
+                        text = "上下文洞察",
+                        icon = rememberSymbolVector(MiuixIcons.Symbol.Sidebar),
+                        onClick = {
+                            showMenu = false
+                            onOpenContextInspector()
+                        },
+                    )
+                }
+                if (onOpenShareExport != null) {
+                    GlassPopupItem(
+                        text = "分享长图 / MD",
+                        icon = rememberSymbolVector(MiuixIcons.Symbol.Share),
+                        onClick = {
+                            showMenu = false
+                            onOpenShareExport()
+                        },
+                    )
+                }
                 if (onEditCurrentProject != null) {
                     GlassPopupItem(
                         text = stringResource(R.string.project_edit),
@@ -535,5 +664,10 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.McpServerCalls -> stringResource(R.string.mcp_host_calls)
     is AppRoute.ModelProviderDetail -> stringResource(R.string.route_provider_details)
     is AppRoute.ModelProviderNew -> stringResource(R.string.route_new_provider)
+    is AppRoute.UsageDashboard -> stringResource(R.string.usage_dashboard_title)
+    is AppRoute.ModelArena -> stringResource(R.string.arena_title)
+    is AppRoute.DeepResearch -> "深度研究"
+    is AppRoute.Workflows -> "可视化工作流"
+    is AppRoute.AssistantMarketplace -> "助手市场"
     null -> stringResource(R.string.app_name)
 }

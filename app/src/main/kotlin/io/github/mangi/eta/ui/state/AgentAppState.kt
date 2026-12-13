@@ -8,6 +8,7 @@ import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.snapshots.Snapshot
 import io.github.mangi.eta.EtaApp
 import io.github.mangi.eta.R
@@ -67,6 +68,8 @@ import io.github.mangi.eta.ui.model.ProjectSummaryUi
 import io.github.mangi.eta.ui.model.QueuedMessageUi
 import io.github.mangi.eta.ui.model.SystemNoticeCode
 import io.github.mangi.eta.ui.model.SystemNoticeMessageUi
+import io.github.mangi.eta.ui.model.ThinkingMessageUi
+import io.github.mangi.eta.ui.model.TokenUsageUi
 import io.github.mangi.eta.ui.model.UserMessageUi
 import java.io.InputStream
 import java.io.OutputStream
@@ -85,11 +88,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal class AgentAppState(
     context: Context,
@@ -440,8 +445,8 @@ internal class AgentAppState(
         }
     }
 
-    suspend fun exportBackup(output: OutputStream): EtaBackupSummary =
-        EtaBackupRepository.export(appContext, output)
+    suspend fun exportBackup(output: OutputStream, includeApiKeys: Boolean = false): EtaBackupSummary =
+        EtaBackupRepository.export(appContext, output, includeApiKeys = includeApiKeys)
 
     suspend fun importBackup(input: InputStream): EtaBackupSummary {
         val locallyBusy = withContext(Dispatchers.Main.immediate) {
@@ -1231,6 +1236,49 @@ internal class AgentAppState(
 
     fun loadEarlierMessages() = changeMessageWindow(loadEarlier = true)
 
+    /** 全局消息命中直达：选中会话后等待加载与翻页，直到目标消息进入当前窗口再交给聊天体高亮。 */
+    var pendingRevealMessageId by mutableStateOf<String?>(null)
+        private set
+
+    fun clearPendingRevealMessageId() {
+        pendingRevealMessageId = null
+    }
+
+    fun selectConversationAtMessage(conversationId: String, messageId: String) {
+        if (conversationsById[conversationId] == null) return
+        pendingRevealMessageId = null
+        selectConversation(conversationId)
+        scope.launch(Dispatchers.Main.immediate) {
+            withTimeoutOrNull(REVEAL_LOAD_TIMEOUT_MS) {
+                snapshotFlow { isLoadingConversation }.first { !it }
+            }
+            if (selectedConversationId != conversationId) return@launch
+            var remainingPages = MAX_REVEAL_EARLIER_PAGES
+            while (remainingPages > 0 &&
+                selectedConversationId == conversationId &&
+                homeState.hasEarlierMessages &&
+                homeState.messages.none { it.id == messageId }
+            ) {
+                remainingPages -= 1
+                if (historyPageJob?.isActive == true) {
+                    withTimeoutOrNull(REVEAL_LOAD_TIMEOUT_MS) {
+                        snapshotFlow { isLoadingEarlierMessages }.first { !it }
+                    }
+                }
+                val sizeBefore = homeState.messages.size
+                loadEarlierMessages()
+                withTimeoutOrNull(REVEAL_LOAD_TIMEOUT_MS) {
+                    snapshotFlow { isLoadingEarlierMessages }.first { !it }
+                }
+                // 没有实际补入更早消息时立即收口，避免在已到顶的会话上空转。
+                if (homeState.messages.size <= sizeBefore) break
+            }
+            if (selectedConversationId == conversationId) {
+                pendingRevealMessageId = messageId
+            }
+        }
+    }
+
     fun updateHistoryViewport(atLatest: Boolean) {
         if (!atLatest) {
             if (historyPageReleasesEarlier) cancelHistoryPageLoad()
@@ -1353,6 +1401,83 @@ internal class AgentAppState(
             activeProjectId = validProjectId,
             searchQuery = "",
         )
+        refreshConversationSummaries()
+        persistConversations()
+    }
+
+    /**
+     * 从多模型并行对比擂台采纳指定回答，落地为一条绑定该模型 ID 的全新对话并切换到首页。
+     */
+    fun adoptArenaTurn(
+        modelLocalId: String,
+        prompt: String,
+        reasoning: String,
+        answer: String,
+        usage: TokenUsageUi?,
+    ) {
+        val cleanPrompt = prompt.trim()
+        val cleanAnswer = answer.trim()
+        if (cleanPrompt.isEmpty() || cleanAnswer.isEmpty()) return
+
+        conversationSelectionVersion += 1
+        cancelHistoryPageLoad()
+        conversationSelectionJob?.cancel()
+        isLoadingConversation = false
+        conversationLoadFailed = false
+        if (homeState.messageEdit != null) cancelMessageEdit()
+        attachmentController.invalidatePendingOwner()
+
+        val id = newConversationId()
+        val userMsgId = "user-${UUID.randomUUID()}"
+        val messages = buildList {
+            add(UserMessageUi(id = userMsgId, content = cleanPrompt))
+            if (reasoning.isNotBlank()) {
+                add(
+                    ThinkingMessageUi(
+                        id = "thinking-${UUID.randomUUID()}",
+                        content = reasoning.trim(),
+                        isStreaming = false,
+                        collapsed = true,
+                    ),
+                )
+            }
+            add(
+                AgentMessageUi(
+                    id = "assistant-${UUID.randomUUID()}",
+                    content = cleanAnswer,
+                    isStreaming = false,
+                    renderMarkdown = true,
+                    usage = usage,
+                ),
+            )
+        }
+        val historyMessages = listOf(
+            AgentModelClient.buildUserHistoryMessage(cleanPrompt, emptyList()),
+            AgentModelClient.ConversationMessage(
+                role = "assistant",
+                content = cleanAnswer,
+                reasoningContent = reasoning.trim(),
+            ),
+        )
+        val effort = defaultReasoningEffort()
+        val newState = AgentChatHomeUiState(
+            messages = messages,
+            history = historyMessages,
+            journal = historyMessages,
+            input = "",
+            isStreaming = false,
+            thinkingEnabled = effort.enablesReasoning,
+            reasoningEffort = effort,
+            modelId = modelLocalId,
+        )
+        val title = cleanPrompt.replace('\n', ' ').take(MAX_TITLE_CHARS)
+        selectedConversationId = id
+        draftProjectId = null
+        conversationTitles = conversationTitles + (id to title)
+        conversationUpdatedAt = conversationUpdatedAt + (id to System.currentTimeMillis())
+        conversationsById = conversationsById + (id to newState)
+        homeState = newState
+        refreshConversationModel()
         refreshConversationSummaries()
         persistConversations()
     }
@@ -2985,6 +3110,8 @@ internal class AgentAppState(
         const val MAX_TITLE_CHARS = 24
         const val LEGACY_STOPPED_ERROR = "已停止"
         const val SYNTHETIC_STATUS_STOPPED = "eta_status:stopped"
+        const val REVEAL_LOAD_TIMEOUT_MS = 15_000L
+        const val MAX_REVEAL_EARLIER_PAGES = 6
 
         fun emptyChatState(thinkingEnabled: Boolean): AgentChatHomeUiState =
             emptyChatState(ReasoningEffort.fromLegacy(thinkingEnabled))
