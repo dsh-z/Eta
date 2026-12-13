@@ -14,12 +14,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +63,7 @@ internal data class EtaUiSpec(
     val blocks: List<EtaUiBlock>,
 )
 
-/** 内联界面支持的 5 种块。 */
+/** 内联界面支持的 6 种块。 */
 internal sealed interface EtaUiBlock {
     data class Metrics(val items: List<MetricItem>) : EtaUiBlock
 
@@ -79,6 +83,12 @@ internal sealed interface EtaUiBlock {
     data class Form(
         val submitLabel: String,
         val fields: List<FormField>,
+    ) : EtaUiBlock
+
+    data class Checklist(
+        val title: String?,
+        val submitLabel: String,
+        val items: List<ChecklistItem>,
     ) : EtaUiBlock
 }
 
@@ -106,6 +116,13 @@ internal data class FormField(
     val label: String,
     val placeholder: String? = null,
     val options: List<String> = emptyList(),
+    /** 预填文本；当它恰好是 [options] 中的某一项时作为默认高亮的单选项。 */
+    val defaultValue: String? = null,
+)
+
+internal data class ChecklistItem(
+    val label: String,
+    val checked: Boolean = false,
 )
 
 // ── 解析 ────────────────────────────────────────────────────────────────
@@ -144,6 +161,7 @@ private fun parseBlock(json: JSONObject): EtaUiBlock? {
         "progress", "progress_bar", "progress-bar" -> parseProgress(json)
         "actions", "buttons", "action" -> parseActions(json)
         "form" -> parseForm(json)
+        "checklist", "check_list", "todo" -> parseChecklist(json)
         else -> null
     }
 }
@@ -238,6 +256,7 @@ private fun parseForm(json: JSONObject): EtaUiBlock? {
                     label = label,
                     placeholder = field.optText("placeholder", "hint"),
                     options = field.optStringList("options"),
+                    defaultValue = field.optText("defaultValue", "default_value", "default"),
                 ),
             )
         }
@@ -246,6 +265,38 @@ private fun parseForm(json: JSONObject): EtaUiBlock? {
         EtaUiBlock.Form(
             submitLabel = json.optText("submitLabel", "submit_label", "submit") ?: "提交",
             fields = it,
+        )
+    }
+}
+
+/**
+ * 解析确认清单：`items` 既接受 `{"label":"...","checked":false}` 对象，也接受纯字符串。
+ * 无法得到任何有效条目的清单返回 `null`，卡片继续按普通代码块展示。
+ */
+private fun parseChecklist(json: JSONObject): EtaUiBlock? {
+    val itemsJson = json.optJSONArray("items") ?: return null
+    val items = buildList {
+        for (index in 0 until itemsJson.length()) {
+            val itemJson = itemsJson.optJSONObject(index)
+            if (itemJson != null) {
+                val label = itemJson.optText("label", "text", "title") ?: continue
+                add(
+                    ChecklistItem(
+                        label = label,
+                        checked = itemJson.optBoolean("checked", itemJson.optBoolean("done", false)),
+                    ),
+                )
+            } else {
+                val label = itemsJson.optString(index, "").trim()
+                if (label.isNotEmpty() && label != "null") add(ChecklistItem(label = label))
+            }
+        }
+    }
+    return items.takeIf { it.isNotEmpty() }?.let {
+        EtaUiBlock.Checklist(
+            title = json.optText("title", "label"),
+            submitLabel = json.optText("submitLabel", "submit_label", "submit") ?: "确认选中",
+            items = it,
         )
     }
 }
@@ -334,6 +385,7 @@ private fun EtaUiBlockView(block: EtaUiBlock, onAction: (String) -> Unit) {
         is EtaUiBlock.Progress -> EtaProgressBlock(block)
         is EtaUiBlock.Actions -> EtaActionsBlock(block, onAction)
         is EtaUiBlock.Form -> EtaFormBlock(block, onAction)
+        is EtaUiBlock.Checklist -> EtaChecklistBlock(block, onAction)
     }
 }
 
@@ -475,6 +527,8 @@ private fun EtaUiTrack(fraction: Float, height: Dp) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EtaActionsBlock(block: EtaUiBlock.Actions, onAction: (String) -> Unit) {
+    // 回显只提示“刚刚发送了什么”，不禁用按钮，用户仍可再次发送。
+    var lastFeedback by remember(block) { mutableStateOf<String?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // promptPrefix 只作为按钮组上方的引导文案；发送内容严格使用按钮自身的 message。
         block.promptPrefix?.takeIf(String::isNotBlank)?.let { prefix ->
@@ -492,10 +546,14 @@ private fun EtaActionsBlock(block: EtaUiBlock.Actions, onAction: (String) -> Uni
                 EtaUiPillButton(
                     label = button.label,
                     primary = button.primary,
-                    onClick = { onAction(button.message) },
+                    onClick = {
+                        lastFeedback = "已发送：${button.label}"
+                        onAction(button.message)
+                    },
                 )
             }
         }
+        lastFeedback?.let { EtaUiFeedbackPill(it) }
     }
 }
 
@@ -504,9 +562,17 @@ private fun EtaActionsBlock(block: EtaUiBlock.Actions, onAction: (String) -> Uni
 private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
     // 表单只在本次组合内保存草稿；卡片随消息内容重建时同步重置，避免把旧答案发给下一轮。
     val states = remember(block) {
-        block.fields.associate { field -> field.key to TextFieldState("") }
+        block.fields.associate { field -> field.key to TextFieldState(field.defaultValue.orEmpty()) }
     }
-    val selections = remember(block) { mutableStateMapOf<String, String>() }
+    val selections = remember(block) {
+        mutableStateMapOf<String, String>().apply {
+            block.fields.forEach { field ->
+                val preset = field.defaultValue
+                if (preset != null && preset in field.options) put(field.key, preset)
+            }
+        }
+    }
+    var lastFeedback by remember(block) { mutableStateOf<String?>(null) }
     val submitEnabled = block.fields.any { field ->
         if (field.options.isNotEmpty()) {
             !selections[field.key].isNullOrBlank()
@@ -548,41 +614,158 @@ private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
                 }
             }
         }
-        val submitShape = RoundedCornerShape(999.dp)
-        val submitFill = if (submitEnabled) {
-            MiuixTheme.colorScheme.primary
-        } else {
-            MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f)
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(submitShape)
-                .background(submitFill, submitShape)
-                .clickable(enabled = submitEnabled, role = Role.Button) {
-                    val values = block.fields.associate { field ->
-                        field.key to if (field.options.isNotEmpty()) {
-                            selections[field.key].orEmpty()
-                        } else {
-                            states[field.key]?.text?.toString().orEmpty()
-                        }
-                    }
-                    onAction(buildEtaUiFormMessage(block, values))
-                }
-                .padding(vertical = 10.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = block.submitLabel,
-                style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
-                color = if (submitEnabled) {
-                    MiuixTheme.colorScheme.onPrimary
+        EtaUiSubmitPill(label = block.submitLabel, enabled = submitEnabled) {
+            val values = block.fields.associate { field ->
+                field.key to if (field.options.isNotEmpty()) {
+                    selections[field.key].orEmpty()
                 } else {
-                    MiuixTheme.colorScheme.onSurfaceVariantSummary
-                },
-            )
+                    states[field.key]?.text?.toString().orEmpty()
+                }
+            }
+            lastFeedback = "已提交表单"
+            onAction(buildEtaUiFormMessage(block, values))
+        }
+        lastFeedback?.let { EtaUiFeedbackPill(it) }
+    }
+}
+
+@Composable
+private fun EtaChecklistBlock(block: EtaUiBlock.Checklist, onAction: (String) -> Unit) {
+    // 勾选状态按条目下标保存，避免模型给出重复文案时互相覆盖；默认勾选来自 checked。
+    val marks = remember(block) {
+        mutableStateMapOf<Int, Boolean>().apply {
+            block.items.forEachIndexed { index, item -> if (item.checked) put(index, true) }
         }
     }
+    var lastFeedback by remember(block) { mutableStateOf<String?>(null) }
+    val selected = block.items.filterIndexed { index, _ -> marks[index] == true }.map { it.label }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        block.title?.takeIf(String::isNotBlank)?.let { title ->
+            Text(
+                text = title,
+                style = MiuixTheme.textStyles.footnote2.copy(fontWeight = FontWeight.Medium),
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            block.items.forEachIndexed { index, item ->
+                EtaUiCheckRow(
+                    label = item.label,
+                    checked = marks[index] == true,
+                    onClick = { marks[index] = marks[index] != true },
+                )
+            }
+        }
+        EtaUiSubmitPill(label = block.submitLabel, enabled = selected.isNotEmpty()) {
+            lastFeedback = "已确认 ${selected.size} 项"
+            onAction(buildEtaUiChecklistMessage(selected))
+        }
+        lastFeedback?.let { EtaUiFeedbackPill(it) }
+    }
+}
+
+@Composable
+private fun EtaUiCheckRow(label: String, checked: Boolean, onClick: () -> Unit) {
+    val rowShape = RoundedCornerShape(10.dp)
+    val boxShape = RoundedCornerShape(6.dp)
+    val rowFill = if (checked) {
+        MiuixTheme.colorScheme.primary.copy(alpha = 0.10f)
+    } else {
+        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.035f)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape)
+            .background(rowFill, rowShape)
+            .clickable(role = Role.Checkbox, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(18.dp)
+                .clip(boxShape)
+                .background(
+                    color = if (checked) MiuixTheme.colorScheme.primary else Color.Transparent,
+                    shape = boxShape,
+                )
+                .then(
+                    if (checked) {
+                        Modifier
+                    } else {
+                        Modifier.border(
+                            width = 1.dp,
+                            color = MiuixTheme.colorScheme.outline.copy(alpha = 0.6f),
+                            shape = boxShape,
+                        )
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (checked) {
+                Text(
+                    text = "✓",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onPrimary,
+                )
+            }
+        }
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.footnote1,
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun EtaUiSubmitPill(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(999.dp)
+    val fill = if (enabled) {
+        MiuixTheme.colorScheme.primary
+    } else {
+        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(fill, shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
+            color = if (enabled) {
+                MiuixTheme.colorScheme.onPrimary
+            } else {
+                MiuixTheme.colorScheme.onSurfaceVariantSummary
+            },
+        )
+    }
+}
+
+@Composable
+private fun EtaUiFeedbackPill(text: String) {
+    val shape = RoundedCornerShape(999.dp)
+    Text(
+        text = text,
+        style = MiuixTheme.textStyles.footnote2,
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .clip(shape)
+            .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.05f), shape)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    )
 }
 
 @Composable
@@ -661,6 +844,9 @@ private fun buildEtaUiFormMessage(block: EtaUiBlock.Form, values: Map<String, St
         }
     }
 
+private fun buildEtaUiChecklistMessage(selected: List<String>): String =
+    "我已确认以下项目：\n" + selected.joinToString("\n") { "- $it" }
+
 @Composable
 private fun EtaUiToneColor(tone: String?, delta: String): Color {
     val normalized = tone?.lowercase(Locale.ROOT)
@@ -686,7 +872,7 @@ private fun formatEtaUiNumber(value: Float): String = if (abs(value - value.roun
  *
  * 说明保持精简：它只教模型“什么时候用、格式长什么样”，具体内容仍由模型按对话生成。
  */
-internal const val ETA_INLINE_UI_SYSTEM_PROMPT: String = """当用户需要数据概览、对比图表、下一步操作选项，或你需要用轻量表单收集少量信息时，可以在回复中附加内联界面卡片。
+internal const val ETA_INLINE_UI_SYSTEM_PROMPT: String = """当用户需要数据概览、对比图表、下一步操作选项、确认清单，或你需要用轻量表单收集少量信息时，可以在回复中附加内联界面卡片。
 写法：单独输出一个 ```eta-ui 代码块，代码块内必须是合法 JSON 对象，不要加注释、Markdown 或多余文字。
 结构：{"title":"可选标题","subtitle":"可选副标题","blocks":[...]}，blocks 至少一项。
 可用块：
@@ -694,7 +880,8 @@ internal const val ETA_INLINE_UI_SYSTEM_PROMPT: String = """当用户需要数�
 - {"type":"bars","items":[{"label":"周一","value":8,"displayValue":"8 次"}]}：水平柱状对比，按最大值自动归一化。
 - {"type":"progress","label":"进度","value":0.62,"detail":"可选说明"}：value 取 0~1。
 - {"type":"actions","promptPrefix":"可选引导语","buttons":[{"label":"继续","message":"继续处理","primary":true}]}：点击按钮会把 message 作为下一条用户消息发送。
-- {"type":"form","submitLabel":"提交","fields":[{"key":"name","label":"名称","placeholder":"请输入","options":["A","B"]}]}：有 options 时是单选胶囊，否则是文本输入。
+- {"type":"form","submitLabel":"提交","fields":[{"key":"name","label":"名称","placeholder":"请输入","defaultValue":"可选预填值","options":["A","B"]}]}：有 options 时是单选胶囊，否则是文本输入；defaultValue 预填文本，若等于某个 option 则默认选中该选项。
+- {"type":"checklist","title":"可选标题","submitLabel":"确认选中","items":[{"label":"已备份数据","checked":false},"已更新文档"]}：可勾选清单，至少勾选一项才能提交所选条目；items 支持对象或纯字符串。
 示例：
 ```eta-ui
 {"title":"本周概览","blocks":[{"type":"metrics","items":[{"label":"任务","value":"12"}]},{"type":"actions","buttons":[{"label":"查看详情","message":"查看本周任务详情","primary":true}]}]}

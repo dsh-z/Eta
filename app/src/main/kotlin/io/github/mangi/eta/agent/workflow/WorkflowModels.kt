@@ -65,8 +65,15 @@ data class WorkflowRunResult(
     val errorMessage: String? = null,
 )
 
+/** `{{prev}}` / `{{stepN}}` / `{{input}}` 共用一次正则替换，避免用户输入被二次展开。 */
 private val WORKFLOW_PLACEHOLDER = Regex(
-    pattern = """\{\{\s*(prev|step(\d+))\s*\}\}""",
+    pattern = """\{\{\s*(prev|step(\d+)|input)\s*\}\}""",
+    option = RegexOption.IGNORE_CASE,
+)
+
+/** 单独用于「是否需要运行入参」的判定，与渲染正则保持同样的大小写/空白容忍度。 */
+private val WORKFLOW_INPUT_PLACEHOLDER = Regex(
+    pattern = """\{\{\s*input\s*\}\}""",
     option = RegexOption.IGNORE_CASE,
 )
 
@@ -74,22 +81,33 @@ private val WORKFLOW_PLACEHOLDER = Regex(
  * 渲染步骤模板：
  * - `{{prev}}` → 上一步输出（第一步时为空串）；
  * - `{{step1}}` / `{{step2}}` … → 第 N 步输出（1 起）；
+ * - `{{input}}` → 本次运行的动态入参（未提供时为空串）；
  * - 越界或无法识别的占位符保持原样，避免把用户模板悄悄改写成语义不明的空串。
+ *
+ * 三类占位符在同一次 [Regex.replace] 中完成：即便 [userInput] 自身包含 `{{prev}}`
+ * 之类的文本，也不会被再次展开。
  */
 internal fun renderWorkflowTemplate(
     template: String,
     prevOutput: String,
     stepOutputs: List<String>,
+    userInput: String = "",
 ): String = WORKFLOW_PLACEHOLDER.replace(template) { match ->
     val token = match.groupValues[1].lowercase()
-    if (token == "prev") {
-        prevOutput
-    } else {
-        val index = match.groupValues[2].toIntOrNull()
-        if (index == null || index < 1) {
-            match.value
-        } else {
-            stepOutputs.getOrNull(index - 1) ?: match.value
+    when (token) {
+        "prev" -> prevOutput
+        "input" -> userInput
+        else -> {
+            val index = match.groupValues[2].toIntOrNull()
+            if (index == null || index < 1) {
+                match.value
+            } else {
+                stepOutputs.getOrNull(index - 1) ?: match.value
+            }
         }
     }
 }
+
+/** 任一 SHELL / MODEL_PROMPT / NOTIFY 等步骤模板里出现 `{{input}}` 时，运行前必须先问用户要参数。 */
+internal fun workflowRequiresInput(workflow: WorkflowDefinition): Boolean =
+    workflow.steps.any { step -> WORKFLOW_INPUT_PLACEHOLDER.containsMatchIn(step.template) }

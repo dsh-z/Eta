@@ -3,6 +3,7 @@ package io.github.mangi.eta.agent.workflow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -87,6 +88,100 @@ class WorkflowEngineTest {
         )
 
         assertEquals("P 一 二", rendered)
+    }
+
+    @Test
+    fun inputPlaceholderReplacesWithUserInput() {
+        val rendered = renderWorkflowTemplate(
+            template = "请分析：{{input}}",
+            prevOutput = "",
+            stepOutputs = emptyList(),
+            userInput = "本机磁盘占用",
+        )
+
+        assertEquals("请分析：本机磁盘占用", rendered)
+    }
+
+    @Test
+    fun inputPlaceholderToleratesWhitespaceAndCase() {
+        val rendered = renderWorkflowTemplate(
+            template = "{{ INPUT }}|{{input}}",
+            prevOutput = "",
+            stepOutputs = emptyList(),
+            userInput = "X",
+        )
+
+        assertEquals("X|X", rendered)
+    }
+
+    @Test
+    fun inputPlaceholderDefaultsToEmptyWhenNotProvided() {
+        val rendered = renderWorkflowTemplate(
+            template = "前缀{{input}}后缀/{{prev}}",
+            prevOutput = "上一步",
+            stepOutputs = listOf("上一步"),
+        )
+
+        assertEquals("前缀后缀/上一步", rendered)
+    }
+
+    @Test
+    fun userInputIsNotReExpandedAsPlaceholders() {
+        // 入参文本里带 {{prev}} 也必须原样保留：prev / stepN / input 只走同一次替换。
+        val rendered = renderWorkflowTemplate(
+            template = "{{input}}|{{prev}}|{{step1}}",
+            prevOutput = "P",
+            stepOutputs = listOf("一"),
+            userInput = "{{prev}}",
+        )
+
+        assertEquals("{{prev}}|P|一", rendered)
+    }
+
+    @Test
+    fun workflowRequiresInputDetectsPlaceholderInAnyStep() {
+        val workflow = WorkflowDefinition(
+            id = "wf-input",
+            name = "带参数流程",
+            steps = listOf(
+                WorkflowStep(
+                    id = "s1",
+                    type = WorkflowStepType.SHELL,
+                    title = "列目录",
+                    template = "ls /sdcard",
+                ),
+                WorkflowStep(
+                    id = "s2",
+                    type = WorkflowStepType.MODEL_PROMPT,
+                    title = "分析",
+                    template = "分析：{{ INPUT }}",
+                ),
+            ),
+        )
+
+        assertTrue(workflowRequiresInput(workflow))
+    }
+
+    @Test
+    fun workflowRequiresInputIsFalseWithoutPlaceholder() {
+        val plain = WorkflowDefinition(
+            id = "wf-no-input",
+            name = "无需参数",
+            steps = listOf(
+                WorkflowStep(
+                    id = "s1",
+                    type = WorkflowStepType.NOTIFY,
+                    title = "通知",
+                    template = "结果：{{prev}}",
+                ),
+            ),
+        )
+        val empty = WorkflowDefinition(id = "wf-empty", name = "空流程", steps = emptyList())
+
+        assertFalse(workflowRequiresInput(plain))
+        assertFalse(workflowRequiresInput(empty))
+        // 三个内置示例刻意不含 {{input}}，保证首次运行无需入参对话框。
+        assertTrue(WorkflowRepository.defaultWorkflows().none { workflowRequiresInput(it) })
     }
 
     @Test

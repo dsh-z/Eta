@@ -91,7 +91,13 @@ internal object WorkflowRepository {
     private fun encode(workflows: List<WorkflowDefinition>): String =
         json.encodeToString(workflowsSerializer, workflows)
 
-    /** 三个开箱即用示例：模型+通知、终端+模型+通知、HTTP+模型摘要。 */
+    /**
+     * 三个开箱即用示例：模型+通知、终端+模型+通知、HTTP+模型摘要。
+     *
+     * 内置示例刻意不包含 `{{input}}`：首次进入工作流页无需任何运行参数，
+     * 用户自行加占位符后才由 [workflowRequiresInput] 触发入参对话框。
+     * 持久化格式与字段保持不变，历史数据可直接反序列化。
+     */
     internal fun defaultWorkflows(): List<WorkflowDefinition> {
         val now = System.currentTimeMillis()
         return listOf(

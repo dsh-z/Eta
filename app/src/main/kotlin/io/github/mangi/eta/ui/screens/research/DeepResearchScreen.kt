@@ -1,5 +1,8 @@
 package io.github.mangi.eta.ui.screens.research
 
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,7 +61,10 @@ import io.github.mangi.eta.ui.markdown.StaticMarkdown
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
@@ -75,6 +82,14 @@ private data class ResearchModelChoice(
     val label: String,
 )
 
+/**
+ * 一次待落盘的导出请求：目标文件名与已格式化好的 Markdown 内容。
+ */
+private data class ResearchExportPayload(
+    val fileName: String,
+    val content: String,
+)
+
 private val DeepResearchPhase.isRunningPhase: Boolean
     get() = this == DeepResearchPhase.PLANNING ||
         this == DeepResearchPhase.SEARCHING ||
@@ -83,11 +98,15 @@ private val DeepResearchPhase.isRunningPhase: Boolean
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun DeepResearchScreen(onBack: () -> Unit) {
+internal fun DeepResearchScreen(
+    onBack: () -> Unit,
+    onSendToChat: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val state by DeepResearchRepository.stateFlow.collectAsStateWithLifecycle()
     val topicState = remember { TextFieldState(state.topic) }
     val steeringState = remember { TextFieldState("") }
+    val uiScope = rememberCoroutineScope()
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
 
@@ -98,10 +117,36 @@ internal fun DeepResearchScreen(onBack: () -> Unit) {
     var historyDetail by remember { mutableStateOf<ResearchReportRecord?>(null) }
     var copied by remember { mutableStateOf(false) }
     var logsExpanded by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<ResearchExportPayload?>(null) }
 
     val isRunning = state.phase.isRunningPhase
     val isPaused = state.phase == DeepResearchPhase.PAUSED
     val hasReport = state.reportMarkdown.isNotBlank()
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown"),
+    ) { uri ->
+        val payload = pendingExport
+        pendingExport = null
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        uiScope.launch {
+            val written = withContext(Dispatchers.IO) {
+                runCatching {
+                    val output = context.contentResolver.openOutputStream(uri)
+                        ?: error("无法打开目标文件")
+                    output.use { stream ->
+                        stream.write(payload.content.toByteArray(Charsets.UTF_8))
+                        stream.flush()
+                    }
+                }.isSuccess
+            }
+            Toast.makeText(
+                context,
+                if (written) "已导出 ${payload.fileName}" else "导出失败，请重试",
+                if (written) Toast.LENGTH_SHORT else Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
 
     LaunchedEffect(Unit) {
         models = runCatching {
@@ -153,6 +198,47 @@ internal fun DeepResearchScreen(onBack: () -> Unit) {
         )
     }
 
+    /** 当前选中模型的展示名，未选具体模型时回退到「默认模型」。 */
+    fun currentReportModelLabel(): String =
+        models.firstOrNull { it.modelId == selectedModelId }?.label ?: "默认模型"
+
+    /** 把当前实时报告格式化为带元信息与来源列表的 Markdown。 */
+    fun currentReportMarkdown(): String = buildResearchMarkdown(
+        topic = state.topic,
+        modelDisplayName = currentReportModelLabel(),
+        createdAt = System.currentTimeMillis(),
+        reportMarkdown = state.reportMarkdown,
+        sources = state.sources,
+    )
+
+    /** 把历史记录格式化为带元信息与来源列表的 Markdown。 */
+    fun historyReportMarkdown(record: ResearchReportRecord): String = buildResearchMarkdown(
+        topic = record.topic,
+        modelDisplayName = record.modelDisplayName,
+        createdAt = record.createdAt,
+        reportMarkdown = record.reportMarkdown,
+        sources = record.sources,
+    )
+
+    /** 拉起系统保存面板导出 Markdown，写入结果由 ActivityResult 回调统一提示。 */
+    fun exportMarkdown(markdown: String) {
+        if (markdown.isBlank()) return
+        val fileName = researchExportFileName()
+        pendingExport = ResearchExportPayload(fileName = fileName, content = markdown)
+        runCatching { exportLauncher.launch(fileName) }
+            .onFailure {
+                pendingExport = null
+                Toast.makeText(context, "无法打开系统保存面板", Toast.LENGTH_SHORT).show()
+            }
+    }
+
+    /** 把历史报告复制到剪贴板并给出一次性提示。 */
+    fun copyHistoryReport(record: ResearchReportRecord) {
+        @Suppress("DEPRECATION")
+        clipboard.setText(AnnotatedString(record.reportMarkdown))
+        Toast.makeText(context, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+    }
+
     ScaffoldPage(
         title = "深度研究",
         onBack = onBack,
@@ -181,6 +267,13 @@ internal fun DeepResearchScreen(onBack: () -> Unit) {
             ResearchHistoryDetailDialog(
                 record = historyDetail,
                 onDismiss = { historyDetail = null },
+                onCopy = { record -> copyHistoryReport(record) },
+                onExport = { record -> exportMarkdown(historyReportMarkdown(record)) },
+                onSendToChat = { record ->
+                    val markdown = historyReportMarkdown(record)
+                    historyDetail = null
+                    onSendToChat(markdown)
+                },
             )
         },
     ) {
@@ -306,6 +399,8 @@ internal fun DeepResearchScreen(onBack: () -> Unit) {
                         clipboard.setText(AnnotatedString(state.reportMarkdown))
                         copied = true
                     },
+                    onExport = { exportMarkdown(currentReportMarkdown()) },
+                    onSendToChat = { onSendToChat(currentReportMarkdown()) },
                 )
             }
         }
@@ -656,12 +751,15 @@ private fun ResearchSourceRow(source: ResearchSourceItem) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ResearchReportCard(
     markdown: String,
     copied: Boolean,
     streaming: Boolean,
     onCopy: () -> Unit,
+    onExport: () -> Unit,
+    onSendToChat: () -> Unit,
 ) {
     Card(modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 10.dp)) {
         Column(
@@ -672,23 +770,37 @@ private fun ResearchReportCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "研究报告",
-                        style = MiuixTheme.textStyles.title4,
-                        color = MiuixTheme.colorScheme.onSurface,
-                    )
-                    if (streaming) InfiniteProgressIndicator(size = 12.dp)
-                }
+                Text(
+                    text = "研究报告",
+                    style = MiuixTheme.textStyles.title4,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                if (streaming) InfiniteProgressIndicator(size = 12.dp)
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 TextButton(
                     text = if (copied) "已复制" else "复制报告",
                     onClick = onCopy,
+                    minHeight = 32.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                )
+                TextButton(
+                    text = "导出 .md",
+                    onClick = onExport,
+                    minHeight = 32.dp,
+                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                )
+                TextButton(
+                    text = "发往对话",
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    onClick = onSendToChat,
                     minHeight = 32.dp,
                     insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 )
@@ -804,10 +916,14 @@ private fun ResearchHistoryRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ResearchHistoryDetailDialog(
     record: ResearchReportRecord?,
     onDismiss: () -> Unit,
+    onCopy: (ResearchReportRecord) -> Unit,
+    onExport: (ResearchReportRecord) -> Unit,
+    onSendToChat: (ResearchReportRecord) -> Unit,
 ) {
     GlassDialog(
         show = record != null,
@@ -854,17 +970,42 @@ private fun ResearchHistoryDetailDialog(
                     }
                 }
             }
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                TextButton(
+                    text = "复制",
+                    onClick = { onCopy(record) },
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                )
+                TextButton(
+                    text = "导出 .md",
+                    onClick = { onExport(record) },
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                )
+                TextButton(
+                    text = "发往对话",
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    onClick = { onSendToChat(record) },
+                    minHeight = 36.dp,
+                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                )
                 GlassDialogButton(
                     onClick = onDismiss,
                     role = GlassDialogButtonRole.Normal,
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Text(text = "关闭", style = MiuixTheme.textStyles.button)
+                    Text(
+                        text = "关闭",
+                        style = MiuixTheme.textStyles.button,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -885,3 +1026,54 @@ private fun DeepResearchPhase.stageLabel(): String = when (this) {
 
 private fun formatResearchTimestamp(timestamp: Long): String =
     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(timestamp))
+
+/**
+ * 默认导出文件名：`deep-research-<yyyyMMdd-HHmmss>.md`。
+ */
+private fun researchExportFileName(): String {
+    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+    return "deep-research-$stamp.md"
+}
+
+/**
+ * 把研究报告整理成标准 Markdown：一级标题、生成时间 / 模型 / 来源数量元信息、
+ * 正文以及按序号排列的参考来源列表。
+ *
+ * @param topic 研究课题，用作报告标题。
+ * @param modelDisplayName 生成报告所用模型的展示名。
+ * @param createdAt 报告生成时间戳（毫秒）。
+ * @param reportMarkdown 模型产出的 Markdown 正文。
+ * @param sources 本次研究抓取到的来源列表。
+ */
+private fun buildResearchMarkdown(
+    topic: String,
+    modelDisplayName: String,
+    createdAt: Long,
+    reportMarkdown: String,
+    sources: List<ResearchSourceItem>,
+): String {
+    val title = topic.trim().ifEmpty { "深度研究报告" }
+    val body = reportMarkdown.trim()
+    return buildString {
+        append("# ").append(title).append("\n\n")
+        append("> 生成时间：").append(formatResearchTimestamp(createdAt)).append("  \n")
+        append("> 研究模型：").append(modelDisplayName.trim().ifEmpty { "默认模型" }).append("  \n")
+        append("> 参考来源：").append(sources.size).append(" 个").append("\n\n")
+        append("---").append("\n\n")
+        append(body.ifEmpty { "（本次研究未产出正文内容）" }).append("\n")
+        if (sources.isNotEmpty()) {
+            append("\n## 参考来源\n\n")
+            sources.sortedBy { it.index }.forEach { source ->
+                val url = source.url.trim()
+                val label = source.title.trim().ifEmpty { url }
+                    .replace("[", "\\[")
+                    .replace("]", "\\]")
+                append("${source.index}. [").append(label).append("](").append(url).append(")")
+                if (source.fetchedChars > 0) {
+                    append(" · 已抓取 ").append(source.fetchedChars).append(" 字")
+                }
+                append("\n")
+            }
+        }
+    }
+}

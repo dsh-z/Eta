@@ -55,6 +55,7 @@ import io.github.mangi.eta.agent.workflow.WorkflowStep
 import io.github.mangi.eta.agent.workflow.WorkflowStepRunResult
 import io.github.mangi.eta.agent.workflow.WorkflowStepType
 import io.github.mangi.eta.agent.workflow.defaultTitle
+import io.github.mangi.eta.agent.workflow.workflowRequiresInput
 import io.github.mangi.eta.ui.components.DshPalette
 import io.github.mangi.eta.ui.components.DshSurfaceCard
 import io.github.mangi.eta.ui.components.DshTagBadge
@@ -84,14 +85,21 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 /**
  * 可视化工作流编排页。
  *
- * 角色：工作流配置 CRUD + 一键试跑。接线由汇总阶段负责（本文件只暴露
- * `WorkflowsScreen(onBack)`），不触碰导航与设置入口。
+ * 角色：工作流配置 CRUD + 一键试跑 + 结果回流。
+ * - [onSendToChat]：把一次成功运行的最终输出直接发到对话；
+ * - [onCreateScheduledTask]：以 `workflow:<id>` 为提示词跳到定时任务创建页。
+ *
+ * 两个回调都带默认空实现，导航层未接线时页面照常可用。
  *
  * 说明：本页新增文案暂以中文常量内联，避免在四路并发阶段改动 strings.xml
  * 造成资源表冲突；汇总接线时可统一外置为 R.string。
  */
 @Composable
-internal fun WorkflowsScreen(onBack: () -> Unit) {
+internal fun WorkflowsScreen(
+    onBack: () -> Unit,
+    onSendToChat: (String) -> Unit = {},
+    onCreateScheduledTask: (initialName: String, initialPrompt: String) -> Unit = { _, _ -> },
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
@@ -101,6 +109,10 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
     var editing by remember { mutableStateOf<WorkflowDefinition?>(null) }
     var deleting by remember { mutableStateOf<WorkflowDefinition?>(null) }
     var runningWorkflow by remember { mutableStateOf<WorkflowDefinition?>(null) }
+    // 需要动态入参的工作流先挂起，等用户确认参数后再真正开跑。
+    var pendingInputWorkflow by remember { mutableStateOf<WorkflowDefinition?>(null) }
+    // 记录本次运行使用的入参，供「再次运行」复用而不必重新输入。
+    var lastRunInput by remember { mutableStateOf("") }
     // 试跑跑在 IO 线程，面板状态必须线程安全：统一走 MutableStateFlow，再由 Compose 收集。
     val runPanelFlow = remember { MutableStateFlow<WorkflowRunPanelState?>(null) }
     val runPanel by runPanelFlow.collectAsStateWithLifecycle()
@@ -119,21 +131,28 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
         onDispose { runJob?.cancel() }
     }
 
-    val startRun: (WorkflowDefinition) -> Unit = { workflow ->
+    val startRun: (WorkflowDefinition, String) -> Unit = { workflow, userInput ->
         runJob?.cancel()
+        lastRunInput = userInput
         runningWorkflow = workflow
         runPanelFlow.value = WorkflowRunPanelState(workflowName = workflow.name.ifBlank { workflow.id })
         // 工作流步骤含阻塞式模型 / Shell / HTTP 调用，整段试跑放到 Dispatchers.IO，避免主线程 ANR。
         runJob = scope.launch(Dispatchers.IO) {
             val result = try {
-                WorkflowRunner.run(context, workflow) { index, stepResult ->
-                    val current = runPanelFlow.value ?: return@run
-                    runPanelFlow.value = if (stepResult == null) {
-                        current.copy(activeIndex = index)
-                    } else {
-                        current.copy(activeIndex = -1, results = current.results + stepResult)
-                    }
-                }
+                WorkflowRunner.run(
+                    context = context,
+                    workflow = workflow,
+                    allowShell = true,
+                    userInput = userInput,
+                    onStepProgress = progress@{ index, stepResult ->
+                        val current = runPanelFlow.value ?: return@progress
+                        runPanelFlow.value = if (stepResult == null) {
+                            current.copy(activeIndex = index)
+                        } else {
+                            current.copy(activeIndex = -1, results = current.results + stepResult)
+                        }
+                    },
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -154,6 +173,23 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
                 errorMessage = result.errorMessage,
             )
         }
+    }
+
+    /** 含 `{{input}}` 的工作流先收集参数；其余保持一键直跑。 */
+    val requestRun: (WorkflowDefinition) -> Unit = { workflow ->
+        if (workflowRequiresInput(workflow)) {
+            pendingInputWorkflow = workflow
+        } else {
+            startRun(workflow, "")
+        }
+    }
+
+    /** 卡片与运行面板共用的「转定时任务」：触发码固定为 `workflow:<id>`。 */
+    val scheduleTask: (WorkflowDefinition) -> Unit = { workflow ->
+        onCreateScheduledTask(
+            workflow.name.ifBlank { workflow.id },
+            "workflow:${workflow.id}",
+        )
     }
 
     val saveWorkflow: (WorkflowDefinition) -> Unit = { draft ->
@@ -208,8 +244,9 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
             item(key = workflow.id) {
                 WorkflowCard(
                     workflow = workflow,
-                    onRun = { startRun(workflow) },
+                    onRun = { requestRun(workflow) },
                     onEdit = { editing = workflow },
+                    onScheduleTask = { scheduleTask(workflow) },
                     onCopyTrigger = {
                         val code = "workflow:${workflow.id}"
                         scope.launch {
@@ -269,7 +306,9 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
                 runJob?.cancel()
                 runPanelFlow.value = runPanelFlow.value?.copy(running = false)
             },
-            onRerun = { startRun(workflow) },
+            onRerun = { startRun(workflow, lastRunInput) },
+            onSendToChat = onSendToChat,
+            onScheduleTask = { scheduleTask(workflow) },
             onDismiss = {
                 runJob?.cancel()
                 runJob = null
@@ -277,6 +316,79 @@ internal fun WorkflowsScreen(onBack: () -> Unit) {
                 runPanelFlow.value = null
             },
         )
+    }
+
+    pendingInputWorkflow?.let { workflow ->
+        WorkflowRunInputDialog(
+            workflow = workflow,
+            onDismiss = { pendingInputWorkflow = null },
+            onConfirm = { input ->
+                pendingInputWorkflow = null
+                startRun(workflow, input)
+            },
+        )
+    }
+}
+
+/** 运行前收集 `{{input}}` 参数；确认后把文本原样交给 [WorkflowRunner.run] 的 `userInput`。 */
+@Composable
+private fun WorkflowRunInputDialog(
+    workflow: WorkflowDefinition,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var inputText by remember(workflow.id) { mutableStateOf("") }
+    val inputState = rememberDraftTextFieldState(inputText) { inputText = it }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        DshSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Text(
+                text = "运行参数：${workflow.name.ifBlank { workflow.id }}",
+                style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+                color = MiuixTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "该工作流的步骤里包含 {{input}}，运行前需要先填写本次参数；" +
+                    "参数会同时替换所有 {{input}} 占位符。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+            Spacer(Modifier.height(10.dp))
+            TextField(
+                state = inputState,
+                lineLimits = TextFieldLineLimits.Default,
+                label = "运行参数",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 84.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                DshTagBadge(
+                    text = "取消",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    onClick = onDismiss,
+                )
+                Spacer(Modifier.width(8.dp))
+                DshTagBadge(
+                    text = "开始运行",
+                    color = MiuixTheme.colorScheme.primary,
+                    onClick = { onConfirm(inputState.text.toString()) },
+                )
+            }
+        }
     }
 }
 
@@ -306,12 +418,14 @@ private fun EmptyWorkflowsCard(onCreate: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkflowCard(
     workflow: WorkflowDefinition,
     onRun: () -> Unit,
     onEdit: () -> Unit,
     onCopyTrigger: () -> Unit,
+    onScheduleTask: () -> Unit,
     onDelete: () -> Unit,
 ) {
     DshSurfaceCard(
@@ -365,12 +479,30 @@ private fun WorkflowCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (workflowRequiresInput(workflow)) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "运行时需填写 {{input}} 参数",
+                fontSize = 11.5.sp,
+                color = DshPalette.orange(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Spacer(Modifier.height(10.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             DshTagBadge(
                 text = "编辑",
                 color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                 onClick = onEdit,
+            )
+            DshTagBadge(
+                text = "定时任务",
+                color = MiuixTheme.colorScheme.primary,
+                onClick = onScheduleTask,
             )
             DshTagBadge(
                 text = "复制定时触发码",
@@ -449,6 +581,8 @@ private fun WorkflowRunDialog(
     panel: WorkflowRunPanelState?,
     onStop: () -> Unit,
     onRerun: () -> Unit,
+    onSendToChat: (String) -> Unit,
+    onScheduleTask: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(
@@ -522,7 +656,8 @@ private fun WorkflowRunDialog(
                         color = DshPalette.red(),
                     )
                 }
-                val finishedPanel = panel?.takeIf { !it.running && it.success }
+                // 运行结束且存在输出即可回流：失败时也允许把已完成步骤的产物发到对话。
+                val finishedPanel = panel?.takeIf { !it.running }
                 if (finishedPanel != null && finishedPanel.finalOutput.isNotBlank()) {
                     Column(
                         modifier = Modifier
@@ -544,11 +679,31 @@ private fun WorkflowRunDialog(
                             lineHeight = 17.sp,
                             color = MiuixTheme.colorScheme.onSurface,
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DshTagBadge(
+                                text = "发往对话",
+                                color = MiuixTheme.colorScheme.primary,
+                                onClick = {
+                                    onSendToChat(finishedPanel.finalOutput)
+                                    onDismiss()
+                                },
+                            )
+                        }
                     }
                 }
             }
             Spacer(Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                DshTagBadge(
+                    text = "定时任务",
+                    color = MiuixTheme.colorScheme.primary,
+                    onClick = {
+                        onDismiss()
+                        onScheduleTask()
+                    },
+                )
+                Spacer(Modifier.width(8.dp))
                 DshTagBadge(
                     text = "关闭",
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
@@ -727,8 +882,8 @@ private fun WorkflowEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Text(
-                    text = "占位符：{{prev}} = 上一步输出，{{step1}} / {{step2}} = 第 N 步输出；" +
-                        "越界占位符会保持原样。",
+                    text = "占位符：{{prev}} = 上一步输出，{{step1}} / {{step2}} = 第 N 步输出，" +
+                        "{{input}} = 运行时填写的参数；越界占位符会保持原样。",
                     fontSize = 11.5.sp,
                     lineHeight = 17.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -879,20 +1034,31 @@ private fun StepEditorCard(
             lineHeight = 16.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            TextField(
-                state = timeoutState,
-                lineLimits = TextFieldLineLimits.SingleLine,
-                label = "超时（秒）",
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(8.dp))
+        TextField(
+            state = timeoutState,
+            lineLimits = TextFieldLineLimits.SingleLine,
+            label = "超时（秒）",
+            modifier = Modifier.fillMaxWidth(),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             DshTagBadge(
                 text = "插入 {{prev}}",
                 color = MiuixTheme.colorScheme.primary,
                 onClick = {
                     templateState.setTextAndPlaceCursorAtEnd(
                         templateState.text.toString() + "{{prev}}",
+                    )
+                },
+            )
+            DshTagBadge(
+                text = "插入 {{input}}",
+                color = DshPalette.orange(),
+                onClick = {
+                    templateState.setTextAndPlaceCursorAtEnd(
+                        templateState.text.toString() + "{{input}}",
                     )
                 },
             )
@@ -949,8 +1115,8 @@ private fun stepTemplateLabel(type: WorkflowStepType): String = when (type) {
 }
 
 private fun stepTemplateHint(type: WorkflowStepType): String = when (type) {
-    WorkflowStepType.MODEL_PROMPT -> "支持 {{prev}} / {{stepN}}；纯文本问答，不挂工具。"
-    WorkflowStepType.SHELL -> "例如 df -h /data，非 0 退出码视为失败。"
+    WorkflowStepType.MODEL_PROMPT -> "支持 {{prev}} / {{stepN}} / {{input}}；纯文本问答，不挂工具。"
+    WorkflowStepType.SHELL -> "例如 df -h /data，非 0 退出码视为失败；可用 {{input}} 注入运行参数。"
     WorkflowStepType.HTTP -> "第一行 GET/POST URL；POST 时其余行作为请求体，响应截断 16KB。"
     WorkflowStepType.NOTIFY -> "通知正文，通常填写 {{prev}} 推送上游结果。"
     WorkflowStepType.DELAY -> "例如 30，上限 300 秒。"

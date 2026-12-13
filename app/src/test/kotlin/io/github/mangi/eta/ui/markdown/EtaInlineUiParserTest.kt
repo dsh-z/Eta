@@ -112,6 +112,75 @@ class EtaInlineUiParserTest {
         assertNull(parseEtaUiSpec("""{"blocks":[{"type":"actions","buttons":[{"label":"继续"}]}]}"""))
     }
 
+    @Test
+    fun parsesChecklistWithObjectAndStringItems() {
+        val checklist = requireNotNull(
+            parseEtaUiSpec(
+                """
+                {"blocks":[{"type":"checklist","title":"上线前检查","submitLabel":"确认完成","items":[
+                  {"label":"已备份数据","checked":true},
+                  "已更新文档",
+                  {"label":"已通知团队"}
+                ]}]}
+                """,
+            ),
+        ).blocks.filterIsInstance<EtaUiBlock.Checklist>().single()
+
+        assertEquals("上线前检查", checklist.title)
+        assertEquals("确认完成", checklist.submitLabel)
+        assertEquals(listOf("已备份数据", "已更新文档", "已通知团队"), checklist.items.map { it.label })
+        assertTrue(checklist.items[0].checked)
+        assertFalse(checklist.items[1].checked)
+        assertFalse(checklist.items[2].checked)
+    }
+
+    @Test
+    fun checklistAcceptsAliasesAndFallsBackToDefaultSubmitLabel() {
+        val checklist = requireNotNull(
+            parseEtaUiSpec(
+                """{"blocks":[{"type":"todo","label":"待办","items":["写周报",{"text":"发日报","done":true}]}]}""",
+            ),
+        ).blocks.filterIsInstance<EtaUiBlock.Checklist>().single()
+
+        assertEquals("待办", checklist.title)
+        assertEquals("确认选中", checklist.submitLabel)
+        assertEquals(listOf("写周报", "发日报"), checklist.items.map { it.label })
+        assertFalse(checklist.items[0].checked)
+        assertTrue(checklist.items[1].checked)
+    }
+
+    @Test
+    fun rejectsChecklistWithoutUsableItems() {
+        assertNull(parseEtaUiSpec("""{"blocks":[{"type":"checklist","items":[]}]}"""))
+        assertNull(parseEtaUiSpec("""{"blocks":[{"type":"checklist","title":"空清单"}]}"""))
+        // 只有非法或空文本条目时同样视为空块，回退普通代码块。
+        assertNull(parseEtaUiSpec("""{"blocks":[{"type":"checklist","items":[{"checked":true},"   "]}]}"""))
+    }
+
+    @Test
+    fun formFieldDefaultValueIsParsed() {
+        val form = requireNotNull(
+            parseEtaUiSpec(
+                """
+                {"blocks":[{"type":"form","fields":[
+                  {"key":"name","label":"名称","defaultValue":"Eta"},
+                  {"key":"level","label":"优先级","options":["高","中"],"default":"中"},
+                  {"key":"note","label":"备注","default_value":"无"},
+                  {"key":"extra","label":"补充"}
+                ]}]}
+                """,
+            ),
+        ).blocks.filterIsInstance<EtaUiBlock.Form>().single()
+
+        assertEquals("Eta", form.fields[0].defaultValue)
+        assertTrue(form.fields[0].options.isEmpty())
+        assertEquals("中", form.fields[1].defaultValue)
+        val presetLevel = requireNotNull(form.fields[1].defaultValue)
+        assertTrue(presetLevel in form.fields[1].options)
+        assertEquals("无", form.fields[2].defaultValue)
+        assertNull(form.fields[3].defaultValue)
+    }
+
     private companion object {
         val VALID_SPEC = """
             {
