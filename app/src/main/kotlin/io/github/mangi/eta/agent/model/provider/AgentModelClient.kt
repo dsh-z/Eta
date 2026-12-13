@@ -123,6 +123,7 @@ internal object AgentModelClient {
         initialSupplementIndex: Int = 0,
         roleplayContext: RoleplayRunContext? = null,
         rewriteReply: Boolean = false,
+        pureChatOnly: Boolean = false,
         assistantScreenContext: String = "",
         extraSystemContext: String = "",
         toolFilter: ((JSONArray) -> JSONArray)? = null,
@@ -143,6 +144,7 @@ internal object AgentModelClient {
             roleplayContext = roleplayContext,
             executionContext = executionContext,
             extraSystemContext = extraSystemContext,
+            pureChatOnly = pureChatOnly,
         ).toMutableList()
         if (rewriteReply) {
             messages[messages.lastIndex] = AgentMessage.userText(
@@ -171,9 +173,10 @@ internal object AgentModelClient {
             roleplayContext,
             executionContext,
             extraSystemContext,
+            pureChatOnly = pureChatOnly,
         ).size
         fun toolsFor(capabilities: AgentToolCapabilities): List<AgentToolDefinition> {
-            if (rewriteReply) return emptyList()
+            if (rewriteReply || pureChatOnly) return emptyList()
             val tools = AgentToolCatalog.build(
                 terminalTools = config.terminalTools,
                 browserTools = config.browserTools,
@@ -218,6 +221,7 @@ internal object AgentModelClient {
                     roleplayContext,
                     executionContext,
                     extraSystemContext,
+                    pureChatOnly = pureChatOnly,
                 )
                 for (index in systemMessages.indices) {
                     messages[index] = systemMessages[index]
@@ -247,10 +251,13 @@ internal object AgentModelClient {
             // 目录在运行内只增不减，可见不再等于可用：执行前用同一规则复核，
             // 中途失去的能力返回与目录过滤一致的错误码，而不是让底层接口给出含糊的失败。
             toolExecutor = AgentModelClient.ToolExecutor { call ->
-                val unavailable = AgentToolRequirements.find(call.name)
-                    ?.let { capabilitiesProvider().unavailableCode(call.name) }
+                val repairedCall = call.copy(
+                    argumentsJson = ToolCallJsonRepair.repairToolArgumentsJson(call.argumentsJson),
+                )
+                val unavailable = AgentToolRequirements.find(repairedCall.name)
+                    ?.let { capabilitiesProvider().unavailableCode(repairedCall.name) }
                 if (unavailable == null) {
-                    toolExecutor.execute(call)
+                    toolExecutor.execute(repairedCall)
                 } else {
                     ToolResult(
                         JSONObject().put("ok", false).put("code", unavailable)
@@ -331,16 +338,17 @@ internal object AgentModelClient {
             )
         }
         if (extraBodyJson.isNotBlank()) {
-            runCatching { JSONObject(extraBodyJson) }
-                .getOrElse { throwable ->
-                    error(
-                        AppStrings.get(
-                            R.string.model_err_extra_body_invalid,
-                            "额外请求体 JSON 无效：%1\$s",
-                            throwable.message ?: throwable.javaClass.simpleName,
-                        )
+            try {
+                JSONObject(extraBodyJson)
+            } catch (throwable: Throwable) {
+                error(
+                    AppStrings.get(
+                        R.string.model_err_extra_body_invalid,
+                        "额外请求体 JSON 无效：%1\$s",
+                        throwable.message ?: throwable.javaClass.simpleName,
                     )
-                }
+                )
+            }
         }
     }
 

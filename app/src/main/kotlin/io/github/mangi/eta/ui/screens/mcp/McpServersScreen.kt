@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -54,6 +55,8 @@ import io.github.mangi.eta.data.model.McpDiscoveryTruncation
 import io.github.mangi.eta.data.model.McpProtocolMode
 import io.github.mangi.eta.data.model.McpServerSetting
 import io.github.mangi.eta.data.model.McpToolDefinition
+import io.github.mangi.eta.data.repository.McpPresetCatalog
+import io.github.mangi.eta.data.repository.McpServerPreset
 import io.github.mangi.eta.data.repository.McpServerRepository
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.ListEmptyState
@@ -101,6 +104,8 @@ internal fun McpServersScreen(
     val scope = rememberCoroutineScope()
     val servers by McpServerRepository.serversFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     var showAdd by remember { mutableStateOf(false) }
+    var showPresets by remember { mutableStateOf(false) }
+    var installingPresetId by remember { mutableStateOf<String?>(null) }
     val nameState = remember { TextFieldState() }
     val urlState = remember { TextFieldState() }
     val tokenState = remember { TextFieldState() }
@@ -251,6 +256,121 @@ internal fun McpServersScreen(
                     )
                 }
             }
+
+            GlassDialog(
+                show = showPresets,
+                backdrop = currentGlassOverlayBackdrop(),
+                title = "推荐远程 MCP 预设库",
+                summary = "手机端直连 Streamable HTTP 端点，免 Key 服务支持一键发现工具并添加",
+                onDismissRequest = { if (installingPresetId == null) showPresets = false },
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 500.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val grouped = remember { McpPresetCatalog.presets.groupBy { it.category } }
+                    grouped.forEach { (category, list) ->
+                        Text(
+                            text = category,
+                            style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
+                            color = MiuixTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        list.forEach { preset ->
+                            val installed = McpPresetCatalog.isInstalled(preset, servers)
+                            val busy = installingPresetId == preset.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MiuixTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.55f))
+                                    .clickable(enabled = !installed && installingPresetId == null) {
+                                        if (preset.requiresToken) {
+                                            nameState.setTextAndPlaceCursorAtEnd(preset.name)
+                                            urlState.setTextAndPlaceCursorAtEnd(preset.url)
+                                            tokenState.clearText()
+                                            error = null
+                                            showPresets = false
+                                            showAdd = true
+                                        } else {
+                                            scope.launch {
+                                                installingPresetId = preset.id
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        val draft = preset.toDraftSetting()
+                                                        val discovered = McpServerManager.discover(draft, "")
+                                                        McpServerRepository.add(discovered, "")
+                                                    }
+                                                }
+                                                installingPresetId = null
+                                                res.onSuccess { added ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已添加 ${added.name}（发现 ${added.tools.size} 个工具）",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }.onFailure { err ->
+                                                    nameState.setTextAndPlaceCursorAtEnd(preset.name)
+                                                    urlState.setTextAndPlaceCursorAtEnd(preset.url)
+                                                    tokenState.clearText()
+                                                    error = err.message ?: resources.getString(R.string.mcp_connection_failed)
+                                                    showPresets = false
+                                                    showAdd = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = preset.name,
+                                        style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MiuixTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = preset.summary,
+                                        style = MiuixTheme.textStyles.footnote2,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        installed -> "已添加"
+                                        busy -> "连接中…"
+                                        preset.requiresToken -> "填 Key"
+                                        else -> "一键添加"
+                                    },
+                                    style = MiuixTheme.textStyles.footnote2.copy(fontWeight = FontWeight.SemiBold),
+                                    color = when {
+                                        installed -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                        else -> MiuixTheme.colorScheme.primary
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        TextButton(
+                            text = "关闭",
+                            enabled = installingPresetId == null,
+                            onClick = { showPresets = false },
+                        )
+                    }
+                }
+            }
         },
     ) {
         item(key = "host") {
@@ -266,6 +386,20 @@ internal fun McpServersScreen(
                         ?.let { stringResource(R.string.mcp_host_status_running, it) }
                         ?: stringResource(R.string.mcp_host_entry_summary_stopped),
                     onClick = { onNavigate(AppRoute.McpServerHost) },
+                )
+            }
+        }
+        item(key = "presets") {
+            val installedCount = McpPresetCatalog.presets.count { McpPresetCatalog.isInstalled(it, servers) }
+            Card(
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 12.dp),
+            ) {
+                ArrowPreference(
+                    title = "推荐远程 MCP 预设库",
+                    summary = "内置 ${McpPresetCatalog.presets.size} 个精选公共/官方端点（含免 Key 即用 · 已添加 $installedCount 个）",
+                    onClick = { showPresets = true },
                 )
             }
         }

@@ -5,6 +5,7 @@ import io.github.mangi.eta.agent.model.AgentConversationCodec
 import io.github.mangi.eta.agent.model.provider.AgentModelClient.ConversationMessage
 import io.github.mangi.eta.agent.roleplay.RoleplayHistoryProjection
 import io.github.mangi.eta.agent.roleplay.RoleplayMessageState
+import io.github.mangi.eta.agent.runtime.AgentAppContext
 import io.github.mangi.eta.data.db.ChunkedTextDao
 import io.github.mangi.eta.data.db.ConversationDao
 import io.github.mangi.eta.data.db.ConversationEntity
@@ -101,6 +102,9 @@ internal object ConversationBranchRepository {
             // restore/store 会为新 owner 重建长文本块，不能复制指向源消息的分块引用。
             dao.insertMessages(copies)
             after = page.last().sortIndex
+        }
+        AgentAppContext.resolve()?.let { appContext ->
+            ContextPinAndPruneRepository.recordBranchEdge(appContext, sourceId, branchId, title, now)
         }
     }
 

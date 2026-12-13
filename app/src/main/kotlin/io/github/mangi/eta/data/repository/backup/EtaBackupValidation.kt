@@ -102,6 +102,7 @@ internal object EtaBackupValidation {
                 memoryBytes = header.memoryMd.toByteArray(Charsets.UTF_8).size,
                 characterCount = header.roleplay?.characters?.size ?: 0,
                 projectCount = header.projects.size,
+                includesApiKeys = header.includesApiKeys,
             )
         } catch (failure: IllegalArgumentException) {
             if (failure is EtaBackupException) throw failure

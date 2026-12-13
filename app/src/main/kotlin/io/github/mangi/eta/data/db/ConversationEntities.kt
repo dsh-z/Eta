@@ -75,6 +75,65 @@ internal data class ConversationIdentity(
 
 internal data class ConversationMessageContent(val id: String, val content: String)
 
+internal data class ConversationUsageRow(
+    val conversationId: String,
+    val conversationTitle: String,
+    val updatedAt: Long,
+    val modelId: String?,
+    val projectId: String?,
+    val inputTokens: Int?,
+    val outputTokens: Int?,
+    val reasoningTokens: Int?,
+    val cachedTokens: Int?,
+    val cacheWriteTokens: Int?,
+    val decodeMs: Long?,
+    val decodeTokens: Int?,
+    val createdAt: Long = updatedAt,
+    val contextTokens: Int? = null,
+    val stepCount: Int? = null,
+    val llmMs: Long? = null,
+    val toolMs: Long? = null,
+    val ttftMs: Long? = null,
+    val sortIndex: Int = 0,
+)
+
+internal data class ConversationToolCallRow(
+    val conversationId: String,
+    val toolName: String,
+    val updatedAt: Long,
+    val callCount: Int,
+    val successCount: Int = callCount,
+    val failedCount: Int = 0,
+)
+
+internal data class ConversationSkillCallRow(
+    val conversationId: String,
+    val toolName: String,
+    val argumentsSummary: String?,
+    val updatedAt: Long,
+)
+
+internal data class ConversationCommandCallRow(
+    val conversationId: String,
+    val toolName: String,
+    val argumentsSummary: String?,
+    val toolStatus: String?,
+    val updatedAt: Long,
+)
+
+internal data class ConversationCategoryCharRow(
+    val conversationId: String,
+    val messageType: String,
+    val totalChars: Long,
+    val messageCount: Int,
+)
+
+internal data class ConversationLastUserRow(
+    val id: String,
+    val conversationId: String,
+    val content: String,
+)
+
 @Serializable
 @Entity(
     tableName = "conversation_context_checkpoints",

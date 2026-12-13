@@ -21,6 +21,7 @@ internal class AgentContextCompactor(
     private val mainSessionId: String? = null,
     private val messageProjector: ((List<AgentMessage>) -> List<AgentMessage>)? = null,
     private val enableCacheReuse: Boolean = false,
+    private val pinnedSnippetsProvider: () -> List<String> = ::emptyList,
 ) {
     data class CompactionOutcome(
         val messages: List<AgentMessage>,
@@ -139,11 +140,12 @@ internal class AgentContextCompactor(
             append(" 按 query 检索或按 message_index 分页展开。]\n")
         }
 
+        val pinnedBlock = buildPinnedBlock(pinnedSnippetsProvider(), summaryResult.summary.length)
         val result = buildList {
             for (index in 0 until systemCount) add(messages[index])
             add(
                 AgentMessage.assistant(
-                    content = "$archiveHeader${summaryResult.summary}",
+                    content = "$archiveHeader${summaryResult.summary}$pinnedBlock",
                     summaryMeta = AgentCompactionSummaryMeta(
                         archiveId = archiveId,
                         compactedUserTurns = covered,
@@ -187,6 +189,21 @@ internal class AgentContextCompactor(
         } else {
             message
         }
+
+    private fun buildPinnedBlock(snippets: List<String>, summaryLength: Int): String {
+        if (snippets.isEmpty()) return ""
+        val maxTotal = (summaryLength / 2).coerceIn(240, 1400)
+        val lines = mutableListOf<String>()
+        var used = 0
+        for (raw in snippets) {
+            val clean = raw.replace(Regex("\\s+"), " ").trim().take(180)
+            if (clean.isEmpty()) continue
+            if (used + clean.length + 4 > maxTotal && lines.isNotEmpty()) break
+            lines += "- $clean"
+            used += clean.length + 4
+        }
+        return if (lines.isEmpty()) "" else "\n\n[用户锚定保护的关键记忆（务必保留并继续遵守）：\n${lines.joinToString("\n")}\n]"
+    }
 
     private fun estimatedContextSize(messages: List<AgentMessage>, sensitiveIds: Set<String>): Int =
         AgentConversationCodec.encodedSize(AgentConversationCodec.transcript(messages, 0, sensitiveIds))

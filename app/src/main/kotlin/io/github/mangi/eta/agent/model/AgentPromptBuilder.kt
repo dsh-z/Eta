@@ -47,6 +47,7 @@ internal object AgentPromptBuilder {
         roleplayContext: RoleplayRunContext? = null,
         executionContext: TerminalExecutionContext? = null,
         extraSystemContext: String = "",
+        pureChatOnly: Boolean = false,
     ): List<AgentMessage> = buildList {
         addAll(
             buildSystemMessages(
@@ -57,6 +58,7 @@ internal object AgentPromptBuilder {
                 roleplayContext = roleplayContext,
                 executionContext = executionContext,
                 extraSystemContext = extraSystemContext,
+                pureChatOnly = pureChatOnly,
             ),
         )
         history.forEach { item ->
@@ -80,9 +82,25 @@ internal object AgentPromptBuilder {
         roleplayContext: RoleplayRunContext? = null,
         executionContext: TerminalExecutionContext? = null,
         extraSystemContext: String = "",
+        pureChatOnly: Boolean = false,
     ): List<AgentMessage.System> = buildList {
         if (roleplayContext == null && config.systemPrompt.isNotBlank()) {
             add(AgentMessage.system(config.systemPrompt))
+        }
+        if (pureChatOnly) {
+            add(
+                AgentMessage.system(
+                    "当前配置的模型：${JSONObject.quote(config.model)}。询问所用模型时按当前配置的模型回答。" +
+                        "模型名称可能是服务商别名，不据此推断未确认的部署版本、知识截止日期或能力。\n" +
+                        "当前处于纯文本问答对比模式，不具备设备控制、本地读取或外部工具能力；请直接基于自身知识回答用户问题，" +
+                        "若涉及需要实时数据或本地设备操作而无法确认的信息请如实说明，不要输出工具调用标签或伪造工具结果。" +
+                        "使用用户的语言回答，保持自然、准确，并使用合法且克制的 GitHub Flavored Markdown 排版。",
+                ),
+            )
+            if (extraSystemContext.isNotBlank()) {
+                add(AgentMessage.system(extraSystemContext))
+            }
+            return@buildList
         }
         add(
             AgentMessage.system(
@@ -110,6 +128,7 @@ internal object AgentPromptBuilder {
                     } else {
                         "当前尚未确认可用的设备 Root 授权，只能使用本轮公开的工具与已确认授权的数据来源；这不代表设备不支持 Root。"
                     }) +
+                    "若用户要求把某个常用指令、模板或对话思路保存为斜杠预设（或在允许 AI 管理预设时整理预设库），且 manage_prompt_presets 当前已公开，可调用它直接添加、更新或查看预设。" +
                     "结论必须说明实际证据与不确定性，不得编造未取得的数据。" +
                     "分析用户习惯或近况时，区分观察到的事实与推测，不根据零散记录断言用户的性格、动机或心理状态。" +
                     (if (roleplayContext == null) {

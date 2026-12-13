@@ -170,6 +170,74 @@ internal interface ConversationDao : ChunkedTextDao {
     @Query("SELECT DISTINCT conversation_id FROM conversation_messages WHERE type = 'system_notice' AND content IN (:codes)")
     suspend fun searchSystemNotices(codes: List<String>): List<String>
 
+    @Query(
+        "SELECT m.conversation_id AS conversationId, c.title AS conversationTitle, " +
+            "c.updated_at AS updatedAt, c.created_at AS createdAt, " +
+            "c.model_id AS modelId, c.project_id AS projectId, " +
+            "m.input_tokens AS inputTokens, m.output_tokens AS outputTokens, " +
+            "m.reasoning_tokens AS reasoningTokens, m.cached_tokens AS cachedTokens, " +
+            "m.cache_write_tokens AS cacheWriteTokens, m.decode_ms AS decodeMs, " +
+            "m.decode_tokens AS decodeTokens, m.context_tokens AS contextTokens, " +
+            "m.step_count AS stepCount, m.llm_ms AS llmMs, m.tool_ms AS toolMs, " +
+            "m.ttft_ms AS ttftMs, m.sort_index AS sortIndex " +
+            "FROM conversation_messages m " +
+            "INNER JOIN conversations c ON c.id = m.conversation_id " +
+            "WHERE m.type = 'assistant' " +
+            "AND (m.input_tokens IS NOT NULL OR m.output_tokens IS NOT NULL OR m.cached_tokens IS NOT NULL)",
+    )
+    suspend fun usageMetricRows(): List<ConversationUsageRow>
+
+    @Query(
+        "SELECT m.conversation_id AS conversationId, m.tool_name AS toolName, " +
+            "MAX(c.updated_at) AS updatedAt, COUNT(*) AS callCount, " +
+            "SUM(CASE WHEN m.tool_status = 'Success' THEN 1 ELSE 0 END) AS successCount, " +
+            "SUM(CASE WHEN m.tool_status IS NOT NULL AND m.tool_status != '' AND m.tool_status != 'Success' AND m.tool_status != 'Running' THEN 1 ELSE 0 END) AS failedCount " +
+            "FROM conversation_messages m " +
+            "INNER JOIN conversations c ON c.id = m.conversation_id " +
+            "WHERE m.type = 'tool' AND m.tool_name IS NOT NULL AND m.tool_name != '' " +
+            "GROUP BY m.conversation_id, m.tool_name",
+    )
+    suspend fun usageToolCallRows(): List<ConversationToolCallRow>
+
+    @Query(
+        "SELECT m.conversation_id AS conversationId, m.tool_name AS toolName, " +
+            "m.arguments_summary AS argumentsSummary, c.updated_at AS updatedAt " +
+            "FROM conversation_messages m " +
+            "INNER JOIN conversations c ON c.id = m.conversation_id " +
+            "WHERE m.type = 'tool' AND (m.tool_name = 'skills_read' OR m.tool_name = 'skills_read_resource')",
+    )
+    suspend fun usageSkillCallRows(): List<ConversationSkillCallRow>
+
+    @Query(
+        "SELECT m.conversation_id AS conversationId, m.tool_name AS toolName, " +
+            "m.arguments_summary AS argumentsSummary, m.tool_status AS toolStatus, c.updated_at AS updatedAt " +
+            "FROM conversation_messages m INNER JOIN conversations c ON c.id = m.conversation_id " +
+            "WHERE m.type = 'tool' AND m.tool_name IS NOT NULL AND m.tool_name != ''",
+    )
+    suspend fun usageCommandCallRows(): List<ConversationCommandCallRow>
+
+    @Query(
+        "SELECT conversation_id AS conversationId, type AS messageType, " +
+            "COALESCE(SUM(LENGTH(content)), 0) AS totalChars, COUNT(*) AS messageCount " +
+            "FROM conversation_messages GROUP BY conversation_id, type",
+    )
+    suspend fun usageCategoryCharRows(): List<ConversationCategoryCharRow>
+
+    @Query(
+        "SELECT m.id AS id, m.conversation_id AS conversationId, m.content AS content " +
+            "FROM conversation_messages m " +
+            "INNER JOIN (" +
+            "SELECT conversation_id, MAX(sort_index) AS max_idx " +
+            "FROM conversation_messages WHERE type = 'user' GROUP BY conversation_id" +
+            ") latest ON m.conversation_id = latest.conversation_id AND m.sort_index = latest.max_idx",
+    )
+    suspend fun usageLastUserMessageRows(): List<ConversationLastUserRow>
+
+    suspend fun usageLastUserMessages(): Map<String, String> =
+        usageLastUserMessageRows().associate { row ->
+            row.conversationId to restoreText("conversation_messages", row.id, "content", row.content)
+        }
+
     @Query("SELECT id, conversation_id, type, content, tool_name, arguments_summary, result_summary, tools_json " +
         "FROM conversation_messages ORDER BY conversation_id, sort_index")
     fun messageSearchCursor(): Cursor
@@ -183,6 +251,9 @@ internal interface ConversationDao : ChunkedTextDao {
     @Query("UPDATE conversation_messages SET content = :content, is_edited = CASE WHEN type = 'user' THEN 1 ELSE is_edited END " +
         "WHERE conversation_id = :conversationId AND id = :messageId")
     suspend fun updateMessageContentRow(conversationId: String, messageId: String, content: String)
+
+    @Query("UPDATE conversation_messages SET result_summary = :summary WHERE conversation_id = :conversationId AND id = :messageId")
+    suspend fun updateToolResultSummary(conversationId: String, messageId: String, summary: String)
 
     @Transaction
     suspend fun updateMessageContent(conversationId: String, messageId: String, content: String): Boolean {

@@ -1,12 +1,14 @@
 package io.github.mangi.eta.agent.model
 
 import io.github.mangi.eta.R
+import io.github.mangi.eta.agent.runtime.AgentAppContext
 import io.github.mangi.eta.agent.runtime.ipc.AgentEvent
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.agent.runtime.AgentTokenUsage
 import io.github.mangi.eta.agent.roleplay.RoleplayRunContext
 import io.github.mangi.eta.agent.subagent.AgentSubagentToolCatalog
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.data.repository.ContextPinAndPruneRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -85,6 +87,9 @@ internal class AgentLoop(
         mainSessionId = sessionId,
         messageProjector = { source -> roleplayContext?.projectMessages(source) ?: source },
         enableCacheReuse = true,
+        pinnedSnippetsProvider = {
+            AgentAppContext.resolve()?.let { ContextPinAndPruneRepository.loadPinnedSnippets(it, sessionId) }.orEmpty()
+        },
     )
     private var supplementIndex = initialSupplementIndex
 

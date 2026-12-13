@@ -186,7 +186,10 @@ internal object ProtocolCompat {
             ANTHROPIC_DEFAULT_MAX_TOKENS
         }
         val isOfficialAnthropic = resolvedSource == ProviderSourceTypes.ANTHROPIC
-        val supportsCacheControl = resolvedSource != ProviderSourceTypes.DEEPSEEK
+        val isCustomNonClaude = resolvedSource == ProviderSourceTypes.CUSTOM && "claude" !in normalizedModel
+        val isDeepSeekModel = resolvedSource == ProviderSourceTypes.DEEPSEEK ||
+            (resolvedSource == ProviderSourceTypes.CUSTOM && "deepseek" in normalizedModel)
+        val supportsCacheControl = !isDeepSeekModel
         val isFireworksHost = host == "api.fireworks.ai" || host.endsWith(".fireworks.ai")
         return AnthropicProtocolCompat(
             sourceType = resolvedSource,
@@ -194,7 +197,8 @@ internal object ProtocolCompat {
             supportsCacheControlOnTools = supportsCacheControl && !isFireworksHost,
             thinkingMode = if (
                 resolvedSource == ProviderSourceTypes.DEEPSEEK ||
-                resolvedSource == ProviderSourceTypes.MOONSHOT
+                resolvedSource == ProviderSourceTypes.MOONSHOT ||
+                isCustomNonClaude
             ) {
                 AnthropicThinkingMode.ENABLED
             } else {

@@ -2,7 +2,9 @@ package io.github.mangi.eta.data.provider
 
 import io.github.mangi.eta.agent.model.provider.ProviderUrls
 import io.github.mangi.eta.data.model.Model
+import io.github.mangi.eta.data.model.ModelReasoningCapabilities
 import io.github.mangi.eta.data.model.ModelSource
+import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.model.CustomProviderSetting
 import io.github.mangi.eta.data.model.GeminiProviderSetting
 import io.github.mangi.eta.data.model.OpenAiCompatibleProviderSetting
@@ -558,21 +560,50 @@ internal object OfficialModelCatalog {
         return modelsForProvider(provider).filter { it.modelId in addedIds }
     }
 
+    internal data class InferredModelProfile(
+        val catalogId: String?,
+        val model: Model,
+        val exactCatalogMatch: Boolean,
+    )
+
+    private val allCatalogEntries: List<Pair<String, Model>> by lazy {
+        modelsByCatalogId.entries.flatMap { (cid, list) -> list.map { cid to it } }
+    }
+
+    private val allCatalogByExactId: Map<String, Pair<String, Model>> by lazy {
+        linkedMapOf<String, Pair<String, Model>>().apply {
+            allCatalogEntries.forEach { pair ->
+                putIfAbsent(pair.second.modelId.lowercase(), pair)
+            }
+        }
+    }
+
+    private val allCatalogByCompactId: Map<String, Pair<String, Model>> by lazy {
+        linkedMapOf<String, Pair<String, Model>>().apply {
+            allCatalogEntries.forEach { pair ->
+                putIfAbsent(compactModelKey(pair.second.modelId), pair)
+            }
+        }
+    }
+
     fun enrich(provider: ProviderSetting, models: List<Model>): List<Model> =
         enrich(catalogId = catalogIdFor(provider), models = models)
 
-    internal fun enrich(catalogId: String?, models: List<Model>): List<Model> {
-        if (catalogId == null) return models
-        val officialById = modelsByCatalogId[catalogId]
-            ?.associateBy { it.modelId.lowercase() }
-            .orEmpty()
-        if (officialById.isEmpty()) return models
-        return models.map { model ->
-            val official = officialById[model.modelId.lowercase()] ?: return@map model
+    internal fun enrich(catalogId: String?, models: List<Model>): List<Model> =
+        models.map { model ->
+            val inferred = inferMetadata(model.modelId, preferredCatalogId = catalogId) ?: return@map model
+            val official = inferred.model
+            val matchedCatalogId = inferred.catalogId
+            val resolvedCapabilities = official.reasoningCapabilities
+                ?: matchedCatalogId?.let { ReasoningCapabilityResolver.catalogCapabilities(it, official.modelId) }
             model.copy(
-                displayName = model.displayName
-                    .takeUnless { it.isBlank() || it == model.modelId }
-                    ?: official.displayName,
+                displayName = if (inferred.exactCatalogMatch) {
+                    model.displayName
+                        .takeUnless { it.isBlank() || it == model.modelId }
+                        ?: official.displayName
+                } else {
+                    model.displayName
+                },
                 ownedBy = model.ownedBy ?: official.ownedBy,
                 contextWindow = model.contextWindow ?: official.contextWindow,
                 maxOutputTokens = model.maxOutputTokens ?: official.maxOutputTokens,
@@ -584,12 +615,304 @@ internal object OfficialModelCatalog {
                 reasoningCapabilities = if (model.reasoning == false) {
                     null
                 } else {
-                    model.reasoningCapabilities
-                        ?: official.withCatalogReasoningCapabilities(catalogId).reasoningCapabilities
+                    model.reasoningCapabilities ?: resolvedCapabilities
                 },
                 structuredOutput = model.structuredOutput ?: official.structuredOutput,
                 supportsTemperature = model.supportsTemperature ?: official.supportsTemperature,
             )
+        }
+
+    /**
+     * 按 Model ID 智能推断上下文窗口与思考能力/深度：
+     * 1. 优先精确匹配指定厂商目录；
+     * 2. 跨厂商目录匹配（自动去除中转站常见的 `vendor/` 前缀、`-free`/`:free`/`-preview` 后缀及连字符变体，如 `workbuddy-ai/hy4flash-free` -> `hy4-flash`）；
+     * 3. 兜底匹配主流模型家族（GPT / Claude / Gemini / DeepSeek / Qwen / GLM / Kimi / Grok / Hunyuan 等）。
+     */
+    internal fun inferMetadata(
+        rawModelId: String,
+        preferredCatalogId: String? = null,
+    ): InferredModelProfile? {
+        val trimmed = rawModelId.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+
+        if (preferredCatalogId != null) {
+            val exactInPreferred = modelsByCatalogId[preferredCatalogId]
+                ?.firstOrNull { it.modelId.equals(lower, ignoreCase = true) }
+            if (exactInPreferred != null) {
+                return InferredModelProfile(
+                    catalogId = preferredCatalogId,
+                    model = exactInPreferred.withCatalogReasoningCapabilities(preferredCatalogId),
+                    exactCatalogMatch = true,
+                )
+            }
+        }
+
+        val candidates = normalizedModelCandidates(lower)
+        for (candidate in candidates) {
+            allCatalogByExactId[candidate]?.let { (cid, found) ->
+                return InferredModelProfile(
+                    catalogId = cid,
+                    model = found.withCatalogReasoningCapabilities(cid),
+                    exactCatalogMatch = preferredCatalogId == cid && candidate == lower,
+                )
+            }
+        }
+        for (candidate in candidates) {
+            val compact = compactModelKey(candidate)
+            if (compact.length < 3) continue
+            allCatalogByCompactId[compact]?.let { (cid, found) ->
+                return InferredModelProfile(
+                    catalogId = cid,
+                    model = found.withCatalogReasoningCapabilities(cid),
+                    exactCatalogMatch = false,
+                )
+            }
+        }
+        val bestCandidate = candidates.lastOrNull() ?: lower
+        return inferFamilyFallback(bestCandidate, rawLower = lower)
+    }
+
+    private fun normalizedModelCandidates(lower: String): List<String> {
+        val result = linkedSetOf<String>()
+        result.add(lower)
+        val afterSlash = lower.substringAfterLast('/')
+        result.add(afterSlash)
+        val withoutColonTag = afterSlash.substringBefore(':').substringBefore('@')
+        result.add(withoutColonTag)
+
+        var stripped = withoutColonTag
+        val channelSuffixes = listOf(
+            "-free", "-vip", "-pro-channel", "-channel", "-online",
+            "-thinking", "-nothinking", "-non-thinking", "-reasoner",
+            "-latest", "-preview", "-beta", "-alpha", "-exp",
+        )
+        var changed = true
+        while (changed) {
+            changed = false
+            val dateStripped = stripped.replace(Regex("-20\\d{6}$"), "")
+                .replace(Regex("-\\d{4}$"), "")
+            if (dateStripped != stripped && dateStripped.length >= 3) {
+                stripped = dateStripped
+                result.add(stripped)
+                changed = true
+            }
+            for (suffix in channelSuffixes) {
+                if (stripped.endsWith(suffix) && stripped.length > suffix.length + 2) {
+                    stripped = stripped.removeSuffix(suffix)
+                    result.add(stripped)
+                    changed = true
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    private fun compactModelKey(value: String): String = buildString(value.length) {
+        for (ch in value) {
+            if (ch.isLetterOrDigit()) append(ch.lowercaseChar())
+        }
+    }
+
+    private fun inferFamilyFallback(normalized: String, rawLower: String): InferredModelProfile? {
+        val compact = compactModelKey(normalized)
+        val lowToHigh = listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH)
+        val lowToMax = listOf(
+            ReasoningEffort.LOW,
+            ReasoningEffort.MEDIUM,
+            ReasoningEffort.HIGH,
+            ReasoningEffort.XHIGH,
+            ReasoningEffort.MAX,
+        )
+        val explicitThinkingTag = "-thinking" in rawLower || ":thinking" in rawLower ||
+            "reasoner" in normalized || compact.contains("deepseekr1") || compact.startsWith("qwq")
+        val explicitNoThinking = "nothinking" in compact || "nonthinking" in compact
+
+        fun fallback(
+            modelId: String,
+            contextWindow: Int,
+            reasoning: Boolean,
+            capabilities: ModelReasoningCapabilities? = null,
+            vision: Boolean = true,
+        ): InferredModelProfile {
+            val effectiveReasoning = if (explicitNoThinking) false else (reasoning || explicitThinkingTag)
+            val effectiveCaps = when {
+                !effectiveReasoning -> null
+                capabilities != null -> capabilities
+                else -> ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.MEDIUM,
+                    defaultEnabled = true,
+                    canDisable = true,
+                )
+            }
+            return InferredModelProfile(
+                catalogId = null,
+                model = Model(
+                    id = "inferred-$modelId",
+                    modelId = modelId,
+                    displayName = modelId,
+                    source = ModelSource.CATALOG,
+                    contextWindow = contextWindow,
+                    inputModalities = if (vision) listOf(Model.TEXT_MODALITY, Model.IMAGE_MODALITY) else listOf(Model.TEXT_MODALITY),
+                    toolCall = true,
+                    reasoning = effectiveReasoning,
+                    reasoningCapabilities = effectiveCaps,
+                ),
+                exactCatalogMatch = false,
+            )
+        }
+
+        return when {
+            compact.startsWith("hy4") || compact.startsWith("hunyuan") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.startsWith("hy4")) 1_000_000 else 256_000,
+                reasoning = compact.startsWith("hy4") || compact.contains("t1") || explicitThinkingTag,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.MEDIUM,
+                    defaultEnabled = true,
+                    canDisable = true,
+                ),
+            )
+            compact.startsWith("gemini4") || compact.startsWith("gemini3") || compact.startsWith("gemini25") -> fallback(
+                modelId = normalized,
+                contextWindow = 1_048_576,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = !compact.contains("pro"),
+                ),
+            )
+            compact.startsWith("claude") -> {
+                val isModernClaude = compact.contains("claude4") || compact.contains("claude5") ||
+                    compact.contains("claude37") || compact.contains("fable") ||
+                    compact.contains("sonnet4") || compact.contains("opus4") ||
+                    compact.contains("sonnet5") || compact.contains("opus5")
+                val ctx = if (compact.contains("claude5") || compact.contains("fable") || compact.contains("opus48") || compact.contains("1m")) {
+                    1_000_000
+                } else {
+                    200_000
+                }
+                fallback(
+                    modelId = normalized,
+                    contextWindow = ctx,
+                    reasoning = isModernClaude || explicitThinkingTag,
+                    capabilities = ModelReasoningCapabilities(
+                        supportedEfforts = lowToMax,
+                        defaultEffort = ReasoningEffort.HIGH,
+                        defaultEnabled = true,
+                        canDisable = true,
+                    ),
+                )
+            }
+            compact.startsWith("gpt6") || compact.startsWith("gpt5") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.startsWith("gpt6")) 1_050_000 else 400_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToMax,
+                    defaultEffort = ReasoningEffort.MEDIUM,
+                    defaultEnabled = true,
+                    canDisable = true,
+                ),
+            )
+            compact.startsWith("gpt41") -> fallback(
+                modelId = normalized,
+                contextWindow = 1_047_576,
+                reasoning = false,
+            )
+            compact.startsWith("gpt4o") || compact.startsWith("gpt4turbo") -> fallback(
+                modelId = normalized,
+                contextWindow = 128_000,
+                reasoning = false,
+            )
+            compact.matches(Regex("^o[134](mini|pro|high)?.*")) -> fallback(
+                modelId = normalized,
+                contextWindow = 200_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.MEDIUM,
+                    defaultEnabled = true,
+                    mandatory = true,
+                ),
+            )
+            compact.startsWith("deepseek") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.contains("v4")) 256_000 else 128_000,
+                reasoning = compact.contains("r1") || compact.contains("reasoner") || compact.contains("v4") || explicitThinkingTag,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX),
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = !compact.contains("r1") && !compact.contains("reasoner"),
+                ),
+                vision = false,
+            )
+            compact.startsWith("qwen3") || compact.startsWith("qwq") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.contains("qwen37") || compact.contains("qwen38") || compact.contains("1m")) 1_000_000 else 256_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = !compact.startsWith("qwq"),
+                ),
+            )
+            compact.startsWith("glm45") || compact.startsWith("glm46") || compact.startsWith("glm47") || compact.startsWith("glm5") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.startsWith("glm5")) 256_000 else 128_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX),
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = true,
+                ),
+            )
+            compact.startsWith("kimik2") || compact.startsWith("kimik3") -> fallback(
+                modelId = normalized,
+                contextWindow = 256_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = listOf(ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX),
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = !compact.startsWith("kimik3"),
+                ),
+            )
+            compact.startsWith("grok3") || compact.startsWith("grok4") -> fallback(
+                modelId = normalized,
+                contextWindow = if (compact.startsWith("grok4")) 256_000 else 131_072,
+                reasoning = compact.startsWith("grok4") || compact.contains("mini") || explicitThinkingTag,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = true,
+                ),
+            )
+            compact.startsWith("doubaoseed") || compact.startsWith("minimaxm") || compact.startsWith("mimov2") || compact.startsWith("step3") || compact.startsWith("step5") -> fallback(
+                modelId = normalized,
+                contextWindow = 256_000,
+                reasoning = true,
+                capabilities = ModelReasoningCapabilities(
+                    supportedEfforts = lowToHigh,
+                    defaultEffort = ReasoningEffort.HIGH,
+                    defaultEnabled = true,
+                    canDisable = true,
+                ),
+            )
+            explicitThinkingTag -> fallback(
+                modelId = normalized,
+                contextWindow = 128_000,
+                reasoning = true,
+            )
+            else -> null
         }
     }
 

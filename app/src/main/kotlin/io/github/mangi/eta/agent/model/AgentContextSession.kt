@@ -23,6 +23,7 @@ internal class AgentContextSession(
     private val mainSessionId: String = operationId,
     private val messageProjector: ((List<AgentMessage>) -> List<AgentMessage>)? = null,
     private val enableCacheReuse: Boolean = false,
+    private val pinnedSnippetsProvider: () -> List<String> = ::emptyList,
 ) {
     private val contextWindow = config.knownContextWindow
     private var inputTokens: Int? = null
@@ -110,6 +111,7 @@ internal class AgentContextSession(
                 mainSessionId = mainSessionId,
                 messageProjector = messageProjector,
                 enableCacheReuse = enableCacheReuse,
+                pinnedSnippetsProvider = pinnedSnippetsProvider,
             ).compactWithOutcome(
                 messages,
                 systemCount,

@@ -229,7 +229,7 @@ class EtaBackupRepositoryTest {
         )
 
         val output = ByteArrayOutputStream()
-        val exported = EtaBackupRepository.export(context, output)
+        val exported = EtaBackupRepository.export(context, output, includeApiKeys = true)
         assertEquals(1, exported.conversationCount)
         assertTrue(exported.providerCount > 0)
         assertEquals("# 核心记忆\n喜欢 Kotlin", AgentMemoryRepository.snapshot().content)

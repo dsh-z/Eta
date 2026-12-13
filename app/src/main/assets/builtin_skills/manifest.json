@@ -19,6 +19,66 @@
       "hasReferences": false,
       "hasAssets": false,
       "hasEvals": false
+    },
+    {
+      "id": "systematic-debugging",
+      "name": "systematic-debugging",
+      "description": "系统化排错与根因分析工作流；遇到报错、崩溃、回归失败、异常行为或性能卡顿时使用。",
+      "assetPath": "builtin_skills/systematic-debugging",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
+    },
+    {
+      "id": "code-reviewer",
+      "name": "code-reviewer",
+      "description": "结构化代码审查与安全重构指南；用于 Review PR/Diff、评估代码质量、排查隐患或优化设计。",
+      "assetPath": "builtin_skills/code-reviewer",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
+    },
+    {
+      "id": "deep-research",
+      "name": "deep-research",
+      "description": "深度联网调研与多方案选型对比工作流；用于技术选型、GitHub 开源项目调研、竞品分析或事实核查。",
+      "assetPath": "builtin_skills/deep-research",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
+    },
+    {
+      "id": "doc-writer",
+      "name": "doc-writer",
+      "description": "技术文档、README、PRD 与架构流程图编写规范；用于整理项目说明、接口文档或产品方案。",
+      "assetPath": "builtin_skills/doc-writer",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
+    },
+    {
+      "id": "data-analyst",
+      "name": "data-analyst",
+      "description": "数据清洗、统计分析与交互式可视化报告工作流；处理 CSV/JSON/日志数据并生成图表或洞察结论时使用。",
+      "assetPath": "builtin_skills/data-analyst",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
+    },
+    {
+      "id": "prompt-optimizer",
+      "name": "prompt-optimizer",
+      "description": "提示词工程优化与复杂任务结构化拆解；当用户希望改写提示词、制定系统指令或提高 AI 输出稳定度时使用。",
+      "assetPath": "builtin_skills/prompt-optimizer",
+      "hasScripts": false,
+      "hasReferences": false,
+      "hasAssets": false,
+      "hasEvals": false
     }
   ]
 }

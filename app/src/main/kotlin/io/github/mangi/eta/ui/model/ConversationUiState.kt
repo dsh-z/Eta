@@ -35,6 +35,8 @@ data class ConversationSummaryUi(
     val characterAvatarPath: String? = null,
     val projectId: String? = null,
     val projectName: String? = null,
+    val isFavorite: Boolean = false,
+    val isArchived: Boolean = false,
 )
 
 @Immutable

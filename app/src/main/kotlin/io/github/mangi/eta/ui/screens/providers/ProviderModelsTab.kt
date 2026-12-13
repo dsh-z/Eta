@@ -45,6 +45,7 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,9 +81,11 @@ import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderSetting
 import io.github.mangi.eta.data.model.ReasoningEffort
 import io.github.mangi.eta.data.provider.GeminiModelCapabilities
+import io.github.mangi.eta.data.provider.OfficialModelCatalog
 import io.github.mangi.eta.data.provider.effectiveProtocol
 import io.github.mangi.eta.data.provider.supportsModelProtocolOverride
 import io.github.mangi.eta.data.repository.ModelRepository
+import io.github.mangi.eta.data.repository.ProviderLatencyAndFallbackRepository
 import io.github.mangi.eta.data.repository.catalog.RemoteModelFetcher
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import io.github.mangi.eta.ui.components.ChoiceChip
@@ -196,7 +199,11 @@ internal fun ProviderModelsTab(
     val context = LocalContext.current
     val fetchScope = rememberCoroutineScope()
     val selectedModelId by RuntimeConfigRepository.selectedModelIdFlow().collectAsStateWithLifecycle(initialValue = null)
+    val latencyMap by ProviderLatencyAndFallbackRepository.latencyMapFlow.collectAsStateWithLifecycle()
+    val fallbackModelId by ProviderLatencyAndFallbackRepository.fallbackModelIdFlow.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { ProviderLatencyAndFallbackRepository.loadFallbackModelId(context) }
     var isFetching by remember { mutableStateOf(false) }
+    var isPinging by remember { mutableStateOf(false) }
     var isMutatingModel by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var editingModel by remember { mutableStateOf<Model?>(null) }
@@ -345,8 +352,35 @@ internal fun ProviderModelsTab(
                         ArrowPreference(
                             title = customTitle,
                             summary = customSummary,
-                            enabled = !isFetching,
+                            enabled = !isFetching && !isPinging,
                             onClick = onOpenAddCustomModel,
+                        )
+                        ArrowPreference(
+                            title = if (isPinging) "正在批量测速…" else "批量测速（TTFT 首响应延迟）",
+                            summary = if (fallbackModelId != null) {
+                                val fbName = provider.models.firstOrNull { it.id == fallbackModelId }?.displayName ?: "跨供应商模型"
+                                "测算当前前 12 个启用模型延迟 · 已设备用：$fbName"
+                            } else {
+                                "测算当前前 12 个启用模型首字延迟（点击模型编辑可设故障备用）"
+                            },
+                            enabled = !isFetching && !isPinging && provider.models.any { it.isEnabled },
+                            onClick = {
+                                fetchScope.launch {
+                                    isPinging = true
+                                    try {
+                                        val res = ProviderLatencyAndFallbackRepository.pingModels(provider, provider.models)
+                                        val okCount = res.values.count { it > 0L }
+                                        val best = res.values.filter { it > 0L }.minOrNull()
+                                        message = if (okCount > 0) {
+                                            "测速完成：$okCount/${res.size} 可用，最快 ${best}ms"
+                                        } else {
+                                            "失败：模型测速均超时或不可达"
+                                        }
+                                    } finally {
+                                        isPinging = false
+                                    }
+                                }
+                            },
                         )
                         val failPrefix = stringResource(R.string.page_fail_3e3c80)
                         message?.let {
@@ -454,6 +488,8 @@ internal fun ProviderModelsTab(
                             protocolBadge = model.effectiveApiProtocolOverride
                                 ?.takeIf { allowProtocolOverride && it != providerProtocol }
                                 ?.shortLabel,
+                            latencyMs = latencyMap[model.id],
+                            isFallback = model.id == fallbackModelId,
                             enabled = !isFetching,
                             isSelected = model.id == selectedModelId,
                             selectionMode = selectionMode,
@@ -568,6 +604,18 @@ internal fun ProviderModelsTab(
                 {
                     modelPendingDelete = activeEditingModel
                     editingModel = null
+                }
+            },
+            isFallbackModel = !isCreatingModel && activeEditingModel.id == fallbackModelId,
+            onToggleFallback = if (isCreatingModel) null else {
+                {
+                    val nextId = if (activeEditingModel.id == fallbackModelId) null else activeEditingModel.id
+                    ProviderLatencyAndFallbackRepository.saveFallbackModelId(context, nextId)
+                    message = if (nextId != null) {
+                        "已将 ${activeEditingModel.displayName} 设为故障备用 Fallback 模型"
+                    } else {
+                        "已取消全局备用 Fallback 模型"
+                    }
                 }
             },
         )
@@ -790,6 +838,8 @@ private fun ModelDeleteBar(
 private fun ModelListItem(
     model: Model,
     protocolBadge: String?,
+    latencyMs: Long?,
+    isFallback: Boolean,
     enabled: Boolean,
     isSelected: Boolean,
     selectionMode: Boolean,
@@ -845,6 +895,13 @@ private fun ModelListItem(
                 if (isSelected) {
                     TagChip(text = stringResource(R.string.ui_current_25e74d), tone = TagChipTone.Emphasized)
                 }
+                if (isFallback) {
+                    TagChip(text = "备用 Fallback", tone = TagChipTone.Emphasized)
+                }
+                if (latencyMs != null) {
+                    val latLabel = if (latencyMs > 0L) "${latencyMs}ms" else "超时"
+                    TagChip(text = latLabel, tone = if (latencyMs in 1L..900L) TagChipTone.Emphasized else TagChipTone.Normal)
+                }
             }
         }
         Spacer(modifier = Modifier.width(8.dp))
@@ -881,6 +938,8 @@ private fun ModelEditDialog(
     onDismissFinished: () -> Unit,
     onSubmit: (Model) -> Unit,
     onDelete: (() -> Unit)?,
+    isFallbackModel: Boolean = false,
+    onToggleFallback: (() -> Unit)? = null,
 ) {
     var protocolOverride by remember(model.id, isNew) { mutableStateOf(model.effectiveApiProtocolOverride) }
     val effectiveModelProtocol = if (allowProtocolOverride) (protocolOverride ?: providerProtocol) else providerProtocol
@@ -927,6 +986,40 @@ private fun ModelEditDialog(
         )
     }
     val contextError = contextWindowInputError(contextWindowOverrideTextState.text.toString())
+    val currentModelIdText = modelIdState.text.toString()
+    val inferredProfile = remember(currentModelIdText) {
+        OfficialModelCatalog.inferMetadata(currentModelIdText)
+    }
+
+    fun applyInferredCapabilities() {
+        val inferred = inferredProfile?.model ?: return
+        inferred.contextWindow?.let { ctx ->
+            contextWindowOverrideTextState.setTextAndPlaceCursorAtEnd(ctx.toString())
+        }
+        val inferredReasoning = inferred.reasoning
+        if (inferredReasoning != null) {
+            reasoningOverrideActive = true
+            reasoningEnabled = inferredReasoning
+            if (inferredReasoning) {
+                val inferredCaps = inferred.reasoningCapabilities
+                val efforts = inferredCaps?.selectableEfforts
+                    ?.filter { it in availableEfforts }
+                    ?.toSet()
+                    .orEmpty()
+                val fallbackEfforts = if (efforts.isEmpty()) {
+                    setOf(
+                        ReasoningEffort.OFF,
+                        ReasoningEffort.LOW,
+                        ReasoningEffort.MEDIUM,
+                        ReasoningEffort.HIGH,
+                    ).filter { it in availableEfforts }.toSet()
+                } else {
+                    efforts
+                }
+                selectedReasoningEfforts = fallbackEfforts + ReasoningEffort.DEFAULT
+            }
+        }
+    }
 
     fun resetAutomaticReasoning() {
         reasoningOverrideActive = false
@@ -1078,6 +1171,24 @@ private fun ModelEditDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(top = 10.dp),
                 ) {
+                    if (inferredProfile != null) {
+                        val inferredCtx = inferredProfile.model.contextWindow
+                        val autoLabel = if (inferredCtx != null) {
+                            stringResource(
+                                R.string.provider_model_auto_detect_with_ctx,
+                                formatCompactTokenCount(inferredCtx),
+                            )
+                        } else {
+                            stringResource(R.string.provider_model_auto_detect)
+                        }
+                        ChoiceChip(
+                            text = autoLabel,
+                            selected = inferredCtx != null && contextValue == inferredCtx &&
+                                (inferredProfile.model.reasoning != true || reasoningEnabled),
+                            onClick = ::applyInferredCapabilities,
+                            enabled = !isSaving,
+                        )
+                    }
                     contextWindowPresets.forEach { preset ->
                         ChoiceChip(
                             text = formatCompactTokenCount(preset),
@@ -1272,6 +1383,14 @@ private fun ModelEditDialog(
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable(enabled = !isSaving, onClick = delete)
                                     .padding(horizontal = 8.dp, vertical = 10.dp),
+                            )
+                        }
+                        onToggleFallback?.let { toggleFallback ->
+                            ChoiceChip(
+                                text = if (isFallbackModel) "取消备用 Fallback" else "设为备用 Fallback",
+                                selected = isFallbackModel,
+                                onClick = toggleFallback,
+                                enabled = !isSaving,
                             )
                         }
                     }

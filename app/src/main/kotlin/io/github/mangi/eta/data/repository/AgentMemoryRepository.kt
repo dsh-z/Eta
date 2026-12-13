@@ -6,7 +6,10 @@ import io.github.mangi.eta.R
 import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.data.datastore.SettingsDataStore
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.Flow
 
@@ -183,6 +186,39 @@ internal class AgentMemoryStore(
                 cause = throwable,
             )
         }
+        commitPendingWrite(bytes)
+    }
+
+    /**
+     * [AtomicFile] 用 [File.renameTo] 提交新文件，而 Windows 上该调用在目标已存在时会静默失败
+     * （Robolectric 单元测试运行在 Windows），只留下 `.new` 文件：写入看似成功，后续读取仍是旧内容。
+     * 这里在 rename 未生效时补一次可覆盖目标的原子替换，保证写入对读取立即可见。
+     */
+    private fun commitPendingWrite(bytes: ByteArray) {
+        val base = atomicFile.baseFile
+        val pending = File(base.path + NEW_FILE_SUFFIX)
+        if (!pending.exists()) return
+        try {
+            Files.move(pending.toPath(), base.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        } catch (moveFailure: Throwable) {
+            try {
+                FileOutputStream(base).use { stream ->
+                    stream.write(bytes)
+                    stream.fd.sync()
+                }
+                pending.delete()
+            } catch (fallback: Throwable) {
+                fallback.addSuppressed(moveFailure)
+                throw AgentMemoryException(
+                    code = "MEMORY_WRITE_FAILED",
+                    message = AppStrings.get(
+                        R.string.repo_err_memory_save_failed,
+                        "无法保存记忆文件",
+                    ),
+                    cause = fallback,
+                )
+            }
+        }
     }
 
     private fun replaceRange(
@@ -320,6 +356,7 @@ internal class AgentMemoryStore(
         const val MAX_WRITE_CONTENT_CHARS = 3_500
         private const val DIRECTORY_NAME = "memory"
         private const val FILE_NAME = "MEMORY.md"
+        private const val NEW_FILE_SUFFIX = ".new"
         private const val DEFAULT_START_LINE = 1
         private const val SEARCH_CONTEXT_LINES = 1
     }
@@ -329,9 +366,14 @@ internal object AgentMemoryRepository {
     @Volatile
     private lateinit var store: AgentMemoryStore
 
+    @Volatile
+    private var storeRootDir: File? = null
+
     fun init(context: Context) {
-        if (!::store.isInitialized) {
-            store = AgentMemoryStore(context.applicationContext.filesDir)
+        val targetDir = context.applicationContext.filesDir
+        if (!::store.isInitialized || storeRootDir != targetDir) {
+            store = AgentMemoryStore(targetDir)
+            storeRootDir = targetDir
         }
     }
 

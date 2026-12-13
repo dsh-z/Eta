@@ -38,6 +38,13 @@ internal data class CommunityCatalogProvider(
         }
 }
 
+internal data class ModelCostProfile(
+    val inputPerMillionUsd: Double,
+    val outputPerMillionUsd: Double,
+    val cacheReadPerMillionUsd: Double? = null,
+    val cacheWritePerMillionUsd: Double? = null,
+)
+
 internal data class CommunityCatalogModel(
     val modelId: String,
     val displayName: String,
@@ -52,6 +59,7 @@ internal data class CommunityCatalogModel(
     val supportsTemperature: Boolean?,
     val protocolOverride: ApiProtocol? = null,
     val baseUrlOverride: String? = null,
+    val cost: ModelCostProfile? = null,
 ) {
     fun effectiveProtocol(providerProtocol: ApiProtocol): ApiProtocol =
         protocolOverride ?: providerProtocol
@@ -188,6 +196,21 @@ internal object CommunityCatalogParser {
             supportsTemperature = source.opt("temperature") as? Boolean,
             protocolOverride = protocolOverride,
             baseUrlOverride = baseUrlOverride,
+            cost = parseCost(source.optJSONObject("cost")),
+        )
+    }
+
+    private fun parseCost(cost: JSONObject?): ModelCostProfile? {
+        if (cost == null) return null
+        val input = cost.optDouble("input", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 } ?: return null
+        val output = cost.optDouble("output", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 } ?: return null
+        val cacheRead = cost.optDouble("cache_read", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 }
+        val cacheWrite = cost.optDouble("cache_write", Double.NaN).takeIf { !it.isNaN() && it >= 0.0 }
+        return ModelCostProfile(
+            inputPerMillionUsd = input,
+            outputPerMillionUsd = output,
+            cacheReadPerMillionUsd = cacheRead,
+            cacheWritePerMillionUsd = cacheWrite,
         )
     }
 

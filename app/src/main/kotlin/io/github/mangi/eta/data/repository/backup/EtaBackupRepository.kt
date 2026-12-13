@@ -41,6 +41,8 @@ import io.github.mangi.eta.data.repository.ProviderRepository
 internal data class EtaBackupDocument(
     val format: String = FORMAT,
     val schemaVersion: Int = SCHEMA_VERSION,
+    /** 是否保留了 API Key 明文；旧备份缺省视为已脱敏。 */
+    val includesApiKeys: Boolean = false,
     val exportedAt: Long,
     val providers: List<EtaBackupProvider> = emptyList(),
     val catalogRevision: Int = 0,
@@ -75,7 +77,21 @@ internal data class EtaBackupSummary(
     val memoryBytes: Int,
     val characterCount: Int = 0,
     val projectCount: Int = 0,
+    val includesApiKeys: Boolean = false,
 )
+
+/**
+ * 导出前的凭证脱敏：OAuth 凭证永远剥离；API Key 仅当显式要求时保留。
+ *
+ * 自定义请求头里常放 `Authorization` / `x-api-key`，因此不带 Key 导出时必须一并清空，
+ * 否则脱敏可被请求头旁路绕过。
+ */
+internal fun sanitizeProviderForBackup(provider: ProviderEntity, includeApiKeys: Boolean): ProviderEntity =
+    if (includeApiKeys && provider.authMode == ProviderAuthModes.API_KEY) {
+        provider
+    } else {
+        provider.copy(apiKey = "", customHeadersJson = "")
+    }
 
 internal class EtaBackupException(message: String, cause: Throwable? = null) :
     IllegalArgumentException(message, cause)
@@ -83,7 +99,11 @@ internal class EtaBackupException(message: String, cause: Throwable? = null) :
 internal object EtaBackupRepository {
     private const val EXPORT_PAGE_SIZE = 64
 
-    suspend fun export(context: Context, output: OutputStream): EtaBackupSummary = withContext(Dispatchers.IO) {
+    suspend fun export(
+        context: Context,
+        output: OutputStream,
+        includeApiKeys: Boolean = false,
+    ): EtaBackupSummary = withContext(Dispatchers.IO) {
         var phase = "prepare_export"
         try {
             val appContext = context.applicationContext
@@ -95,12 +115,13 @@ internal object EtaBackupRepository {
                 database.withTransaction {
                     val dao = database.conversationDao()
                     val providers = database.providerDao().providers().map {
-                        EtaBackupProvider(it.provider.withoutOAuthSecrets(), it.models)
+                        EtaBackupProvider(sanitizeProviderForBackup(it.provider, includeApiKeys), it.models)
                     }
                     val memory = AgentMemoryRepository.snapshot().content
                     val projects = database.projectDao().projects()
                     writer.value("format", String.serializer(), EtaBackupDocument.FORMAT)
                     writer.value("schemaVersion", Int.serializer(), EtaBackupDocument.SCHEMA_VERSION)
+                    writer.value("includesApiKeys", Boolean.serializer(), includeApiKeys)
                     writer.value("exportedAt", Long.serializer(), System.currentTimeMillis())
                     writer.value("providers", ListSerializer(EtaBackupProvider.serializer()), providers)
                     writer.value("catalogRevision", Int.serializer(), catalogRevision)
@@ -140,7 +161,8 @@ internal object EtaBackupRepository {
                     val roleplay = CharacterBackupTransfer.snapshot(appContext, boundAvatars)
                     writer.value("roleplay", CharacterBackupData.serializer().nullable, roleplay)
                     EtaBackupSummary(providers.size, providers.sumOf { it.models.size }, conversationCount,
-                        messageCount, memory.toByteArray(Charsets.UTF_8).size, roleplay.characters.size, projects.size)
+                        messageCount, memory.toByteArray(Charsets.UTF_8).size, roleplay.characters.size, projects.size,
+                        includesApiKeys = includeApiKeys)
                 }
             }
         } catch (failure: Throwable) {
@@ -308,8 +330,10 @@ internal object EtaBackupRepository {
         }
     }
 
+    // 导入侧只剥离 OAuth 凭证；API Key Provider 保留备份中已脱敏/已授权的原样内容，
+    // 避免把导出时保留的自定义请求头在恢复阶段再次抹掉。
     private fun ProviderEntity.withoutOAuthSecrets(): ProviderEntity =
-        if (authMode == ProviderAuthModes.API_KEY) this else copy(apiKey = "")
+        if (authMode == ProviderAuthModes.API_KEY) this else copy(apiKey = "", customHeadersJson = "")
 
     private fun ProviderEntity.awaitingCredentialCleanup(): ProviderEntity =
         if (ProviderAuthModes.isOAuth(authMode)) {

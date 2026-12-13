@@ -46,6 +46,7 @@ import io.github.mangi.eta.data.repository.AgentMemoryException
 import io.github.mangi.eta.data.repository.AgentMemoryMutation
 import io.github.mangi.eta.data.repository.AgentMemoryRepository
 import io.github.mangi.eta.data.repository.AgentMemoryWriteResult
+import io.github.mangi.eta.data.repository.SlashCommandRepository
 import io.github.mangi.eta.data.repository.WebToolsSettingsRepository
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -306,6 +307,7 @@ internal class AgentLocalTools(
                 in AgentFileToolCatalog.names -> textResult(terminalTool { terminalController.fileTool(toolCall.name, args) })
                 "memory_get" -> textResult(memoryGet(args))
                 "memory_write" -> textResult(memoryWrite(args))
+                "manage_prompt_presets" -> textResult(managePromptPresets(args))
                 "skills_list" -> textResult(skillTools.list(args))
                 "skills_read" -> textResult(skillTools.read(args))
                 "skills_read_resource" -> textResult(skillTools.readResource(args))
@@ -509,6 +511,62 @@ internal class AgentLocalTools(
                 },
             )
             .toString()
+    }
+
+    private fun managePromptPresets(args: JSONObject): String {
+        if (!SlashCommandRepository.isAiAutoManageEnabled()) {
+            return errorResult("PRESET_AI_DISABLED", "用户未开启“允许 AI 自动管理预设”开关")
+        }
+        val action = args.optString("action").trim().lowercase(Locale.ROOT)
+        return when (action) {
+            "list" -> {
+                val items = SlashCommandRepository.allCommands()
+                val arr = org.json.JSONArray()
+                items.forEach { item ->
+                    arr.put(
+                        JSONObject()
+                            .put("command", item.command)
+                            .put("title", item.title)
+                            .put("prompt_body", item.promptBody)
+                            .put("is_builtin", item.isBuiltIn),
+                    )
+                }
+                JSONObject()
+                    .put("ok", true)
+                    .put("count", arr.length())
+                    .put("presets", arr)
+                    .toString()
+            }
+            "upsert" -> {
+                val command = args.optString("command").trim()
+                val title = args.optString("title").trim()
+                val body = args.optString("prompt_body").trim()
+                if (command.isEmpty() || body.isEmpty()) {
+                    return errorResult("INVALID_ARGUMENT", "upsert 需要非空的 command 与 prompt_body")
+                }
+                val saved = SlashCommandRepository.saveCustomSnippet(command, title, body)
+                val normalizedCmd = SlashCommandRepository.normalizeCommand(command)
+                JSONObject()
+                    .put("ok", true)
+                    .put("command", normalizedCmd)
+                    .put("title", title.ifBlank { normalizedCmd.removePrefix("/") })
+                    .put("custom_count", saved.size)
+                    .toString()
+            }
+            "delete" -> {
+                val command = args.optString("command").trim()
+                if (command.isEmpty()) {
+                    return errorResult("INVALID_ARGUMENT", "delete 需要传入 command")
+                }
+                val remaining = SlashCommandRepository.deleteCustomSnippet(command)
+                JSONObject()
+                    .put("ok", true)
+                    .put("deleted", SlashCommandRepository.normalizeCommand(command))
+                    .put("custom_count", remaining.size)
+                    .toString()
+            }
+            else -> errorResult("INVALID_ARGUMENT", "不支持的 action: $action，可选 list / upsert / delete")
+        }
     }
 
     private fun checkCancellation() {
