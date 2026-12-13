@@ -23,6 +23,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -80,6 +81,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import io.github.mangi.eta.agent.overlay.AgentOverlayPhase
 import io.github.mangi.eta.agent.overlay.AgentOverlayState
 import io.github.mangi.eta.agent.overlay.localizedText
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
@@ -167,8 +169,13 @@ internal fun AgentOverlayCapsule(
         animationSpec = tween(durationMillis = 260, easing = SmoothOutEasing),
         label = "capsule_width",
     )
+    val isIos = isIosLiquidGlassSkin()
     val targetCapsuleCorner by animateDpAsState(
-        targetValue = if (virtualDisplay.active && expanded) StageOuterCorner else CapsuleCorner,
+        targetValue = if (virtualDisplay.active && expanded) {
+            if (isIos) IosStageOuterCorner else StageOuterCorner
+        } else {
+            if (isIos) IosCapsuleCorner else CapsuleCorner
+        },
         animationSpec = tween(durationMillis = 260, easing = SmoothOutEasing),
         label = "capsule_corner",
     )
@@ -181,7 +188,14 @@ internal fun AgentOverlayCapsule(
             fadeOut(tween(140)),
     ) {
         val capsuleShape = RoundedCornerShape(targetCapsuleCorner)
-        val capsuleBg = MiuixTheme.colorScheme.surfaceContainer.copy(alpha = 0.95f)
+        val capsuleBg = if (isIos) {
+            Color(0xF20D0E12)
+        } else {
+            MiuixTheme.colorScheme.surfaceContainer.copy(alpha = 0.95f)
+        }
+        val capsuleTextColor = if (isIos) Color.White else MiuixTheme.colorScheme.onSurface
+        val capsuleSubTextColor = if (isIos) Color(0xFFA8AEB8) else MiuixTheme.colorScheme.onSurfaceVariantSummary
+        val actionBgColor = if (isIos) Color(0x26FFFFFF) else MiuixTheme.colorScheme.surfaceContainerHigh
         Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
             Column(
                 modifier = Modifier
@@ -196,13 +210,20 @@ internal fun AgentOverlayCapsule(
                         transformOrigin = TransformOrigin(0.5f, 0f)
                     }
                     .shadow(
-                        elevation = 10.dp,
+                        elevation = if (isIos) 14.dp else 10.dp,
                         shape = capsuleShape,
-                        ambientColor = accent,
-                        spotColor = accent,
+                        ambientColor = if (isIos) Color.Black else accent,
+                        spotColor = if (isIos) Color.Black else accent,
                     )
                     .clip(capsuleShape)
-                    .background(capsuleBg, capsuleShape),
+                    .background(capsuleBg, capsuleShape)
+                    .then(
+                        if (isIos) {
+                            Modifier.border(0.75.dp, Color.White.copy(alpha = 0.16f), capsuleShape)
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 Row(
                     modifier = Modifier
@@ -235,14 +256,17 @@ internal fun AgentOverlayCapsule(
                         ) { text ->
                             Text(
                                 text = text,
-                                color = MiuixTheme.colorScheme.onSurface,
+                                color = capsuleTextColor,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        ThoughtLine(thought = state.thought.takeIf { state.phase == AgentOverlayPhase.RUNNING }.orEmpty())
+                        ThoughtLine(
+                            thought = state.thought.takeIf { state.phase == AgentOverlayPhase.RUNNING }.orEmpty(),
+                            textColor = capsuleSubTextColor,
+                        )
                     }
                     AnimatedVisibility(
                         visible = virtualDisplay.active && !expanded,
@@ -301,14 +325,16 @@ internal fun AgentOverlayCapsule(
                                 CapsuleAction(
                                     icon = MiuixIcons.Symbol.Edit,
                                     label = stringResource(R.string.overlay_supplement),
-                                    tint = MiuixTheme.colorScheme.onSurface,
+                                    tint = capsuleTextColor,
+                                    backgroundColor = actionBgColor,
                                     onClick = { setSupplementMode(true) },
                                 )
                                 if (state.phase == AgentOverlayPhase.RUNNING) {
                                     CapsuleAction(
                                         icon = MiuixIcons.Symbol.Pause,
                                         label = stringResource(R.string.overlay_pause),
-                                        tint = MiuixTheme.colorScheme.onSurface,
+                                        tint = capsuleTextColor,
+                                        backgroundColor = actionBgColor,
                                         onClick = onPause,
                                     )
                                 } else if (state.phase == AgentOverlayPhase.PAUSED) {
@@ -316,6 +342,7 @@ internal fun AgentOverlayCapsule(
                                         icon = MiuixIcons.Symbol.Play,
                                         label = stringResource(R.string.overlay_resume),
                                         tint = MiuixTheme.colorScheme.primary,
+                                        backgroundColor = actionBgColor,
                                         onClick = onResume,
                                     )
                                 }
@@ -323,6 +350,7 @@ internal fun AgentOverlayCapsule(
                                     icon = MiuixIcons.Symbol.Close1,
                                     label = stringResource(R.string.action_stop),
                                     tint = MiuixTheme.colorScheme.error,
+                                    backgroundColor = actionBgColor,
                                     onClick = onStop,
                                 )
                             }
@@ -391,14 +419,17 @@ private fun PhaseIndicator(phase: AgentOverlayPhase, accent: Color) {
  * 流式增量只改文字，不做逐字动画；行的出现与消失用高度不变的淡入淡出，避免胶囊上下跳动。
  */
 @Composable
-private fun ThoughtLine(thought: String) {
+private fun ThoughtLine(
+    thought: String,
+    textColor: Color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+) {
     val shown = thought.isNotBlank()
     val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(220), label = "thought_alpha")
     var lastThought by remember { mutableStateOf("") }
     if (shown) lastThought = thought
     Text(
         text = lastThought,
-        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        color = textColor,
         fontSize = 11.sp,
         lineHeight = 14.sp,
         maxLines = 1,
@@ -411,10 +442,16 @@ private fun ThoughtLine(thought: String) {
 }
 
 @Composable
-private fun CapsuleAction(icon: VariableSymbol, label: String, tint: Color, onClick: () -> Unit) {
+private fun CapsuleAction(
+    icon: VariableSymbol,
+    label: String,
+    tint: Color,
+    backgroundColor: Color = MiuixTheme.colorScheme.surfaceContainerHigh,
+    onClick: () -> Unit,
+) {
     IconButton(
         onClick = onClick,
-        backgroundColor = MiuixTheme.colorScheme.surfaceContainerHigh,
+        backgroundColor = backgroundColor,
         minWidth = 40.dp,
         minHeight = 34.dp,
         cornerRadius = 17.dp,
@@ -429,5 +466,7 @@ private fun CapsuleAction(icon: VariableSymbol, label: String, tint: Color, onCl
 }
 
 private val CapsuleCorner = 22.dp
+private val IosCapsuleCorner = 26.dp
 private val StageOuterCorner = 28.dp
+private val IosStageOuterCorner = 30.dp
 private val SmoothOutEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)

@@ -11,9 +11,12 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import io.github.mangi.eta.data.model.AppearanceAccentColor
+import io.github.mangi.eta.data.model.AppearanceBackdropPreset
+import io.github.mangi.eta.data.model.AppearanceGlassStrength
 import io.github.mangi.eta.data.model.AppearancePaletteStyle
 import io.github.mangi.eta.data.model.AppearanceSettings
 import io.github.mangi.eta.data.model.AppearanceThemeMode
+import io.github.mangi.eta.data.model.AppearanceUiStyle
 import io.github.mangi.eta.data.model.AssistantOverlaySettings
 import io.github.mangi.eta.data.model.ConversationTitleSettings
 import io.github.mangi.eta.data.model.ImageGenSettings
@@ -163,6 +166,11 @@ internal object SettingsDataStore {
     private val OFFICIAL_MODEL_CATALOG_REVISION = intPreferencesKey("official_model_catalog_revision")
     private val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
     private val LINUX_DISTRIBUTION = stringPreferencesKey("linux_distribution")
+    private val APPEARANCE_UI_STYLE = stringPreferencesKey("appearance_ui_style")
+    private val APPEARANCE_BACKDROP_PRESET = stringPreferencesKey("appearance_backdrop_preset")
+    private val APPEARANCE_GLASS_STRENGTH = stringPreferencesKey("appearance_glass_strength")
+    private val APPEARANCE_EXTENDED_PANE_SHORTCUTS =
+        booleanPreferencesKey("appearance_extended_pane_shortcuts")
     private val APPEARANCE_THEME_MODE = stringPreferencesKey("appearance_theme_mode")
     private val APPEARANCE_MONET_ENABLED = booleanPreferencesKey("appearance_monet_enabled")
     private val APPEARANCE_PALETTE_STYLE = stringPreferencesKey("appearance_palette_style")
@@ -174,6 +182,10 @@ internal object SettingsDataStore {
         booleanPreferencesKey("appearance_swipe_dismiss_enabled")
     private val APPEARANCE_PREDICTIVE_BACK_ENABLED =
         booleanPreferencesKey("appearance_predictive_back_enabled")
+    private val APPEARANCE_GLASS_SPECULAR_HIGHLIGHT_ENABLED =
+        booleanPreferencesKey("appearance_glass_specular_highlight_enabled")
+    private val APPEARANCE_LOW_POWER_GLASS_THROTTLE_ENABLED =
+        booleanPreferencesKey("appearance_low_power_glass_throttle_enabled")
     private const val SELECTED_MODEL_BY_PROVIDER_PREFIX = "selected_model_id_by_provider."
 
     private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = STORE_NAME)
@@ -354,6 +366,10 @@ internal object SettingsDataStore {
         selectedModelId = this[SELECTED_MODEL_ID],
         memoryEnabled = this[MEMORY_ENABLED] ?: true,
         appearance = AppearanceSettings(
+            uiStyle = AppearanceUiStyle.fromPersistedValue(this[APPEARANCE_UI_STYLE]),
+            backdropPreset = AppearanceBackdropPreset.fromPersistedValue(this[APPEARANCE_BACKDROP_PRESET]),
+            glassStrength = AppearanceGlassStrength.fromPersistedValue(this[APPEARANCE_GLASS_STRENGTH]),
+            showExtendedPaneShortcuts = this[APPEARANCE_EXTENDED_PANE_SHORTCUTS] ?: true,
             themeMode = AppearanceThemeMode.fromPersistedValue(this[APPEARANCE_THEME_MODE]),
             monetEnabled = this[APPEARANCE_MONET_ENABLED] ?: false,
             paletteStyle = AppearancePaletteStyle.fromPersistedValue(this[APPEARANCE_PALETTE_STYLE]),
@@ -362,10 +378,16 @@ internal object SettingsDataStore {
             progressiveBlurEnabled = this[APPEARANCE_PROGRESSIVE_BLUR_ENABLED] ?: true,
             swipeDismissEnabled = this[APPEARANCE_SWIPE_DISMISS_ENABLED] ?: true,
             predictiveBackEnabled = this[APPEARANCE_PREDICTIVE_BACK_ENABLED] ?: true,
+            glassSpecularHighlightEnabled = this[APPEARANCE_GLASS_SPECULAR_HIGHLIGHT_ENABLED] ?: true,
+            lowPowerGlassThrottleEnabled = this[APPEARANCE_LOW_POWER_GLASS_THROTTLE_ENABLED] ?: false,
         ),
     )
 
     private fun MutablePreferences.putAppearance(settings: AppearanceSettings) {
+        this[APPEARANCE_UI_STYLE] = settings.uiStyle.persistedValue
+        this[APPEARANCE_BACKDROP_PRESET] = settings.backdropPreset.persistedValue
+        this[APPEARANCE_GLASS_STRENGTH] = settings.glassStrength.persistedValue
+        this[APPEARANCE_EXTENDED_PANE_SHORTCUTS] = settings.showExtendedPaneShortcuts
         this[APPEARANCE_THEME_MODE] = settings.themeMode.persistedValue
         this[APPEARANCE_MONET_ENABLED] = settings.monetEnabled
         this[APPEARANCE_PALETTE_STYLE] = settings.paletteStyle.persistedValue
@@ -374,5 +396,7 @@ internal object SettingsDataStore {
         this[APPEARANCE_PROGRESSIVE_BLUR_ENABLED] = settings.progressiveBlurEnabled
         this[APPEARANCE_SWIPE_DISMISS_ENABLED] = settings.swipeDismissEnabled
         this[APPEARANCE_PREDICTIVE_BACK_ENABLED] = settings.predictiveBackEnabled
+        this[APPEARANCE_GLASS_SPECULAR_HIGHLIGHT_ENABLED] = settings.glassSpecularHighlightEnabled
+        this[APPEARANCE_LOW_POWER_GLASS_THROTTLE_ENABLED] = settings.lowPowerGlassThrottleEnabled
     }
 }

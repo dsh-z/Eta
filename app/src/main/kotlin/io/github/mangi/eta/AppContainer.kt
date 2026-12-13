@@ -14,6 +14,7 @@ import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import io.github.mangi.eta.data.repository.McpServerRepository
 import io.github.mangi.eta.data.repository.ProviderRepository
 import io.github.mangi.eta.data.repository.ScheduledTaskRepository
+import io.github.mangi.eta.data.repository.backup.WebDavAutoBackupAlarmScheduler
 import io.github.mangi.eta.ui.app.PredictiveBackController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -76,6 +77,15 @@ internal class AppContainer(
             }.onFailure { throwable ->
                 AndroidAgentLogger.warn(
                     "Scheduled task reconcile failed: type=${throwable.safeLogType()}",
+                )
+            }
+        }
+        applicationScope.launch {
+            runCatching {
+                WebDavAutoBackupAlarmScheduler.syncNextAlarm(appContext)
+            }.onFailure { throwable ->
+                AndroidAgentLogger.warn(
+                    "WebDAV auto backup reconcile failed: type=${throwable.safeLogType()}",
                 )
             }
         }

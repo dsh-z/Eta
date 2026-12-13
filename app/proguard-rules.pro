@@ -70,3 +70,6 @@
 -keep class io.github.mangi.eta.agent.virtualdisplay.VirtualDisplayCommandMain {
     public static void main(java.lang.String[]);
 }
+
+# pdfbox-android 可选 JPEG2000 图像解码器，仅文本抽取路径不依赖该类。
+-dontwarn com.gemalto.jp2.JP2Decoder

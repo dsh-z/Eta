@@ -67,6 +67,7 @@ import kotlin.math.sqrt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.getValue
 
@@ -98,7 +99,8 @@ internal fun rememberEtaVoicePanelColors(): EtaVoicePanelColors {
     val dark = MiuixTheme.colorScheme.background.luminance() < 0.5f
     val accent = MiuixTheme.colorScheme.primary
     val destructive = MiuixTheme.colorScheme.error
-    return remember(dark, accent, destructive) {
+    val isIos = isIosLiquidGlassSkin()
+    return remember(dark, accent, destructive, isIos) {
         if (dark) {
             EtaVoicePanelColors(
                 dark = true,
@@ -106,17 +108,17 @@ internal fun rememberEtaVoicePanelColors(): EtaVoicePanelColors {
                 onAccent = Color.White,
                 error = destructive,
                 // 回复面板底色保持完全不透明，确保向下连续覆盖导航栏区域时不透出桌面残影。
-                content = Color(0xFF17191E),
-                input = Color(0xF023262E),
-                focusedInput = Color(0xFA2B2F39),
-                chipBackground = Color(0xEB22252D),
-                controlSurface = Color(0x1CFFFFFF),
+                content = if (isIos) Color(0xFF0E0F13) else Color(0xFF17191E),
+                input = if (isIos) Color(0xF01C1E26) else Color(0xF023262E),
+                focusedInput = if (isIos) Color(0xFA262934) else Color(0xFA2B2F39),
+                chipBackground = if (isIos) Color(0xEE1F222A) else Color(0xEB22252D),
+                controlSurface = if (isIos) Color(0x22FFFFFF) else Color(0x1CFFFFFF),
                 inputPrimary = Color(0xF2FFFFFF),
                 inputSecondary = Color(0xB8FFFFFF),
                 inputTertiary = Color(0x5CFFFFFF),
                 tertiary = Color(0x36FFFFFF),
-                panelSpecular = Color(0x29FFFFFF),
-                chipStroke = Color(0x1EFFFFFF),
+                panelSpecular = if (isIos) Color(0x3DFFFFFF) else Color(0x29FFFFFF),
+                chipStroke = if (isIos) Color(0x2BFFFFFF) else Color(0x1EFFFFFF),
                 idleScrim = Color(0x18000000),
                 sheetScrim = Color(0x59000000),
                 voiceBottomCushion = Color(0xBA060810),
@@ -128,23 +130,23 @@ internal fun rememberEtaVoicePanelColors(): EtaVoicePanelColors {
                 accent = accent,
                 onAccent = Color.White,
                 error = destructive,
-                content = Color(0xFFF7F8FA),
+                content = if (isIos) Color(0xFFF2F2F7) else Color(0xFFF7F8FA),
                 // 柔和瓷白略带通透感，配合逆裁剪阴影在深色壁纸上不过曝、浅色背景上层次分明。
-                input = Color(0xF2FAFAFC),
-                focusedInput = Color(0xFCFFFFFF),
-                chipBackground = Color(0xEEFAFAFC),
-                controlSurface = Color(0x0F11141A),
+                input = if (isIos) Color(0xF4FFFFFF) else Color(0xF2FAFAFC),
+                focusedInput = if (isIos) Color(0xFCFFFFFF) else Color(0xFCFFFFFF),
+                chipBackground = if (isIos) Color(0xF2FFFFFF) else Color(0xEEFAFAFC),
+                controlSurface = if (isIos) Color(0x12000000) else Color(0x0F11141A),
                 inputPrimary = Color(0xEB11141A),
                 inputSecondary = Color(0xA611141A),
                 inputTertiary = Color(0x5411141A),
                 tertiary = Color(0x2411141A),
-                panelSpecular = Color(0xEBFFFFFF),
-                chipStroke = Color(0x12000000),
+                panelSpecular = if (isIos) Color(0xFAFFFFFF) else Color(0xEBFFFFFF),
+                chipStroke = if (isIos) Color(0x18000000) else Color(0x12000000),
                 idleScrim = Color(0x0A000000),
                 sheetScrim = Color(0x30000000),
                 // 语音态底部以渐进暗调柔化桌面 Dock 高饱和图标，让底部流光与悬浮胶囊干净浮现。
                 voiceBottomCushion = Color(0x98080B14),
-                textBottomCushion = Color(0x7CF3F5F9),
+                textBottomCushion = if (isIos) Color(0x88F2F2F7) else Color(0x7CF3F5F9),
             )
         }
     }

@@ -66,6 +66,9 @@ class AppRouteSerializationTest {
             AppRoute.ModelProviderNew(NewProviderType.OpenAiCompatible),
             AppRoute.ModelProviderNew(NewProviderType.Anthropic),
             AppRoute.ModelProviderNew(NewProviderType.Gemini),
+            AppRoute.DeepResearch,
+            AppRoute.Workflows,
+            AppRoute.AssistantMarketplace,
         )
         val json = Json { ignoreUnknownKeys = true }
 

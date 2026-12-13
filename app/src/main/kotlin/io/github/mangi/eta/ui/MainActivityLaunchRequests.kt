@@ -32,9 +32,15 @@ internal data class MainActivityLaunchRequests(
     val sharedContent: IncomingShareRequest? = null,
     val speechSettings: Boolean = false,
     val terminal: Boolean = false,
+    val quickAsk: Boolean = false,
+    val usageDashboard: Boolean = false,
+    val modelArena: Boolean = false,
 ) {
     fun accept(intent: Intent?): MainActivityLaunchRequests = when (intent?.action) {
         MainActivity.ACTION_OPEN_TERMINAL -> copy(terminal = true)
+        MainActivity.ACTION_QUICK_ASK -> copy(quickAsk = true)
+        MainActivity.ACTION_OPEN_USAGE_DASHBOARD -> copy(usageDashboard = true)
+        MainActivity.ACTION_OPEN_MODEL_ARENA -> copy(modelArena = true)
         ACTION_SPEECH_SETTINGS -> copy(speechSettings = true)
         MainActivity.ACTION_OPEN_CONVERSATION_ID -> copy(
             conversationId = intent.nonBlankExtra(MainActivity.EXTRA_CONVERSATION_ID),
@@ -76,6 +82,9 @@ internal data class MainActivityLaunchRequests(
             }
             putBoolean("speech_settings", speechSettings)
             putBoolean("terminal", terminal)
+            putBoolean("quick_ask", quickAsk)
+            putBoolean("usage_dashboard", usageDashboard)
+            putBoolean("model_arena", modelArena)
         })
     }
 
@@ -110,6 +119,9 @@ internal data class MainActivityLaunchRequests(
                 } else null,
                 speechSettings = saved.getBoolean("speech_settings"),
                 terminal = saved.getBoolean("terminal"),
+                quickAsk = saved.getBoolean("quick_ask"),
+                usageDashboard = saved.getBoolean("usage_dashboard"),
+                modelArena = saved.getBoolean("model_arena"),
             )
         }
     }
