@@ -445,9 +445,6 @@ fun AgentAppRoot(
             onOpenBrowser = { openConversationBrowser() },
             onOpenModelArena = { pushRoute(AppRoute.ModelArena) },
             onOpenDeepResearch = { pushRoute(AppRoute.DeepResearch) },
-            onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
-            onOpenSubagentDashboard = { pushRoute(AppRoute.SubagentDashboard) },
-            onOpenLocalGateway = { pushRoute(AppRoute.LocalGateway) },
             onSelectConversation = { conversationId -> selectConversation(conversationId) },
             onSelectConversationAtMessage = { conversationId, messageId ->
                 focusManager.clearFocus()
@@ -653,6 +650,7 @@ fun AgentAppRoot(
                                     messageRegenerateTarget = MessageMutationTarget(action.id, impact.laterTurnCount)
                                 }
                             }
+                            is AgentHomeAction.ResendUserMessage -> agentState.resendUserMessage(action.id)
                             is AgentHomeAction.BranchConversation ->
                                 agentState.branchConversation(action.conversationId, action.messageId)
                             is AgentHomeAction.SelectReplyCandidate -> agentState.selectReplyCandidate(action.id, action.index)

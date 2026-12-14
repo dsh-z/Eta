@@ -493,12 +493,28 @@
   <string name="ui_update_downloaded">已下載 %1$.1f MB</string>
   <string name="ui_update_download_failed">下載失敗：%1$s</string>
   <string name="ui_update_apk_ready">安裝包已就緒，點選「立即安裝」完成安裝</string>
-  <string name="ui_update_need_install_permission">需先開啟「安裝未知應用程式」權限</string>
+  <string name="ui_update_need_install_permission">需先開啟「安裝未知應用程式」權限，授權返回後將自動繼續安裝</string>
   <string name="ui_update_install_failed">無法開啟系統安裝器</string>
+  <string name="ui_update_install_launch_failed">無法啟動系統安裝器（%1$s），可重試安裝或改用瀏覽器下載安裝包</string>
+  <string name="ui_update_permission_page_unavailable">無法開啟本機的「安裝未知應用程式」授權頁（%1$s），可重試或在瀏覽器中下載安裝包</string>
+  <string name="ui_update_browser_failed">沒有可用於開啟發佈頁的瀏覽器</string>
+  <string name="ui_update_retry_download">重試下載</string>
+  <string name="ui_update_toggle_mirror_retry">切換鏡像並重試</string>
+  <string name="ui_update_open_browser">瀏覽器開啟</string>
+  <string name="ui_update_retry_install">重試安裝</string>
   <string name="ui_update_meta_line">%1$s · 發佈於 %2$s</string>
   <string name="ui_update_notes_empty">暫無更新說明</string>
   <string name="ui_update_ignore_version">忽略此版本</string>
   <string name="ui_update_later">稍後</string>
+  <string name="ui_resend_7ae2c1">重新傳送</string>
+  <!-- AppUpdateInstaller 下載失敗原因（結構化、帶上下文） -->
+  <string name="update_err_apk_http_status">APK 下載失敗：%2$s 回傳 HTTP %1$d</string>
+  <string name="update_err_apk_html_page">APK 下載失敗：%1$s 回傳的是 HTML 頁面而非安裝包</string>
+  <string name="update_err_apk_empty_body">APK 下載失敗：%1$s 回傳空內容</string>
+  <string name="update_err_apk_bad_signature">APK 下載失敗：檔案標頭 0x%02X%02X 不是有效安裝包（缺少 PK 魔數）</string>
+  <string name="update_err_apk_overwrite_failed">APK 下載失敗：無法覆蓋舊的安裝包檔案</string>
+  <string name="update_err_apk_transport_failed">APK 下載失敗：傳輸 %1$s 時中斷</string>
+  <string name="update_err_apk_no_candidates">APK 下載失敗：沒有可用的下載網址</string>
   <string name="ui_click_to_reinstall_dc60de">點選重新安裝</string>
   <string name="ui_environmental_status_5b32a1">環境狀態</string>
   <string name="ui_user_skills_748e7f">使用者安裝</string>
@@ -1251,7 +1267,7 @@
   <string name="data_backup_title">資料備份</string>
   <string name="data_backup_actions">備份</string>
   <string name="data_backup_warning_title">請妥善保管備份檔案</string>
-  <string name="data_backup_warning_summary">包含對話、模型提供商與記憶，且含 API Key，請妥善保管。</string>
+  <string name="data_backup_warning_summary">包含對話、模型提供商、記憶與工作流。預設已脫敏 API Key，不含本機密鑰保險箱、知識庫文件與 OAuth 憑證；僅在明確開啟匯出密鑰時包含明文 API Key，請妥善保管。</string>
   <string name="data_backup_export">匯出資料</string>
   <string name="data_backup_export_summary">將對話、模型供應商與 MEMORY.md 儲存為 JSON 檔案</string>
   <string name="data_backup_import">匯入資料</string>
@@ -1639,4 +1655,16 @@
   <plurals name="project_conversation_count">
     <item quantity="other">%1$d 則對話</item>
   </plurals>
+  <!-- 原生網關：保活通知與埠變更提示 -->
+  <string name="gateway_keepalive_title">原生網關執行中</string>
+  <string name="gateway_keepalive_text_port">監聽埠 %1$d</string>
+  <string name="gateway_keepalive_text">背景保活執行中</string>
+  <string name="gateway_keepalive_stop">停止網關</string>
+  <string name="gateway_port_changed_title">埠已自動順延</string>
+  <string name="gateway_port_changed_message">設定埠 %1$d 已被佔用，網關已自動順延至埠 %2$d 並同步內建模型。如非預期，可重新嘗試原埠。</string>
+  <string name="gateway_retry_requested_port">重新嘗試原埠 %1$d</string>
+  <string name="gateway_retry_start">重試啟動</string>
+  <string name="gateway_restore_default_port">回復預設埠 3425</string>
+  <string name="gateway_restarting_toast">正在依設定埠重新啟動網關…</string>
+  <string name="gateway_default_port_applied">已儲存並套用預設埠 3425</string>
 </resources>

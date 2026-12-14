@@ -515,12 +515,28 @@
   <string name="ui_update_downloaded">Downloaded %1$.1f MB</string>
   <string name="ui_update_download_failed">Download failed: %1$s</string>
   <string name="ui_update_apk_ready">Package ready. Tap Install now to install.</string>
-  <string name="ui_update_need_install_permission">Allow installing unknown apps to continue</string>
+  <string name="ui_update_need_install_permission">Allow installing unknown apps. Installation resumes automatically after you grant it and return.</string>
   <string name="ui_update_install_failed">Unable to open the system installer</string>
+  <string name="ui_update_install_launch_failed">Could not launch the system installer (%1$s). Retry, or download in a browser instead.</string>
+  <string name="ui_update_permission_page_unavailable">The \"install unknown apps\" settings page could not be opened on this device (%1$s). Retry, or download in a browser instead.</string>
+  <string name="ui_update_browser_failed">No browser available to open the release page</string>
+  <string name="ui_update_retry_download">Retry download</string>
+  <string name="ui_update_toggle_mirror_retry">Switch mirror &amp; retry</string>
+  <string name="ui_update_open_browser">Open in browser</string>
+  <string name="ui_update_retry_install">Retry install</string>
   <string name="ui_update_meta_line">%1$s · Released %2$s</string>
   <string name="ui_update_notes_empty">No release notes</string>
   <string name="ui_update_ignore_version">Ignore this version</string>
   <string name="ui_update_later">Later</string>
+  <string name="ui_resend_7ae2c1">Resend</string>
+  <!-- AppUpdateInstaller 下载失败原因（结构化、带上下文） -->
+  <string name="update_err_apk_http_status">APK download failed: HTTP %1$d from %2$s</string>
+  <string name="update_err_apk_html_page">APK download failed: %1$s returned an HTML page instead of a package</string>
+  <string name="update_err_apk_empty_body">APK download failed: %1$s returned an empty response</string>
+  <string name="update_err_apk_bad_signature">APK download failed: invalid package header 0x%02X%02X (expected PK)</string>
+  <string name="update_err_apk_overwrite_failed">APK download failed: cannot replace the existing package file</string>
+  <string name="update_err_apk_transport_failed">APK download failed while transferring %1$s</string>
+  <string name="update_err_apk_no_candidates">APK download failed: no download URL available</string>
   <string name="ui_click_to_reinstall_dc60de">Click to reinstall</string>
   <string name="ui_environmental_status_5b32a1">Environment status</string>
   <string name="ui_user_skills_748e7f">Installed by you</string>
@@ -1284,7 +1300,7 @@
   <string name="data_backup_title">Data backup</string>
   <string name="data_backup_actions">Backup</string>
   <string name="data_backup_warning_title">Keep the backup file safe</string>
-  <string name="data_backup_warning_summary">Includes chats, providers, and memories, along with API keys. Keep it safe.</string>
+  <string name="data_backup_warning_summary">Includes chats, providers, memories, and workflows. API keys are redacted by default; the local secret vault, knowledge base documents, and OAuth credentials are never included. Plain-text API keys are included only when you explicitly turn on API key export — keep that file safe.</string>
   <string name="data_backup_export">Export data</string>
   <string name="data_backup_export_summary">Save conversations, providers, and MEMORY.md to a JSON file</string>
   <string name="data_backup_import">Import data</string>
@@ -1767,4 +1783,16 @@
     <item quantity="one">%1$d chat</item>
     <item quantity="other">%1$d chats</item>
   </plurals>
+  <!-- 原生网关：保活通知与端口变更提示 -->
+  <string name="gateway_keepalive_title">Local Gateway Running</string>
+  <string name="gateway_keepalive_text_port">Listening on port %1$d</string>
+  <string name="gateway_keepalive_text">Running in background</string>
+  <string name="gateway_keepalive_stop">Stop Gateway</string>
+  <string name="gateway_port_changed_title">Port changed automatically</string>
+  <string name="gateway_port_changed_message">Configured port %1$d is occupied; the gateway now listens on port %2$d and built-in models were synced. If this is unexpected, retry the original port.</string>
+  <string name="gateway_retry_requested_port">Retry original port %1$d</string>
+  <string name="gateway_retry_start">Retry start</string>
+  <string name="gateway_restore_default_port">Restore default port 3425</string>
+  <string name="gateway_restarting_toast">Restarting gateway on the configured port…</string>
+  <string name="gateway_default_port_applied">Default port 3425 saved and applied</string>
 </resources>

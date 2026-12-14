@@ -128,9 +128,6 @@ internal fun AgentAppShell(
     onOpenBrowser: () -> Unit,
     onOpenModelArena: () -> Unit = {},
     onOpenDeepResearch: () -> Unit = {},
-    onOpenWorkflows: () -> Unit = {},
-    onOpenSubagentDashboard: () -> Unit = {},
-    onOpenLocalGateway: () -> Unit = {},
     onSelectConversation: (String) -> Unit,
     onSelectConversationAtMessage: (String, String) -> Unit = { _, _ -> },
     currentConversationId: String? = conversationPaneState?.selectedConversationId,
@@ -196,9 +193,6 @@ internal fun AgentAppShell(
                         onOpenBrowser = onOpenBrowser,
                         onOpenModelArena = onOpenModelArena,
                         onOpenDeepResearch = onOpenDeepResearch,
-                        onOpenWorkflows = onOpenWorkflows,
-                        onOpenSubagentDashboard = onOpenSubagentDashboard,
-                        onOpenLocalGateway = onOpenLocalGateway,
                         onOpenContextInspector = if (contextInspectorPanel != null) onOpenContextInspector else null,
                         homeTitle = homeTitle,
                         homeCharacter = homeCharacter,
@@ -316,9 +310,6 @@ private fun AgentTopBar(
     onOpenBrowser: () -> Unit,
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit,
-    onOpenWorkflows: () -> Unit,
-    onOpenSubagentDashboard: () -> Unit = {},
-    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     homeTitle: String?,
     homeCharacter: RoleplayChatUi?,
@@ -340,9 +331,6 @@ private fun AgentTopBar(
             onOpenBrowser = onOpenBrowser,
             onOpenModelArena = onOpenModelArena,
             onOpenDeepResearch = onOpenDeepResearch,
-            onOpenWorkflows = onOpenWorkflows,
-            onOpenSubagentDashboard = onOpenSubagentDashboard,
-            onOpenLocalGateway = onOpenLocalGateway,
             onOpenContextInspector = onOpenContextInspector,
             onEditCurrentProject = onEditCurrentProject,
             onOpenShareExport = onOpenShareExport,
@@ -379,9 +367,6 @@ private fun HomeTopBar(
     onOpenBrowser: () -> Unit,
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit = {},
-    onOpenWorkflows: () -> Unit = {},
-    onOpenSubagentDashboard: () -> Unit = {},
-    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -455,9 +440,6 @@ private fun HomeTopBar(
                 onOpenBrowser = onOpenBrowser,
                 onOpenModelArena = onOpenModelArena,
                 onOpenDeepResearch = onOpenDeepResearch,
-                onOpenWorkflows = onOpenWorkflows,
-                onOpenSubagentDashboard = onOpenSubagentDashboard,
-                onOpenLocalGateway = onOpenLocalGateway,
                 onOpenContextInspector = onOpenContextInspector,
                 onEditCurrentProject = onEditCurrentProject,
                 onOpenShareExport = onOpenShareExport,
@@ -467,7 +449,6 @@ private fun HomeTopBar(
 }
 
 @Composable
-@Suppress("UNUSED_PARAMETER")
 private fun TopBarOverflowMenu(
     backdrop: Backdrop?,
     isCurrentRoute: Boolean,
@@ -476,10 +457,6 @@ private fun TopBarOverflowMenu(
     onOpenBrowser: () -> Unit,
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit = {},
-    // 以下三个入口已收敛到设置页，保留参数是为了不破坏 AgentAppRoot 的调用点。
-    onOpenWorkflows: () -> Unit = {},
-    onOpenSubagentDashboard: () -> Unit = {},
-    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -629,7 +606,7 @@ private fun TopBarOverflowMenu(
 
 @Composable
 private fun titleForRoute(route: AppRoute?): String = when (route) {
-    is AppRoute.Home, is AppRoute.Browser -> ""
+    is AppRoute.Home -> ""
     is AppRoute.Terminal -> stringResource(R.string.route_terminal)
     is AppRoute.Tools -> stringResource(R.string.route_tools)
     is AppRoute.WebToolsSettings -> stringResource(R.string.web_tools_settings_title)
@@ -652,7 +629,6 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.CharacterMemory -> stringResource(R.string.ui_misc_route_character_memory)
     is AppRoute.Permissions -> stringResource(R.string.route_permissions)
     is AppRoute.SystemEnhance -> stringResource(R.string.route_system_enhancements)
-    is AppRoute.Settings -> stringResource(R.string.route_settings)
     is AppRoute.SpeechSettings -> stringResource(R.string.speech_settings_title)
     is AppRoute.SpeechRecognition -> stringResource(R.string.speech_recognition_title)
     is AppRoute.SpeechSynthesis -> stringResource(R.string.speech_synthesis_title)
@@ -681,4 +657,7 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.SecretVault -> "密钥保险箱"
     is AppRoute.LocalGateway -> "原生网关"
     null -> stringResource(R.string.app_name)
+    // Browser 由原生浏览器窗口接管、Settings 自带 TopAppBar，壳层都不会为它们取标题；
+    // Browser 的已保存路由仍由 AgentAppRoot 的 entry<AppRoute.Browser> 负责恢复。
+    else -> ""
 }

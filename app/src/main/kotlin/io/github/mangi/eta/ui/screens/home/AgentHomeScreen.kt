@@ -100,6 +100,7 @@ internal fun AgentHomeScreen(
                     onCancelMessageEdit = { onAction(AgentHomeAction.CancelMessageEdit) },
                     onDeleteMessage = { id -> onAction(AgentHomeAction.DeleteMessage(id)) },
                     onRegenerateMessage = { id -> onAction(AgentHomeAction.RegenerateMessage(id)) },
+                    onResendUserMessage = { id -> onAction(AgentHomeAction.ResendUserMessage(id)) },
                     onBranchMessage = { id ->
                         conversationKey?.let { onAction(AgentHomeAction.BranchConversation(it, id)) }
                     },

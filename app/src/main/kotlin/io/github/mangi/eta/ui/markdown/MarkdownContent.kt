@@ -33,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +58,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -78,12 +80,17 @@ import io.github.mangi.eta.ui.components.StatusWarning
 import io.github.mangi.eta.ui.components.chat.chatImageBitmapCache
 import io.github.mangi.eta.ui.components.chat.decodeDataUrlBitmap
 import io.github.mangi.eta.ui.components.chat.decodeLocalFileBitmap
+import kotlinx.coroutines.job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.IOException // 网络类异常归类为「网络错误」
+import java.io.InterruptedIOException
+import kotlin.coroutines.coroutineContext
+import java.net.UnknownHostException
 import okhttp3.Request
 import okhttp3.ResponseBody
-import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import okio.ByteString.Companion.decodeBase64
@@ -868,6 +875,9 @@ private val markdownImageClient by lazy {
  * IO 线程下载，限制原始字节数并按 [MarkdownImageMaxDimensionPx] 采样解码；内联 base64 图同样在
  * IO 线程按 [MarkdownImageMaxDimensionPx] 采样解码，组合期只读缓存、不做同步解码；解码结果与聊天图片
  * 共用 LRU 缓存，同一 URL 重复出现不会二次请求。加载失败时退回简洁提示与原地址，内容不丢。
+ *
+ * 失败态可点击重试：[retryTrigger] 递增会重启加载协程并清空失败原因；网络类异常会记录简短
+ * 原因（超时/连接失败/过大或解码失败）展示在占位卡片上。
  */
 @Composable
 private fun MarkdownImageCard(block: MarkdownImageBlock, scope: MarkdownRenderScope) {
@@ -879,7 +889,9 @@ private fun MarkdownImageCard(block: MarkdownImageBlock, scope: MarkdownRenderSc
     }
     var loading by remember(cacheKey) { mutableStateOf(bitmap == null) }
     var failed by remember(cacheKey) { mutableStateOf(false) }
-    LaunchedEffect(cacheKey) {
+    var retryTrigger by remember(cacheKey) { mutableIntStateOf(0) }
+    var errorReason by remember(cacheKey) { mutableStateOf<String?>(null) }
+    LaunchedEffect(cacheKey, retryTrigger) {
         if (bitmap != null) {
             loading = false
             return@LaunchedEffect
@@ -891,21 +903,53 @@ private fun MarkdownImageCard(block: MarkdownImageBlock, scope: MarkdownRenderSc
             loading = false
             return@LaunchedEffect
         }
-        val decoded = withContext(Dispatchers.IO) { decodeMarkdownImageSource(source) }
+        failed = false
+        errorReason = null
+        loading = true
+        // 只包裹解码调用本身：外层 withContext 的取消不会被误吞成加载失败。
+        val outcome = runCatching { withContext(Dispatchers.IO) { decodeMarkdownImageSource(source) } }
+        // 协程已被取消（离屏回收/重试抢占）时不再写状态，避免把上一次加载误标成失败。
+        if (coroutineContext.job.isCancelled) return@LaunchedEffect
+        val decoded = outcome.getOrNull()
         if (decoded != null) {
             chatImageBitmapCache.put(cacheKey, decoded)
             bitmap = decoded
         } else {
             failed = true
+            errorReason = outcome.exceptionOrNull()?.markdownImageFailureReason()
+                ?: "过大或解码失败"
         }
         loading = false
     }
     val loaded = bitmap
     if (loaded == null) {
-        MarkdownImagePlaceholder(block = block, scope = scope, loading = loading, failed = failed)
+        MarkdownImagePlaceholder(
+            block = block,
+            scope = scope,
+            loading = loading,
+            failed = failed,
+            errorReason = errorReason,
+            onRetry = if (failed) {
+                {
+                    // 重试即重新走一遍下载/解码；缓存未命中时 LaunchedEffect 会再次拉起加载。
+                    errorReason = null
+                    retryTrigger++
+                }
+            } else {
+                null
+            },
+        )
         return
     }
     MarkdownImageFrame(block = block, bitmap = loaded, scope = scope)
+}
+
+/** 把下载/解码异常收敛成一句简短原因，供失败占位卡片展示；取消异常不会走到这里。 */
+private fun Throwable.markdownImageFailureReason(): String = when (this) {
+    is InterruptedIOException -> "加载超时"
+    is UnknownHostException -> "无法解析域名"
+    is IOException -> "网络错误"
+    else -> "过大或解码失败"
 }
 
 /** 图片按自身比例占位：宽图撑满可用宽度，高图收进 [MarkdownImageMaxHeight]，点击开大图。 */
@@ -970,6 +1014,9 @@ private fun MarkdownImageFrame(
  * 加载中与失败态的占位卡片。
  *
  * 提示文字直接内联：新增字符串资源不在本次改动的文件白名单内，这里不引入新的资源键。
+ *
+ * [failed] 为真且给了 [onRetry] 时，整卡可点击重新加载，并展示 [errorReason]（若有）与
+ * 「点击重试」操作提示。
  */
 @Composable
 private fun MarkdownImagePlaceholder(
@@ -977,8 +1024,11 @@ private fun MarkdownImagePlaceholder(
     scope: MarkdownRenderScope,
     loading: Boolean,
     failed: Boolean,
+    onRetry: (() -> Unit)? = null,
+    errorReason: String? = null,
 ) {
     val labelStyle = MiuixTheme.textStyles.footnote2.copy(fontSize = 12.sp, lineHeight = 16.sp)
+    val canRetry = failed && onRetry != null
     Column(
         modifier = Modifier
             .widthIn(max = MarkdownImageMaxWidth)
@@ -990,11 +1040,26 @@ private fun MarkdownImagePlaceholder(
                 color = scope.style.subtleBorderColor,
                 cornerRadius = MarkdownImageCornerRadius,
             )
+            .then(
+                if (canRetry) {
+                    Modifier
+                        .clickable { onRetry?.invoke() }
+                        .semantics { contentDescription = "图片加载失败，点击重试" }
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         Text(
-            text = if (failed) "图片加载失败" else "图片加载中…",
+            text = buildString {
+                append(if (failed) "图片加载失败" else "图片加载中…")
+                if (failed && !errorReason.isNullOrBlank()) {
+                    append(" · ")
+                    append(errorReason)
+                }
+            },
             style = labelStyle,
             color = scope.style.secondaryColor,
             maxLines = 1,
@@ -1021,6 +1086,14 @@ private fun MarkdownImagePlaceholder(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (canRetry) {
+            Text(
+                text = "点击重试",
+                style = labelStyle,
+                color = scope.style.inline.linkColor,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -1029,7 +1102,8 @@ private fun MarkdownImagePlaceholder(
  *
  * - `data:image/` 限制源长度后解码，并按 [MarkdownImageMaxDimensionPx] 采样；
  * - 本地路径与 `file://` 复用按采样尺寸解码的文件解码器；
- * - http(s) 下载后按字节边界解码；任何异常都收敛成 `null`，由界面提示原地址。
+ * - http(s) 下载后按字节边界解码；内容级失败（过大、非法数据）收敛成 `null`，由界面提示原地址；
+ *   网络类异常原样抛出，供上层占位卡片归类为超时/网络错误等简短原因。
  */
 private fun decodeMarkdownImageSource(source: String): ImageBitmap? = when {
     source.startsWith("data:image/", ignoreCase = true) -> decodeDataUrlSampledBitmap(source)
@@ -1084,12 +1158,14 @@ private fun decodeDataUrlSampledBitmap(source: String): ImageBitmap? {
     }.getOrNull()
 }
 
-private fun downloadMarkdownImage(url: String): ImageBitmap? = runCatching {
+private fun downloadMarkdownImage(url: String): ImageBitmap? {
+    // 网络层异常（超时、DNS、IO）原样抛出，由 MarkdownImageCard 归类成简短失败原因；
+    // 内容级失败（非 2xx、过大、非法数据）仍收敛为 null。
     val request = Request.Builder()
         .url(url)
         .header("Accept", "image/*")
         .build()
-    markdownImageClient.newCall(request).execute().use { response ->
+    return markdownImageClient.newCall(request).execute().use { response ->
         if (!response.isSuccessful) {
             null
         } else {
@@ -1097,7 +1173,7 @@ private fun downloadMarkdownImage(url: String): ImageBitmap? = runCatching {
                 ?.let { bytes -> decodeSampledBitmap(bytes, MarkdownImageMaxDimensionPx) }
         }
     }
-}.getOrNull()
+}
 
 /** 先看声明的长度再逐块读：没有 Content-Length 的超大响应及时放弃，避免把主存打满。 */
 private fun ResponseBody.readAtMost(limit: Long): ByteArray? {

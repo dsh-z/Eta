@@ -2225,6 +2225,74 @@ internal class AgentAppState(
         )
     }
 
+    /**
+     * 一键重发用户消息：按 [messageId] 找到已发送的 [UserMessageUi]，保留其文本与图片
+     * （把 `images` 里的 data URL/本地路径重建为 [PendingImageUi]），作为新一轮对话直接
+     * 重新发起请求。不进入编辑态、不清空也不覆盖当前输入框草稿（preserveCurrentDraft）。
+     */
+    fun resendUserMessage(messageId: String) {
+        if (!homeState.isConversationLoaded || homeState.isCompacting ||
+            homeState.messageEdit != null || isBranchingCurrentConversation ||
+            selectedConversationId in pendingConversationDeletes
+        ) return
+        if (homeState.roleplay != null) return
+        // 重发的是当前会话里这条用户消息本身：按 id 精确命中，不做同内容兜底匹配。
+        val source = homeState.messages.firstOrNull { it.id == messageId } as? UserMessageUi ?: return
+        if (homeState.isStreaming) return
+        val pendingImages = source.images.mapIndexed { index, dataUrl ->
+            PendingImageUi(
+                id = "resend-${source.id}-$index",
+                uri = dataUrl,
+                dataUrl = dataUrl,
+                mimeType = dataUrl.imageMimeType(),
+            )
+        }
+        // 历史里的 content 已是编码后的完整 prompt；解析出请求文本与文件引用再原样重发。
+        val parsed = AgentFileReferencePromptCodec.parse(source.content)
+        if (parsed.request.isBlank() && pendingImages.isEmpty() && parsed.references.isEmpty()) return
+        val fileReferences = parsed.references.mapIndexed { index, reference ->
+            PendingFileReferenceUi(
+                id = "resend-${source.id}-file-$index",
+                reference = reference,
+            )
+        }
+        if (!AgentFileReferencePolicy.canSend(
+                references = parsed.references,
+                terminalToolsEnabled = agentBooleanForUi(Prefs.Keys.AGENT_TERMINAL_TOOLS) &&
+                    (Prefs.isToolEnabled("read_file") || Prefs.isToolEnabled("terminal")),
+            )
+        ) {
+            Toast.makeText(
+                appContext,
+                appContext.getString(R.string.state_ui_file_path_reference_requires_opening_the_termina_deca4c),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        // 外部归档会话只读，不能就地追加新轮次；先 createConversation 退出归档会话，
+        // 再按 sendCurrentMessage 的懒建会话规则在重发目标会话里发起新一轮。
+        if (selectedConversationId?.isReadOnlyExternalArchiveConversation() == true) {
+            createConversation()
+        }
+        val conversationId = selectedConversationId ?: newConversationId().also { newId ->
+            draftProjectId = null
+            selectedConversationId = newId
+            currentDraftReasoningCustomized = false
+            homeState = emptyChatState(defaultReasoningEffort())
+            refreshConversationModel()
+            conversationPaneState = conversationPaneState.copy(selectedConversationId = newId)
+        }
+        dispatchMessageToConversation(
+            conversationId = conversationId,
+            state = homeState,
+            prompt = parsed.request,
+            pendingImages = pendingImages,
+            pendingFileReferences = fileReferences,
+            editBoundary = null,
+            preserveCurrentDraft = true,
+        )
+    }
+
     fun beginMessageEdit(messageId: String) {
         if (homeState.isStreaming || homeState.messageEdit != null || isBranchingCurrentConversation) return
         if (homeState.roleplay != null) {
@@ -2998,6 +3066,27 @@ internal class AgentAppState(
         } else {
             updateConversation(conversationId, state, updateTimestamp = updateTimestamp)
         }
+    }
+
+    /**
+     * 测试钩子：登记一个没有关联准备作业的流式 run，复现 Runtime 不可达、run 永远无法结算的
+     * 卡死状态（`observe`/`preparationJob` 均不挂接），供单测验证流式期间按消息入口的守卫行为。
+     */
+    fun registerStuckStreamingRunForTest(): String {
+        val conversationId = selectedConversationId ?: return ""
+        val runId = "run-test-stuck-${UUID.randomUUID()}"
+        check(runStore.register(runId, conversationId))
+        updateConversation(conversationId, conversationsById.getValue(conversationId).copy(isStreaming = true))
+        refreshConversationSummaries()
+        return runId
+    }
+
+    /**
+     * 测试钩子：把当前会话切到「未加载」占位态（模拟后台释放），不触碰持久化基线，
+     * 供单测验证重发等入口在会话尚未加载时安全早退。
+     */
+    fun markCurrentConversationUnloadedForTest() {
+        updateCurrentConversation(homeState.copy(isConversationLoaded = false), updateTimestamp = false)
     }
 
     private fun moveCurrentDraftToNewConversation() {

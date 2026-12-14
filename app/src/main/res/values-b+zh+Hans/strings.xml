@@ -505,12 +505,28 @@
   <string name="ui_update_downloaded">已下载 %1$.1f MB</string>
   <string name="ui_update_download_failed">下载失败：%1$s</string>
   <string name="ui_update_apk_ready">安装包已就绪，点击「立即安装」完成安装</string>
-  <string name="ui_update_need_install_permission">需先开启「安装未知应用」权限</string>
+  <string name="ui_update_need_install_permission">需先开启「安装未知应用」权限，授权返回后将自动继续安装</string>
   <string name="ui_update_install_failed">无法打开系统安装器</string>
+  <string name="ui_update_install_launch_failed">无法拉起系统安装器（%1$s），可重试安装或改用浏览器下载安装包</string>
+  <string name="ui_update_permission_page_unavailable">打不开本机的「安装未知应用」授权页（%1$s），可重试或在浏览器中下载安装包</string>
+  <string name="ui_update_browser_failed">没有可用于打开发布页的浏览器</string>
+  <string name="ui_update_retry_download">重试下载</string>
+  <string name="ui_update_toggle_mirror_retry">切换镜像并重试</string>
+  <string name="ui_update_open_browser">浏览器打开</string>
+  <string name="ui_update_retry_install">重试安装</string>
   <string name="ui_update_meta_line">%1$s · 发布于 %2$s</string>
   <string name="ui_update_notes_empty">暂无更新说明</string>
   <string name="ui_update_ignore_version">忽略此版本</string>
   <string name="ui_update_later">稍后</string>
+  <string name="ui_resend_7ae2c1">重发</string>
+  <!-- AppUpdateInstaller 下载失败原因（结构化、带上下文） -->
+  <string name="update_err_apk_http_status">APK 下载失败：%2$s 返回 HTTP %1$d</string>
+  <string name="update_err_apk_html_page">APK 下载失败：%1$s 返回的是 HTML 页面而非安装包</string>
+  <string name="update_err_apk_empty_body">APK 下载失败：%1$s 返回空内容</string>
+  <string name="update_err_apk_bad_signature">APK 下载失败：文件头 0x%02X%02X 不是有效安装包（缺少 PK 魔数）</string>
+  <string name="update_err_apk_overwrite_failed">APK 下载失败：无法覆盖旧的安装包文件</string>
+  <string name="update_err_apk_transport_failed">APK 下载失败：传输 %1$s 时中断</string>
+  <string name="update_err_apk_no_candidates">APK 下载失败：没有可用的下载地址</string>
   <string name="ui_click_to_reinstall_dc60de">点击重新安装</string>
   <string name="ui_environmental_status_5b32a1">环境状态</string>
   <string name="ui_user_skills_748e7f">用户安装</string>
@@ -1263,7 +1279,7 @@
   <string name="data_backup_title">数据备份</string>
   <string name="data_backup_actions">备份</string>
   <string name="data_backup_warning_title">请妥善保管备份文件</string>
-  <string name="data_backup_warning_summary">包含对话、模型提供商与记忆，且含 API Key，请妥善保管。</string>
+  <string name="data_backup_warning_summary">包含对话、模型提供商、记忆与工作流。默认已脱敏 API Key，不含本机密钥保险箱、知识库文档与 OAuth 凭证；仅在显式开启导出密钥时包含明文 API Key，请妥善保管。</string>
   <string name="data_backup_export">导出数据</string>
   <string name="data_backup_export_summary">将对话、模型提供商和 MEMORY.md 保存为 JSON 文件</string>
   <string name="data_backup_import">导入数据</string>
@@ -1742,4 +1758,16 @@
   <plurals name="project_conversation_count">
     <item quantity="other">%1$d 条对话</item>
   </plurals>
+  <!-- 原生网关：保活通知与端口变更提示 -->
+  <string name="gateway_keepalive_title">原生网关运行中</string>
+  <string name="gateway_keepalive_text_port">监听端口 %1$d</string>
+  <string name="gateway_keepalive_text">后台保活运行中</string>
+  <string name="gateway_keepalive_stop">停止网关</string>
+  <string name="gateway_port_changed_title">端口已自动顺延</string>
+  <string name="gateway_port_changed_message">配置端口 %1$d 已被占用，网关已自动顺延至端口 %2$d 并同步内置模型。如非预期，可重新尝试原端口。</string>
+  <string name="gateway_retry_requested_port">重新尝试原端口 %1$d</string>
+  <string name="gateway_retry_start">重试启动</string>
+  <string name="gateway_restore_default_port">恢复默认端口 3425</string>
+  <string name="gateway_restarting_toast">正在按配置端口重启网关…</string>
+  <string name="gateway_default_port_applied">已保存并应用默认端口 3425</string>
 </resources>

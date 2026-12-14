@@ -125,6 +125,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Delete
 import top.yukonga.miuix.kmp.icon.symbol.Edit
 import top.yukonga.miuix.kmp.icon.symbol.MemoryFunction
 import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.squircle.squircleBorder
 import top.yukonga.miuix.kmp.squircle.squircleSurface
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
@@ -288,6 +289,7 @@ internal fun ChatMessageItem(
     onBranchMessage: (String) -> Unit = {},
     onSelectReplyCandidate: (String, Int) -> Unit = { _, _ -> },
     onEditGeneratedImage: ((String) -> Unit)? = null,
+    onResendUserMessage: ((String) -> Unit)? = null,
 ) {
     // 消息级搜索直达：短时高亮整条消息，位置与编辑态外框保持一致但不参与排版测量。
     val itemModifier = if (isHighlighted) {
@@ -307,6 +309,7 @@ internal fun ChatMessageItem(
             isHighlighted = isHighlighted,
             onEdit = { onEditMessage(message.id) },
             onDelete = { onDeleteMessage(message.id) },
+            onResend = onResendUserMessage?.let { resend -> { resend(message.id) } },
             modifier = itemModifier,
         )
         is AgentMessageUi -> AgentMessageBlock(
@@ -402,6 +405,7 @@ private fun UserMessageBubble(
     isHighlighted: Boolean = false,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onResend: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     @Suppress("DEPRECATION")
@@ -503,6 +507,17 @@ private fun UserMessageBubble(
                                 onEdit()
                             },
                         )
+                        if (onResend != null) {
+                            // 一键重发：保留原文本与图片，作为新一轮消息直接重新发起。
+                            MessageTooltipAction(
+                                icon = MiuixIcons.Symbol.Refresh,
+                                label = stringResource(R.string.ui_resend_7ae2c1),
+                                onClick = {
+                                    tooltipState.dismiss()
+                                    onResend.invoke()
+                                },
+                            )
+                        }
                         MessageTooltipAction(
                             icon = MiuixIcons.Symbol.Delete,
                             label = stringResource(R.string.ui_delete_3755f5),

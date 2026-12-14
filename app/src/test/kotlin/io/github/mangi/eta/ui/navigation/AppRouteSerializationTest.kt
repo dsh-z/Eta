@@ -62,6 +62,8 @@ class AppRouteSerializationTest {
             AppRoute.CommunityCatalogProvider("provider"),
             AppRoute.McpServers,
             AppRoute.McpServerDetail("mcp-server"),
+            AppRoute.McpServerHost,
+            AppRoute.McpServerCalls,
             AppRoute.ModelProviderDetail("provider"),
             AppRoute.ModelProviderNew(NewProviderType.Custom),
             AppRoute.ModelProviderNew(NewProviderType.OpenAiCompatible),
@@ -72,6 +74,8 @@ class AppRouteSerializationTest {
             AppRoute.AssistantMarketplace,
             AppRoute.SecretVault,
             AppRoute.LocalGateway,
+            AppRoute.UsageDashboard,
+            AppRoute.ModelArena,
             AppRoute.ScheduledTaskEditor(initialName = "每日巡检", initialPrompt = "workflow:wf-1"),
         )
         val json = Json { ignoreUnknownKeys = true }
