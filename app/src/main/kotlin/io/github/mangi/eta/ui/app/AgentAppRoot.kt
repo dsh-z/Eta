@@ -105,6 +105,7 @@ import io.github.mangi.eta.ui.screens.projects.ProjectEmptyChatState
 import io.github.mangi.eta.ui.screens.settings.AssistantOverlaySettingsScreen
 import io.github.mangi.eta.ui.screens.settings.ConversationTitleSettingsScreen
 import io.github.mangi.eta.ui.screens.skills.AgentSkillsScreen
+import io.github.mangi.eta.ui.screens.subagent.SubagentDashboardScreen
 import io.github.mangi.eta.ui.screens.subagent.SubagentSettingsScreen
 import io.github.mangi.eta.ui.screens.terminal.LinuxEnvironmentScreen
 import io.github.mangi.eta.ui.screens.terminal.LinuxFilesScreen
@@ -411,6 +412,7 @@ fun AgentAppRoot(
             onOpenModelArena = { pushRoute(AppRoute.ModelArena) },
             onOpenDeepResearch = { pushRoute(AppRoute.DeepResearch) },
             onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
+            onOpenSubagentDashboard = { pushRoute(AppRoute.SubagentDashboard) },
             onSelectConversation = { conversationId -> selectConversation(conversationId) },
             onSelectConversationAtMessage = { conversationId, messageId ->
                 focusManager.clearFocus()
@@ -723,6 +725,17 @@ fun AgentAppRoot(
                     }
                     entry<AppRoute.Subagents>(swipeDismiss = activeSwipeDismiss) {
                         SubagentSettingsScreen(onBack = ::popRoute)
+                    }
+                    entry<AppRoute.SubagentDashboard>(swipeDismiss = activeSwipeDismiss) {
+                        SubagentDashboardScreen(
+                            onBack = ::popRoute,
+                            onOpenSettings = { pushRoute(AppRoute.Subagents) },
+                            onSendToChat = { text ->
+                                agentState.sendCurrentMessage(text)
+                                conversationPaneOpen = false
+                                navigator.popToHome()
+                            },
+                        )
                     }
                     entry<AppRoute.ConversationTitleSettings>(swipeDismiss = activeSwipeDismiss) {
                         ConversationTitleSettingsScreen(onBack = ::popRoute)

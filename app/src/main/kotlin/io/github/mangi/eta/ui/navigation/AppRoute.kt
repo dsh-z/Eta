@@ -48,6 +48,9 @@ sealed interface AppRoute : NavKey {
     data object Subagents : AppRoute
 
     @Serializable
+    data object SubagentDashboard : AppRoute
+
+    @Serializable
     data object ConversationTitleSettings : AppRoute
 
     @Serializable

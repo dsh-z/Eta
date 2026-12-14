@@ -129,6 +129,7 @@ internal fun AgentAppShell(
     onOpenModelArena: () -> Unit = {},
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
+    onOpenSubagentDashboard: () -> Unit = {},
     onSelectConversation: (String) -> Unit,
     onSelectConversationAtMessage: (String, String) -> Unit = { _, _ -> },
     currentConversationId: String? = conversationPaneState?.selectedConversationId,
@@ -195,6 +196,7 @@ internal fun AgentAppShell(
                         onOpenModelArena = onOpenModelArena,
                         onOpenDeepResearch = onOpenDeepResearch,
                         onOpenWorkflows = onOpenWorkflows,
+                        onOpenSubagentDashboard = onOpenSubagentDashboard,
                         onOpenContextInspector = if (contextInspectorPanel != null) onOpenContextInspector else null,
                         homeTitle = homeTitle,
                         homeCharacter = homeCharacter,
@@ -313,6 +315,7 @@ private fun AgentTopBar(
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit,
     onOpenWorkflows: () -> Unit,
+    onOpenSubagentDashboard: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     homeTitle: String?,
     homeCharacter: RoleplayChatUi?,
@@ -335,6 +338,7 @@ private fun AgentTopBar(
             onOpenModelArena = onOpenModelArena,
             onOpenDeepResearch = onOpenDeepResearch,
             onOpenWorkflows = onOpenWorkflows,
+            onOpenSubagentDashboard = onOpenSubagentDashboard,
             onOpenContextInspector = onOpenContextInspector,
             onEditCurrentProject = onEditCurrentProject,
             onOpenShareExport = onOpenShareExport,
@@ -372,6 +376,7 @@ private fun HomeTopBar(
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
+    onOpenSubagentDashboard: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -446,6 +451,7 @@ private fun HomeTopBar(
                 onOpenModelArena = onOpenModelArena,
                 onOpenDeepResearch = onOpenDeepResearch,
                 onOpenWorkflows = onOpenWorkflows,
+                onOpenSubagentDashboard = onOpenSubagentDashboard,
                 onOpenContextInspector = onOpenContextInspector,
                 onEditCurrentProject = onEditCurrentProject,
                 onOpenShareExport = onOpenShareExport,
@@ -464,6 +470,7 @@ private fun TopBarOverflowMenu(
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
+    onOpenSubagentDashboard: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -552,6 +559,14 @@ private fun TopBarOverflowMenu(
                         onOpenWorkflows()
                     },
                 )
+                GlassPopupItem(
+                    text = "子代理看板",
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
+                    onClick = {
+                        showMenu = false
+                        onOpenSubagentDashboard()
+                    },
+                )
                 if (onOpenContextInspector != null) {
                     GlassPopupItem(
                         text = "上下文洞察",
@@ -634,6 +649,7 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
         if (route.taskId.isNullOrBlank()) R.string.route_scheduled_task_new else R.string.route_scheduled_task_edit,
     )
     is AppRoute.Subagents -> stringResource(R.string.ui_misc_route_subagents)
+    is AppRoute.SubagentDashboard -> "子代理看板"
     is AppRoute.ConversationTitleSettings -> stringResource(R.string.conversation_title_settings_title)
     is AppRoute.AssistantOverlaySettings -> stringResource(R.string.assistant_overlay_settings_title)
     is AppRoute.Characters -> stringResource(R.string.conversation_dock_characters)
