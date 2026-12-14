@@ -26,6 +26,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -56,6 +57,10 @@ internal class LocalGatewayServer(
     private val onNodeResult: (nodeId: String, success: Boolean) -> Unit = { _, _ -> },
     private val onRequestLog: (GatewayRequestLog) -> Unit = {},
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
+    /** `protocol == "workbuddy"` 时按 `node.apiKey`（即 sessionId）取会话；返回 null 视为节点失败并 Failover。 */
+    private val workBuddySessionProvider: ((sessionId: String) -> WorkBuddySession?)? = null,
+    /** 刷新 WorkBuddy 会话（阻塞调用）；返回 null 表示刷新失败。 */
+    private val onWorkBuddyRefresh: ((WorkBuddySession) -> WorkBuddySession?)? = null,
 ) : AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -189,16 +194,26 @@ internal class LocalGatewayServer(
         // HTTP 响应头会把客户端流彻底污染（表现为“断流/乱码/重复响应”）。
         var clientCommitted = false
         candidates.forEachIndexed { attemptIndex, node ->
-            val upstreamBody = if (node.protocol == PROTOCOL_ANTHROPIC) {
-                openAiToAnthropicRequest(payload, node.modelId).toString()
-            } else {
-                JsonObject(payload + ("model" to JsonPrimitive(node.modelId))).toString()
-            }
-            val call = when (node.protocol) {
-                PROTOCOL_ANTHROPIC -> buildAnthropicRequest(node, upstreamBody, stream)
-                else -> buildOpenAiRequest(node, upstreamBody, stream)
-            }
             try {
+                if (node.protocol.equals(PROTOCOL_WORKBUDDY, ignoreCase = true)) {
+                    when (val outcome = executeWorkBuddy(
+                        node, payload, stream, output, keepAlive, virtualModel, startedAt, attemptIndex,
+                        onHeadersCommitted = { clientCommitted = true },
+                    )) {
+                        is WorkBuddyOutcome.Done -> return
+                        is WorkBuddyOutcome.Failover -> lastError = outcome.message
+                    }
+                    return@forEachIndexed
+                }
+                val upstreamBody = if (node.protocol == PROTOCOL_ANTHROPIC) {
+                    openAiToAnthropicRequest(payload, node.modelId).toString()
+                } else {
+                    JsonObject(payload + ("model" to JsonPrimitive(node.modelId))).toString()
+                }
+                val call = when (node.protocol) {
+                    PROTOCOL_ANTHROPIC -> buildAnthropicRequest(node, upstreamBody, stream)
+                    else -> buildOpenAiRequest(node, upstreamBody, stream)
+                }
                 httpClient.newCall(call).execute().use { response ->
                     val code = response.code
                     if (code == 429 || code >= 500) {
@@ -326,6 +341,108 @@ internal class LocalGatewayServer(
     }
 
     // ------------------------------------------------------------- upstreams
+
+    /** WorkBuddy 分支的单次执行结果：客户端已完成（Done）或按规则 Failover（Failover）。 */
+    private sealed class WorkBuddyOutcome {
+        object Done : WorkBuddyOutcome()
+        data class Failover(val message: String) : WorkBuddyOutcome()
+    }
+
+    /**
+     * WorkBuddy 上游执行：用手机登录的 [WorkBuddySession] 直接调 `/v2/chat/completions`。
+     *
+     * - 会话缺失 → Failover；Token 即将过期（< 60s）且可刷新时先预刷新；
+     * - 收到 `401` 且尚未刷新过时刷新一次并重发请求；
+     * - `429` / `>=500` / 其他非 200 与既有规则一致，按 Failover 处理。
+     */
+    private fun executeWorkBuddy(
+        node: GatewayUpstreamNode,
+        payload: JsonObject,
+        stream: Boolean,
+        output: OutputStream,
+        keepAlive: Boolean,
+        virtualModel: String,
+        startedAt: Long,
+        attemptIndex: Int,
+        onHeadersCommitted: () -> Unit,
+    ): WorkBuddyOutcome {
+        var session: WorkBuddySession = workBuddySessionProvider?.invoke(node.apiKey)
+            ?: run {
+                onNodeResult(node.id, false)
+                return WorkBuddyOutcome.Failover("node '${node.name}' has no WorkBuddy session")
+            }
+        if (session.expiresAtMs > 0 &&
+            session.expiresAtMs - System.currentTimeMillis() < EXPIRY_REFRESH_MARGIN_MS &&
+            session.refreshToken.isNotBlank()
+        ) {
+            onWorkBuddyRefresh?.invoke(session)?.let { session = it }
+        }
+        val upstreamBody = WorkBuddyAuthClient.rewriteChatRequestBody(
+            JsonObject(payload + ("model" to JsonPrimitive(node.modelId))).toString(),
+        )
+        var refreshedFor401 = false
+        while (true) {
+            val call = buildWorkBuddyRequest(node, session, upstreamBody, stream)
+            httpClient.newCall(call).execute().use { response ->
+                val code = response.code
+                if (code == 401 && !refreshedFor401) {
+                    refreshedFor401 = true
+                    val next = onWorkBuddyRefresh?.invoke(session)
+                    if (next != null) {
+                        session = next
+                        return@use // 落到 use 之外重发请求
+                    }
+                }
+                if (code == 429 || code >= 500) {
+                    onNodeResult(node.id, false)
+                    return WorkBuddyOutcome.Failover("node '${node.name}' returned HTTP $code")
+                }
+                if (code != 200) {
+                    val errorText = response.body?.string().orEmpty().take(500)
+                    onNodeResult(node.id, false)
+                    return WorkBuddyOutcome.Failover("node '${node.name}' returned HTTP $code: $errorText")
+                }
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (stream) {
+                    relayStream(
+                        response, output, node, virtualModel, attemptIndex, elapsed, keepAlive,
+                        onHeadersCommitted = onHeadersCommitted,
+                    )
+                    onNodeResult(node.id, true)
+                } else {
+                    onNodeResult(node.id, true)
+                    val text = response.body?.string().orEmpty()
+                    logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0)
+                    onHeadersCommitted()
+                    writeSimpleResponse(output, 200, text, keepAlive)
+                }
+                return WorkBuddyOutcome.Done
+            }
+            // 401 刷新成功：用新会话重发一次请求。
+        }
+    }
+
+    /** WorkBuddy 对话目标 URL：`baseUrl` 已带 `/v2` 时直接接 `/chat/completions`，避免 `/v2/v2`。 */
+    private fun workBuddyChatUrl(baseUrl: String): String {
+        val trimmed = baseUrl.trimEnd('/')
+        return if (trimmed.endsWith("/v2")) "$trimmed/chat/completions" else "$trimmed/v2/chat/completions"
+    }
+
+    private fun buildWorkBuddyRequest(
+        node: GatewayUpstreamNode,
+        session: WorkBuddySession,
+        body: String,
+        stream: Boolean,
+    ): Request {
+        val builder = Request.Builder()
+            .url(workBuddyChatUrl(node.baseUrl))
+            .header("Content-Type", "application/json")
+            .header("Accept", if (stream) "text/event-stream" else "application/json")
+            .post(body.toRequestBody("application/json".toMediaType()))
+        WorkBuddyAuthClient.buildChatHeaders(session, UUID.randomUUID().toString())
+            .forEach { (name, value) -> builder.header(name, value) }
+        return builder.build()
+    }
 
     private fun buildOpenAiRequest(node: GatewayUpstreamNode, body: String, stream: Boolean): Request =
         Request.Builder()
@@ -750,6 +867,8 @@ internal class LocalGatewayServer(
         const val DEFAULT_VIRTUAL_MODEL = "magpie-auto"
         const val PROTOCOL_OPENAI = "openai"
         const val PROTOCOL_ANTHROPIC = "anthropic"
+        const val PROTOCOL_WORKBUDDY = "workbuddy"
         const val ANTHROPIC_VERSION = "2023-06-01"
+        const val EXPIRY_REFRESH_MARGIN_MS = 60_000L
     }
 }

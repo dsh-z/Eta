@@ -1,6 +1,7 @@
 package io.github.mangi.eta.agent.gateway
 
 import android.content.Context
+import kotlinx.coroutines.runBlocking
 
 /**
  * 本地原生网关的进程内生命周期宿主。
@@ -42,10 +43,11 @@ internal object LocalGatewayHost {
     @Synchronized
     fun ensureStarted(context: Context) {
         try {
+            WorkBuddyAuthStore.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             if (!config.autoStart || server != null) return
-            startLocked(config)
+            startLocked(config, context)
         } catch (failure: Throwable) {
             failLocked(failure, attemptedPort = null)
         }
@@ -60,10 +62,11 @@ internal object LocalGatewayHost {
         }
         var attemptedPort: Int? = null
         try {
+            WorkBuddyAuthStore.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
-            startLocked(config)
+            startLocked(config, context)
         } catch (failure: Throwable) {
             failLocked(failure, attemptedPort)
         }
@@ -88,21 +91,23 @@ internal object LocalGatewayHost {
         closeLocked()
         var attemptedPort: Int? = null
         try {
+            WorkBuddyAuthStore.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
-            startLocked(config)
+            startLocked(config, context)
         } catch (failure: Throwable) {
             failLocked(failure, attemptedPort)
         }
     }
 
-    /** 调用方必须持有对象锁。 */
-    private fun startLocked(config: LocalGatewayConfig) {
+    /** 调用方必须持有对象锁。[context] 供 WorkBuddy 会话存取使用。 */
+    private fun startLocked(config: LocalGatewayConfig, context: Context) {
         val requestGeneration = generation + 1
         generation = requestGeneration
         val cooldownMs = config.cooldownSeconds.coerceAtLeast(0) * 1000L
 
+        val configContext = context.applicationContext
         val nextServer = LocalGatewayServer(
             port = config.preferredPort,
             candidateProvider = { virtualModel ->
@@ -122,6 +127,17 @@ internal object LocalGatewayHost {
                 }
             },
             onRequestLog = { log -> recordRequest(log, requestGeneration) },
+            workBuddySessionProvider = { sessionId ->
+                WorkBuddyAuthStore.getSession(configContext, sessionId)
+            },
+            onWorkBuddyRefresh = { session ->
+                runCatching {
+                    runBlocking {
+                        WorkBuddyAuthClient.refreshSession(session)
+                            .also { WorkBuddyAuthStore.upsertSession(configContext, it) }
+                    }
+                }.getOrNull()
+            },
         )
 
         val actualPort = try {

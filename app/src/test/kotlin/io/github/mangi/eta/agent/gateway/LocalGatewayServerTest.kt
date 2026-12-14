@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.Locale
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -177,7 +178,94 @@ class LocalGatewayServerTest {
         assertFalse("gateway buffered SSE instead of relaying chunks", gate.timedOut)
     }
 
-    private fun startGateway(candidates: (String) -> List<GatewayUpstreamNode>): LocalGatewayServer {
+    @Test
+    fun workBuddyNodeRewritesHeadersBodyAndRelaysSseStream() {
+        val session = WorkBuddySession(
+            id = "workbuddy:u1",
+            siteId = "workbuddy",
+            uid = "u1",
+            accessToken = "access-token-1",
+            refreshToken = "refresh-token-1",
+            expiresAtMs = System.currentTimeMillis() + 3_600_000L,
+            updatedAtMs = System.currentTimeMillis(),
+        )
+        val firstEvent = """data: {"id":"wb-1","object":"chat.completion.chunk",""" +
+            """"choices":[{"index":0,"delta":{"content":"Hi"}}]}""" + "\n\n"
+        val tailEvents = """data: {"id":"wb-2","object":"chat.completion.chunk",""" +
+            """"choices":[{"index":0,"delta":{"content":"!"}}]}""" + "\n\n" +
+            "data: [DONE]\n\n"
+        // basePath 为空：baseUrl 不带 /v1，网关应自己拼出 /v2/chat/completions。
+        val upstream = FakeUpstream(basePath = "") {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(firstEvent, tailEvents),
+            )
+        }
+        upstreams += upstream
+
+        val workBuddyNode = GatewayUpstreamNode(
+            id = "wb",
+            name = "node-wb",
+            baseUrl = upstream.baseUrl,
+            apiKey = "workbuddy:u1",
+            modelId = "deepseek-v4.1-flash",
+            protocol = "workbuddy",
+            enabled = true,
+            priority = 0,
+        )
+        startGateway(
+            workBuddySessionProvider = { if (it == "workbuddy:u1") session else null },
+        ) { listOf(workBuddyNode) }
+
+        val chatRequestBody =
+            "{\"model\":\"magpie-auto\",\"stream\":true,\"max_completion_tokens\":128," +
+                "\"messages\":[{\"role\":\"developer\",\"content\":\"dev instructions\"}," +
+                "{\"role\":\"user\",\"content\":\"hello\"}]}"
+        val request = Request.Builder()
+            .url("$baseUrl/v1/chat/completions")
+            .post(chatRequestBody.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        httpClient.newCall(request).execute().use { response ->
+            assertEquals(200, response.code)
+            val source = response.body?.source() ?: throw AssertionError("missing SSE body")
+            val firstData = readNextDataLine(source)
+            assertTrue("first chunk should be relayed: $firstData", firstData.contains("wb-1"))
+            val remaining = mutableListOf<String>()
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                if (line.startsWith("data:")) remaining += line
+            }
+            assertTrue("second chunk missing: $remaining", remaining.any { it.contains("wb-2") })
+            assertEquals("data: [DONE]", remaining.last().trim())
+        }
+
+        val sent = upstream.requests.single()
+        assertEquals("gateway should target /v2/chat/completions", "/v2/chat/completions", sent.path)
+        assertTrue(
+            "User-Agent should carry WorkBuddy marker: ${sent.headers["user-agent"]}",
+            sent.headers["user-agent"].orEmpty().contains("WorkBuddy/"),
+        )
+        assertEquals("u1", sent.headers["x-user-id"])
+        assertEquals("Bearer access-token-1", sent.headers["authorization"])
+
+        val sentBody = JSONObject(sent.body)
+        assertEquals("model should be replaced with node.modelId", "deepseek-v4.1-flash", sentBody.getString("model"))
+        assertEquals("max_completion_tokens should become max_tokens", 128, sentBody.getInt("max_tokens"))
+        val roles = buildList {
+            val messages = sentBody.getJSONArray("messages")
+            for (index in 0 until messages.length()) add(messages.getJSONObject(index).getString("role"))
+        }
+        assertFalse("developer role must be rewritten to system: $roles", roles.contains("developer"))
+        assertTrue("rewritten system role expected: $roles", roles.contains("system"))
+        assertTrue("user message must be preserved: $roles", roles.contains("user"))
+    }
+
+    private fun startGateway(
+        workBuddySessionProvider: ((String) -> WorkBuddySession?)? = null,
+        onWorkBuddyRefresh: ((WorkBuddySession) -> WorkBuddySession?)? = null,
+        candidates: (String) -> List<GatewayUpstreamNode>,
+    ): LocalGatewayServer {
         val gateway = LocalGatewayServer(
             bindAddress = "127.0.0.1",
             port = 0,
@@ -189,6 +277,8 @@ class LocalGatewayServerTest {
                 if (log.isFailover) failoverLog.countDown()
             },
             httpClient = httpClient,
+            workBuddySessionProvider = workBuddySessionProvider,
+            onWorkBuddyRefresh = onWorkBuddyRefresh,
         )
         server = gateway
         val port = gateway.start()
@@ -247,6 +337,7 @@ class LocalGatewayServerTest {
         val method: String,
         val path: String,
         val body: String,
+        val headers: Map<String, String> = emptyMap(),
     )
 
     private class FakeResponse(
@@ -262,6 +353,7 @@ class LocalGatewayServerTest {
      * 分界，验证网关确实按字节流透传而不是等整个 body 到齐。
      */
     private class FakeUpstream(
+        private val basePath: String = "/v1",
         private val responder: (FakeRequest) -> FakeResponse,
     ) : Closeable {
         private val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
@@ -273,7 +365,7 @@ class LocalGatewayServerTest {
         @Volatile
         private var activeSocket: Socket? = null
 
-        val baseUrl: String = "http://127.0.0.1:${serverSocket.localPort}/v1"
+        val baseUrl: String = "http://127.0.0.1:${serverSocket.localPort}$basePath"
         val requests: MutableList<FakeRequest> = CopyOnWriteArrayList()
 
         init {
@@ -306,11 +398,15 @@ class LocalGatewayServerTest {
             if (parts.size < 2) return
 
             var contentLength = 0
+            val headers = linkedMapOf<String, String>()
             while (true) {
                 val line = input.readLine() ?: return
                 if (line.isEmpty()) break
-                if (line.substringBefore(':').trim().equals("Content-Length", ignoreCase = true)) {
-                    contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                val name = line.substringBefore(':').trim()
+                val value = line.substringAfter(':').trim()
+                headers[name.lowercase(Locale.ROOT)] = value
+                if (name.equals("Content-Length", ignoreCase = true)) {
+                    contentLength = value.toIntOrNull() ?: 0
                 }
             }
             val body = StringBuilder(contentLength)
@@ -323,7 +419,7 @@ class LocalGatewayServerTest {
                 remaining -= read
             }
 
-            val fakeRequest = FakeRequest(parts[0], parts[1], body.toString())
+            val fakeRequest = FakeRequest(parts[0], parts[1], body.toString(), headers)
             requests += fakeRequest
             writeResponse(socket.getOutputStream(), responder(fakeRequest))
         }
