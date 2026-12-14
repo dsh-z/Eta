@@ -29,6 +29,14 @@ internal data class SubagentProfile(
     val disallowedTools: Set<String> = emptySet(),
     val filePath: String? = null,
     @StringRes val summaryRes: Int? = null,
+    /** Profile 独立模型（`Model.id`）；`null` 表示回退到全局 Subagent 模型，再回退到主 Agent 模型。 */
+    val modelId: String? = null,
+    /** Profile 独立推理强度（wire value）；`null` 表示回退到全局 Subagent 推理强度。 */
+    val reasoningEffort: String? = null,
+    /** Profile 独立最大步数；`0` 表示跟随全局默认。 */
+    val maxSteps: Int = 0,
+    /** Profile 独立超时秒数；`0` 表示跟随全局默认。 */
+    val timeoutSeconds: Int = 0,
 ) {
     fun localizedSummary(): String =
         summaryRes?.let { AppStrings.get(it, summary) } ?: summary
@@ -273,6 +281,11 @@ internal data class SubagentProfile(
                     },
                     explicitTools = if (narrowedTools.isNotEmpty()) narrowedTools.toSet() else matched.explicitTools,
                     toolHighlights = if (narrowedTools.isNotEmpty()) narrowedTools.take(8) else matched.toolHighlights,
+                    // 预设自身的模型/推理强度/预算配置必须原样保留，避免 resolve 丢失 Profile 独立路由。
+                    modelId = matched.modelId,
+                    reasoningEffort = matched.reasoningEffort,
+                    maxSteps = matched.maxSteps,
+                    timeoutSeconds = matched.timeoutSeconds,
                 )
             }
 

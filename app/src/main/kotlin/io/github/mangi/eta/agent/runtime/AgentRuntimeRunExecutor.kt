@@ -30,6 +30,7 @@ import io.github.mangi.eta.agent.scheduler.ScheduledTaskToolCatalog
 import io.github.mangi.eta.agent.scheduler.ScheduledTaskToolExecutor
 import io.github.mangi.eta.agent.subagent.AgentSubagentToolCatalog
 import io.github.mangi.eta.agent.subagent.SubagentExecutor
+import io.github.mangi.eta.agent.subagent.SubagentRunRegistry
 import io.github.mangi.eta.agent.mcp.McpRunSnapshot
 import io.github.mangi.eta.agent.mcp.McpToolExecutor
 import io.github.mangi.eta.agent.mcp.RoutingToolExecutor
@@ -91,6 +92,11 @@ internal class AgentRuntimeRunExecutor(
     )
 
     private val appContext = context.applicationContext
+
+    init {
+        // 幂等预热：首次 Runtime run 启动时合并磁盘历史，保证看板在重启后仍能订阅到近期完成项。
+        runCatching { SubagentRunRegistry.init(appContext) }
+    }
 
     fun execute(
         session: AgentRuntimeSession,
@@ -341,6 +347,11 @@ internal class AgentRuntimeRunExecutor(
                         entrySurfaceGuard,
                         checkpointRecorder,
                     )
+                },
+                context = appContext,
+                profileConfigProvider = { profile ->
+                    val rawSubagentConfig = RuntimeConfigRepository.subagentRuntimeConfig(request.config, profile)
+                    AgentRuntimePolicy.constrain(rawSubagentConfig, currentPermissions())
                 },
             )
             val scheduledToolExecutor = ScheduledTaskToolExecutor(

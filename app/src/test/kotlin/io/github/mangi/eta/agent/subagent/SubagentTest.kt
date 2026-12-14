@@ -1,5 +1,6 @@
 package io.github.mangi.eta.agent.subagent
 
+import android.content.Context
 import io.github.mangi.eta.agent.model.AgentLoop
 import io.github.mangi.eta.agent.model.AgentMessage
 import io.github.mangi.eta.agent.model.AgentToolDefinition
@@ -19,6 +20,12 @@ import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeWire
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -28,6 +35,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -488,6 +496,204 @@ class SubagentTest {
             SubagentSessionStore.clearConversation(key)
         }
     }
+
+    @Test
+    fun runRegistrySemaphoreCapsConcurrentSlotsAndWakesWaiter() {
+        SubagentRunRegistry.resetForTest()
+        val peak = AtomicInteger(0)
+        val active = AtomicInteger(0)
+        val started = CountDownLatch(3)
+        val release = CountDownLatch(1)
+        val workers = (1..3).map { index ->
+            thread(name = "subagent-slot-$index", isDaemon = true) {
+                try {
+                    SubagentRunRegistry.acquireSlot(2)
+                    val nowActive = active.incrementAndGet()
+                    peak.updateAndGet { previous -> maxOf(previous, nowActive) }
+                    started.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                } finally {
+                    active.decrementAndGet()
+                    SubagentRunRegistry.releaseSlot()
+                }
+            }
+        }
+        try {
+            assertFalse(
+                "并发上限为 2 时第 3 个 run 必须排队等待",
+                started.await(2, TimeUnit.SECONDS),
+            )
+            assertEquals(1L, started.count)
+            assertEquals(2, SubagentRunRegistry.slotsInUse())
+            assertEquals(2, peak.get())
+        } finally {
+            release.countDown()
+            workers.forEach { it.join(5_000) }
+            SubagentRunRegistry.resetForTest()
+        }
+        assertEquals(2, peak.get())
+    }
+
+    @Test
+    fun runRegistryCancelsOnlyRegisteredControllerInstance() {
+        val subagentId = "sub_registry_cancel"
+        val controller = AgentRunController()
+        SubagentRunRegistry.registerController(subagentId, controller)
+        try {
+            assertTrue(SubagentRunRegistry.cancelRun(subagentId))
+            assertTrue(controller.isCancelled)
+        } finally {
+            SubagentRunRegistry.unregisterController(subagentId)
+        }
+        assertFalse(SubagentRunRegistry.cancelRun(subagentId))
+    }
+
+    @Test
+    fun runBreakerTripsOnceWhenStepLimitReached() {
+        val trips = AtomicInteger(0)
+        val breaker = SubagentRunBreaker(
+            maxSteps = 2,
+            timeoutSeconds = 0,
+            onTrip = { status, _ ->
+                assertEquals(SubagentRunStatus.FAILED, status)
+                trips.incrementAndGet()
+            },
+        )
+        breaker.onStep(1)
+        assertEquals(null, breaker.status)
+        assertEquals(0, trips.get())
+
+        breaker.onStep(2)
+        assertEquals(SubagentRunStatus.FAILED, breaker.status)
+        assertNotNull(breaker.tripReason)
+        assertTrue(breaker.tripReason.orEmpty().contains("2"))
+
+        breaker.onStep(3)
+        assertEquals("硬熔断只应触发一次", 1, trips.get())
+    }
+
+    @Test
+    fun runBreakerWatchdogTimesOutAndTripsOnce() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val latch = CountDownLatch(1)
+        val trips = AtomicInteger(0)
+        val breaker = SubagentRunBreaker(
+            maxSteps = 0,
+            timeoutSeconds = 1,
+        ) { status, _ ->
+            assertEquals(SubagentRunStatus.TIMED_OUT, status)
+            trips.incrementAndGet()
+            latch.countDown()
+        }
+        try {
+            breaker.startWatchdog(scope)
+            assertTrue(
+                "1 秒超时看门狗应自动熔断",
+                latch.await(5, TimeUnit.SECONDS),
+            )
+            assertEquals(SubagentRunStatus.TIMED_OUT, breaker.status)
+            assertNotNull(breaker.tripReason)
+            assertEquals(1, trips.get())
+            breaker.onStep(999)
+            assertEquals(1, trips.get())
+        } finally {
+            breaker.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun runRegistryPersistsBoundedHistoryAndReloadsAfterRestart() {
+        val context: Context = RuntimeEnvironment.getApplication()
+        SubagentRunRegistry.resetForTest()
+        SubagentRunRegistry.clearHistory(context)
+        try {
+            repeat(55) { index ->
+                SubagentRunRegistry.recordFinished(context, historyRecord(index))
+            }
+            val history = SubagentRunRegistry.listHistory(context)
+            assertEquals("只保留最近 50 条完成记录", 50, history.size)
+            assertEquals("sub_hist_54", history.first().subagentId)
+            assertEquals("sub_hist_5", history.last().subagentId)
+
+            SubagentRunRegistry.resetForTest()
+            SubagentRunRegistry.init(context)
+            assertEquals(50, SubagentRunRegistry.records.value.size)
+            assertTrue(
+                SubagentRunRegistry.records.value.any { it.subagentId == "sub_hist_54" },
+            )
+
+            SubagentRunRegistry.deleteHistory(context, "sub_hist_54")
+            assertFalse(
+                SubagentRunRegistry.listHistory(context).any { it.subagentId == "sub_hist_54" },
+            )
+            assertFalse(
+                SubagentRunRegistry.records.value.any { it.subagentId == "sub_hist_54" },
+            )
+
+            SubagentRunRegistry.clearHistory(context)
+            assertTrue(SubagentRunRegistry.listHistory(context).isEmpty())
+            assertTrue(SubagentRunRegistry.records.value.none { it.status.isTerminal })
+        } finally {
+            SubagentRunRegistry.clearHistory(context)
+            SubagentRunRegistry.resetForTest()
+        }
+    }
+
+    @Test
+    fun sessionStoreRestoresSeedHistoryAndAdvancesSequence() {
+        val key = "conv-subagent-restore-seed"
+        SubagentSessionStore.clearConversation(key)
+        try {
+            val snapshot = SubagentActivitySnapshot(
+                subagentId = "sub_10",
+                subagentType = SubagentProfile.TYPE_EXPLORE,
+                prompt = "检查最近日志",
+                output = "已找到 3 条错误",
+                status = SubagentActivitySnapshot.STATUS_COMPLETED,
+            ).encode()
+            val record = SubagentRunRecord(
+                subagentId = "sub_10",
+                conversationKey = key,
+                subagentType = SubagentProfile.TYPE_EXPLORE,
+                description = "日志检查",
+                modelName = "test-model",
+                status = SubagentRunStatus.COMPLETED,
+                startedAtMs = 1_000L,
+                finishedAtMs = 2_000L,
+                outputSummary = "已找到 3 条错误",
+                snapshotJson = snapshot,
+            )
+
+            val restored = SubagentSessionStore.restoreSeed(key, record, SubagentProfile.EXPLORE)
+            assertEquals("sub_10", restored.subagentId)
+            assertFalse(restored.running.get())
+            assertEquals(2, restored.history.size)
+            assertEquals("user", restored.history.first().role)
+            assertTrue(restored.history.last().content.contains("3 条错误"))
+
+            val next = SubagentSessionStore.create(key, SubagentProfile.EXPLORE)
+            assertEquals("恢复历史序号后新实例不得覆盖旧 id", "sub_11", next.subagentId)
+        } finally {
+            SubagentSessionStore.clearConversation(key)
+        }
+    }
+
+    private fun historyRecord(index: Int): SubagentRunRecord = SubagentRunRecord(
+        subagentId = "sub_hist_$index",
+        conversationKey = "conv-subagent-history",
+        subagentType = SubagentProfile.TYPE_EXPLORE,
+        description = "历史记录 $index",
+        modelName = "test-model",
+        status = SubagentRunStatus.COMPLETED,
+        startedAtMs = 1_000L + index,
+        finishedAtMs = 2_000L + index,
+        elapsedMs = 1_000L,
+        stepsCount = index,
+        inputTokens = 10,
+        outputTokens = 20,
+        outputSummary = "summary-$index",
+    )
 
     private fun hasUnpairedSurrogate(text: String): Boolean {
         var index = 0

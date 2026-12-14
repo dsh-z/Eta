@@ -2,6 +2,7 @@ package io.github.mangi.eta.data.repository
 
 import android.content.SharedPreferences
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
+import io.github.mangi.eta.agent.subagent.SubagentProfile
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.data.datastore.SettingsDataStore
 import io.github.mangi.eta.data.model.ApiProtocol
@@ -164,24 +165,34 @@ internal object RuntimeConfigRepository {
     /**
      * 解析 Subagent 实际运行所用的模型配置。
      *
-     * 指定了独立子模型且该模型仍处于启用状态时优先使用子模型，否则平滑回退到主模型；
+     * 模型与推理强度按 Profile 独立配置 -> 全局 Profile 覆盖 -> 全局 Subagent 设置 -> 主模型逐级回退；
+     * 指定的模型必须仍处于启用状态才会被采用，否则继续向下回退。
      * 工具开关继承父请求，并强制关闭 `subagentTools` 防止递归派发。
      */
     suspend fun subagentRuntimeConfig(
         primaryConfig: AgentModelClient.ModelConfig,
+        profile: SubagentProfile? = null,
     ): AgentModelClient.ModelConfig {
         val settings = SettingsDataStore.subagentSettings()
-        val secondaryModelId = settings.modelId?.takeIf { it.isNotBlank() }
-        val resolvedSecondary = if (secondaryModelId != null) {
-            ProviderRepository.ensureBuiltInsMerged()
-            ProviderRepository.allProviders().enabledModel(secondaryModelId)
-        } else {
+        val profileOverride = profile?.name?.let { settings.profileOverrides[it] }
+        val modelCandidates = listOfNotNull(
+            profile?.modelId?.trim()?.takeIf { it.isNotEmpty() },
+            profileOverride?.modelId?.trim()?.takeIf { it.isNotEmpty() },
+            settings.modelId?.trim()?.takeIf { it.isNotEmpty() },
+        ).distinct()
+        val resolvedSecondary = if (modelCandidates.isEmpty()) {
             null
+        } else {
+            ProviderRepository.ensureBuiltInsMerged()
+            val providers = ProviderRepository.allProviders()
+            modelCandidates.firstNotNullOfOrNull { modelId -> providers.enabledModel(modelId) }
         }
         val base = resolvedSecondary?.let { (provider, model) ->
             buildRuntimeConfig(provider, model)
         } ?: primaryConfig
-        val explicitEffort = settings.resolvedReasoningEffort
+        val explicitEffort = ReasoningEffort.fromWireValue(profile?.reasoningEffort)
+            ?: ReasoningEffort.fromWireValue(profileOverride?.reasoningEffort)
+            ?: settings.resolvedReasoningEffort
         val effort = when {
             explicitEffort != null -> {
                 val capabilities = base.reasoningCapabilities

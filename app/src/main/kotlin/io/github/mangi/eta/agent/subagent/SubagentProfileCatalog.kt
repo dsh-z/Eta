@@ -15,6 +15,10 @@ import java.nio.file.Files
  * description: 专门检索与汇总个人账单与订单
  * whenToUse: 当需要统计账单、核对订单或分析消费时使用
  * tools: summarize_bills, search_bills, search_personal_orders, read_personal_item
+ * model: deepseek-chat            # 可选：Profile 独立模型（Model.id）
+ * reasoning: high                 # 可选：Profile 独立推理强度
+ * maxSteps: 24                    # 可选：Profile 独立最大步数，0 表示跟随全局默认
+ * timeoutSeconds: 300             # 可选：Profile 独立超时秒数，0 表示跟随全局默认
  * ---
  * 你是专门负责账单与消费分析的 Subagent...
  * ```
@@ -67,6 +71,10 @@ internal object SubagentProfileCatalog {
         tools: List<String> = emptyList(),
         disallowedTools: List<String> = emptyList(),
         overrideBuiltin: Boolean = false,
+        modelId: String? = null,
+        reasoningEffort: String? = null,
+        maxSteps: Int = 0,
+        timeoutSeconds: Int = 0,
         agentsDir: File = defaultAgentsDir(),
     ): SubagentProfile {
         val normalizedName = name.trim().lowercase()
@@ -111,6 +119,10 @@ internal object SubagentProfileCatalog {
             tools = cleanTools,
             disallowedTools = cleanDisallowed,
             overrideBuiltin = overrideBuiltin,
+            modelId = modelId?.trim()?.takeIf { it.isNotEmpty() },
+            reasoningEffort = reasoningEffort?.trim()?.takeIf { it.isNotEmpty() },
+            maxSteps = maxSteps.coerceIn(0, 200),
+            timeoutSeconds = timeoutSeconds.coerceIn(0, 1800),
             prompt = cleanPrompt,
         )
         targetFile.writeText(markdown, Charsets.UTF_8)
@@ -182,6 +194,22 @@ internal object SubagentProfileCatalog {
             rawTools == null || rawTools.isEmpty() || "*" in rawTools -> listOf("read_file", "glob_files", "grep_files", "web_search", "personal_data", "terminal")
             else -> rawTools.filterNot { it in SubagentProfile.FORBIDDEN_TOOLS }.take(8)
         }
+        val modelId = firstFrontmatterValue(frontmatter, "model", "model_id", "modelId")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val reasoningEffort = firstFrontmatterValue(frontmatter, "reasoning", "reasoning_effort", "reasoningEffort")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val maxSteps = firstFrontmatterValue(frontmatter, "max_steps", "maxSteps")
+            ?.trim()
+            ?.toIntOrNull()
+            ?.coerceIn(0, 200)
+            ?: 0
+        val timeoutSeconds = firstFrontmatterValue(frontmatter, "timeout_seconds", "timeoutSeconds")
+            ?.trim()
+            ?.toIntOrNull()
+            ?.coerceIn(0, 1800)
+            ?: 0
 
         return SubagentProfile(
             name = rawName,
@@ -195,8 +223,18 @@ internal object SubagentProfileCatalog {
             explicitTools = explicitTools,
             disallowedTools = rawDisallowed.orEmpty().toSet(),
             filePath = file.absolutePath,
+            modelId = modelId,
+            reasoningEffort = reasoningEffort,
+            maxSteps = maxSteps,
+            timeoutSeconds = timeoutSeconds,
         )
     }
+
+    /** 按给定顺序取第一个非空 frontmatter 值，兼容驼峰与下划线两种写法。 */
+    private fun firstFrontmatterValue(frontmatter: Map<String, String>, vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key ->
+            frontmatter[key]?.takeIf { it.isNotBlank() }
+        }
 
     private fun parseListField(raw: String?): List<String>? {
         if (raw == null) return null
@@ -219,6 +257,10 @@ internal object SubagentProfileCatalog {
         disallowedTools: List<String>,
         overrideBuiltin: Boolean,
         prompt: String,
+        modelId: String? = null,
+        reasoningEffort: String? = null,
+        maxSteps: Int = 0,
+        timeoutSeconds: Int = 0,
     ): String = buildString {
         appendLine("---")
         appendLine("name: $name")
@@ -228,6 +270,14 @@ internal object SubagentProfileCatalog {
         }
         if (overrideBuiltin) {
             appendLine("override: true")
+        }
+        modelId?.takeIf { it.isNotEmpty() }?.let { appendLine("model: ${quoteYamlIfNeeded(it)}") }
+        reasoningEffort?.takeIf { it.isNotEmpty() }?.let { appendLine("reasoning: ${quoteYamlIfNeeded(it)}") }
+        if (maxSteps > 0) {
+            appendLine("maxSteps: $maxSteps")
+        }
+        if (timeoutSeconds > 0) {
+            appendLine("timeoutSeconds: $timeoutSeconds")
         }
         if (tools.isNotEmpty()) {
             appendLine("tools: ${tools.joinToString(", ")}")

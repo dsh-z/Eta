@@ -1,5 +1,6 @@
 package io.github.mangi.eta.agent.subagent
 
+import android.content.Context
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.memory.AgentMemoryContext
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
@@ -12,6 +13,14 @@ import io.github.mangi.eta.agent.skill.SkillContext
 import io.github.mangi.eta.agent.terminal.TerminalExecutionContext
 import io.github.mangi.eta.agent.tool.AgentToolCapabilities
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.data.model.SubagentSettings
+import io.github.mangi.eta.data.repository.RuntimeConfigRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -30,6 +39,10 @@ internal class SubagentExecutor(
     private val executionContext: TerminalExecutionContext?,
     private val onProgress: (AgentEvent.SubagentProgress) -> Unit,
     private val nanoTime: () -> Long = System::nanoTime,
+    /** 按 Profile 解析模型（Profile 独立模型 -> 全局 Subagent 模型 -> 主模型）；为空时回退 [configProvider]。 */
+    private val profileConfigProvider: (suspend (SubagentProfile) -> AgentModelClient.ModelConfig)? = null,
+    /** 用于 Subagent 运行历史持久化；为空时仅保留内存记录。 */
+    private val context: Context? = null,
 ) {
     fun execute(
         parentRound: Int,
@@ -96,177 +109,314 @@ internal class SubagentExecutor(
         val childController = AgentRunController()
         val controllerBinding = parentController.register(childController::cancel)
 
-        val resolvedConfig = runCatching { configProvider() }.getOrElse { throwable ->
+        val profileConfig = profileConfigProvider
+        val resolvedConfig = runCatching {
+            if (profileConfig != null) {
+                runBlocking { profileConfig.invoke(profile) }
+            } else {
+                configProvider()
+            }
+        }.getOrElse { throwable ->
             SubagentSessionStore.releaseRunning(conversationKey, subagentId)
             controllerBinding.close()
             return errorResult("SUBAGENT_CONFIG_ERROR", throwable.message ?: "无法加载 Subagent 模型配置")
         }
+        val runtimeSettings = runCatching {
+            runBlocking { RuntimeConfigRepository.subagentSettingsFlow().first() }
+        }.getOrDefault(SubagentSettings())
+        val maxConcurrent = runtimeSettings.maxConcurrentSubagents
+            .takeIf { it > 0 } ?: SubagentRunRegistry.DEFAULT_MAX_CONCURRENT
+        val effectiveMaxSteps = profile.maxSteps.takeIf { it > 0 } ?: runtimeSettings.defaultMaxSteps
+        val effectiveTimeoutSeconds = profile.timeoutSeconds.takeIf { it > 0 }
+            ?: runtimeSettings.defaultTimeoutSeconds
         val modelLabel = resolvedConfig.modelDisplayName.ifBlank { resolvedConfig.model }
-        val tracker = StepTracker(
-            subagentId = subagentId,
-            subagentType = profile.name,
-            description = description,
-            prompt = prompt.truncateWithEllipsis(MAX_SNAPSHOT_PROMPT_CHARS),
-            model = modelLabel,
-            resumed = isResume,
+        val queuedAtMs = System.currentTimeMillis()
+
+        var runningStartedAtMs = queuedAtMs
+        var trackerForRecord: StepTracker? = null
+        var breakerForRecord: SubagentRunBreaker? = null
+        var watchdogScope: CoroutineScope? = null
+        var slotAcquired = false
+        var terminalStatus = if (parentController.isCancelled || childController.isCancelled) {
+            SubagentRunStatus.CANCELLED
+        } else {
+            SubagentRunStatus.FAILED
+        }
+        var terminalErrorMessage: String? = null
+
+        SubagentRunRegistry.registerController(subagentId, childController)
+        SubagentRunRegistry.registerQueued(
+            SubagentRunRecord(
+                subagentId = subagentId,
+                conversationKey = conversationKey,
+                subagentType = profile.name,
+                description = description,
+                modelName = modelLabel,
+                status = SubagentRunStatus.QUEUED,
+                startedAtMs = queuedAtMs,
+            ),
         )
 
-        var lastEmitNanos = 0L
-        var lastEmittedJson: String? = null
-        fun publishSnapshot(force: Boolean): String {
-            val now = nanoTime()
-            if (!force && lastEmittedJson != null && now - lastEmitNanos < PROGRESS_THROTTLE_NANOS) {
-                return lastEmittedJson.orEmpty()
+        try {
+            val acquireFailure = runCatching {
+                SubagentRunRegistry.acquireSlot(maxConcurrent) {
+                    parentController.isCancelled || childController.isCancelled
+                }
+            }.exceptionOrNull()
+            if (acquireFailure != null) {
+                val acquiredCancelled = acquireFailure is AgentRunCancelledException ||
+                    parentController.isCancelled ||
+                    childController.isCancelled
+                terminalStatus = if (acquiredCancelled) {
+                    SubagentRunStatus.CANCELLED
+                } else {
+                    SubagentRunStatus.FAILED
+                }
+                terminalErrorMessage = if (acquiredCancelled) {
+                    AppStrings.get(R.string.subagent_status_stopped, "已停止")
+                } else {
+                    acquireFailure.message ?: acquireFailure.javaClass.simpleName
+                }
+                if (parentController.isCancelled) throw AgentRunCancelledException()
+                return errorResult(
+                    if (acquiredCancelled) "SUBAGENT_CANCELLED" else "SUBAGENT_QUEUE_FAILED",
+                    terminalErrorMessage.orEmpty(),
+                )
             }
-            val encoded = tracker.snapshot().encodeForWire()
-            if (!force && encoded == lastEmittedJson) {
+            slotAcquired = true
+            runningStartedAtMs = System.currentTimeMillis()
+            SubagentRunRegistry.markRunning(subagentId, conversationKey, runningStartedAtMs)
+
+            val tracker = StepTracker(
+                subagentId = subagentId,
+                subagentType = profile.name,
+                description = description,
+                prompt = prompt.truncateWithEllipsis(MAX_SNAPSHOT_PROMPT_CHARS),
+                model = modelLabel,
+                resumed = isResume,
+            )
+            trackerForRecord = tracker
+
+            val breaker = SubagentRunBreaker(
+                maxSteps = effectiveMaxSteps,
+                timeoutSeconds = effectiveTimeoutSeconds,
+                onTrip = { _, _ -> childController.cancel() },
+            )
+            breakerForRecord = breaker
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            watchdogScope = scope
+            breaker.startWatchdog(scope)
+
+            var lastEmitNanos = 0L
+            var lastEmittedJson: String? = null
+            fun publishSnapshot(force: Boolean): String {
+                val now = nanoTime()
+                if (!force && lastEmittedJson != null && now - lastEmitNanos < PROGRESS_THROTTLE_NANOS) {
+                    return lastEmittedJson.orEmpty()
+                }
+                val encoded = tracker.snapshot().encodeForWire()
+                if (!force && encoded == lastEmittedJson) {
+                    return encoded
+                }
+                lastEmitNanos = now
+                lastEmittedJson = encoded
+                onProgress(
+                    AgentEvent.SubagentProgress(
+                        round = parentRound,
+                        toolCallId = toolCall.id,
+                        subagentId = subagentId,
+                        subagentType = profile.name,
+                        snapshotJson = encoded,
+                    ),
+                )
                 return encoded
             }
-            lastEmitNanos = now
-            lastEmittedJson = encoded
-            onProgress(
-                AgentEvent.SubagentProgress(
-                    round = parentRound,
-                    toolCallId = toolCall.id,
-                    subagentId = subagentId,
-                    subagentType = profile.name,
-                    snapshotJson = encoded,
-                ),
+
+            publishSnapshot(force = true)
+
+            val childToolExecutor = AgentModelClient.ToolExecutor { subCall ->
+                childController.throwIfCancelled()
+                if (!profile.isToolAllowed(subCall.name)) {
+                    AgentModelClient.ToolResult(
+                        content = JSONObject()
+                            .put("ok", false)
+                            .put("code", "SUBAGENT_TOOL_FORBIDDEN")
+                            .put(
+                                "message",
+                                "当前 Subagent (${profile.name}) 不允许调用工具 ${subCall.name}",
+                            )
+                            .toString(),
+                    )
+                } else {
+                    baseToolExecutor.execute(subCall)
+                }
+            }
+
+            val subagentConfig = resolvedConfig.copy(
+                systemPrompt = profile.buildSystemPrompt(),
+                subagentTools = false,
             )
-            return encoded
-        }
 
-        publishSnapshot(force = true)
+            return try {
+                val response = AgentModelClient.complete(
+                    config = subagentConfig,
+                    prompt = prompt,
+                    toolExecutor = childToolExecutor,
+                    history = priorHistory,
+                    runController = childController,
+                    skillContext = skillContext,
+                    memoryContext = memoryContext,
+                    additionalTools = profile.filterTools(mcpTools),
+                    executionContext = executionContext,
+                    capabilitiesProvider = capabilitiesProvider,
+                    sessionId = "$conversationKey-$subagentId",
+                    operationId = "${toolCall.id}-$subagentId",
+                    toolFilter = profile::filterTools,
+                    onEvent = { childEvent ->
+                        val force = tracker.onChildEvent(childEvent)
+                        // 达到步数上限立即熔断；breaker 内部保证只触发一次。
+                        breaker.onStep(tracker.toolCount())
+                        publishSnapshot(force = force)
+                    },
+                )
+                // 若模型调用返回的瞬间熔断器已触发（取消未及时中断底层请求），仍按熔断终态收敛。
+                if (breaker.status != null) throw AgentRunCancelledException()
+                val updatedHistory = priorHistory +
+                    AgentModelClient.buildUserHistoryMessage(prompt, emptyList()) +
+                    response.transcript
+                SubagentSessionStore.complete(conversationKey, subagentId, updatedHistory)
+                tracker.markCompleted(response.content)
+                terminalStatus = SubagentRunStatus.COMPLETED
+                terminalErrorMessage = null
+                val terminalSnapshot = publishSnapshot(force = true)
 
-        val childToolExecutor = AgentModelClient.ToolExecutor { subCall ->
-            childController.throwIfCancelled()
-            if (!profile.isToolAllowed(subCall.name)) {
+                AgentModelClient.ToolResult(
+                    content = JSONObject()
+                        .put("ok", true)
+                        .put("subagent_id", subagentId)
+                        .put("subagent_type", profile.name)
+                        .put("description", description)
+                        .put("model", modelLabel)
+                        .put("status", SubagentActivitySnapshot.STATUS_COMPLETED)
+                        .put("tool_calls", tracker.toolCount())
+                        .put("summary", response.content)
+                        .put(
+                            "resume_hint",
+                            "如需在此 Subagent 已有上下文基础上继续追问或深挖，可调用 subagent(resume=\"$subagentId\", prompt=\"...\", description=\"...\")。",
+                        )
+                        .toString(),
+                    command = terminalSnapshot,
+                )
+            } catch (throwable: Throwable) {
+                val partial = (throwable as? AgentModelExecutionException)?.let { ex ->
+                    val partialHistory = priorHistory +
+                        AgentModelClient.buildUserHistoryMessage(prompt, emptyList()) +
+                        ex.transcript
+                    SubagentSessionStore.complete(conversationKey, subagentId, partialHistory)
+                    tracker.partialOutput()
+                } ?: run {
+                    SubagentSessionStore.releaseRunning(conversationKey, subagentId)
+                    tracker.partialOutput()
+                }
+
+                val breakerStatus = breaker.status
+                val cancelled = parentController.isCancelled ||
+                    childController.isCancelled ||
+                    throwable is AgentRunCancelledException
+                val errorMessage = when {
+                    breakerStatus == SubagentRunStatus.TIMED_OUT ->
+                        breaker.tripReason ?: "执行超时，已强制终止"
+                    breakerStatus != null -> breaker.tripReason ?: "触发硬熔断，已强制终止"
+                    cancelled -> AppStrings.get(R.string.subagent_status_stopped, "已停止")
+                    else -> throwable.message ?: throwable.javaClass.simpleName
+                }
+                terminalStatus = when {
+                    breakerStatus == SubagentRunStatus.TIMED_OUT -> SubagentRunStatus.TIMED_OUT
+                    breakerStatus != null -> SubagentRunStatus.FAILED
+                    cancelled -> SubagentRunStatus.CANCELLED
+                    else -> SubagentRunStatus.FAILED
+                }
+                terminalErrorMessage = errorMessage
+                if (terminalStatus == SubagentRunStatus.CANCELLED) {
+                    tracker.markCancelled(partial)
+                } else {
+                    tracker.markFailed(errorMessage, partial)
+                }
+                val terminalSnapshot = publishSnapshot(force = true)
+
+                if (parentController.isCancelled) {
+                    throw AgentRunCancelledException()
+                }
+
+                val errorCode = when {
+                    terminalStatus == SubagentRunStatus.TIMED_OUT -> "SUBAGENT_TIMED_OUT"
+                    breakerStatus != null -> "SUBAGENT_STEP_LIMIT"
+                    terminalStatus == SubagentRunStatus.CANCELLED -> "SUBAGENT_CANCELLED"
+                    else -> "SUBAGENT_FAILED"
+                }
                 AgentModelClient.ToolResult(
                     content = JSONObject()
                         .put("ok", false)
-                        .put("code", "SUBAGENT_TOOL_FORBIDDEN")
+                        .put("code", errorCode)
+                        .put("subagent_id", subagentId)
+                        .put("subagent_type", profile.name)
+                        .put("description", description)
+                        .put("model", modelLabel)
                         .put(
-                            "message",
-                            "当前 Subagent (${profile.name}) 不允许调用工具 ${subCall.name}",
+                            "status",
+                            if (terminalStatus == SubagentRunStatus.CANCELLED) {
+                                SubagentActivitySnapshot.STATUS_CANCELLED
+                            } else {
+                                SubagentActivitySnapshot.STATUS_FAILED
+                            },
                         )
-                        .toString(),
-                )
-            } else {
-                baseToolExecutor.execute(subCall)
-            }
-        }
-
-        val subagentConfig = resolvedConfig.copy(
-            systemPrompt = profile.buildSystemPrompt(),
-            subagentTools = false,
-        )
-
-        return try {
-            val response = AgentModelClient.complete(
-                config = subagentConfig,
-                prompt = prompt,
-                toolExecutor = childToolExecutor,
-                history = priorHistory,
-                runController = childController,
-                skillContext = skillContext,
-                memoryContext = memoryContext,
-                additionalTools = profile.filterTools(mcpTools),
-                executionContext = executionContext,
-                capabilitiesProvider = capabilitiesProvider,
-                sessionId = "$conversationKey-$subagentId",
-                operationId = "${toolCall.id}-$subagentId",
-                toolFilter = profile::filterTools,
-                onEvent = { childEvent ->
-                    val force = tracker.onChildEvent(childEvent)
-                    publishSnapshot(force = force)
-                },
-            )
-            val updatedHistory = priorHistory +
-                AgentModelClient.buildUserHistoryMessage(prompt, emptyList()) +
-                response.transcript
-            SubagentSessionStore.complete(conversationKey, subagentId, updatedHistory)
-            tracker.markCompleted(response.content)
-            val terminalSnapshot = publishSnapshot(force = true)
-
-            AgentModelClient.ToolResult(
-                content = JSONObject()
-                    .put("ok", true)
-                    .put("subagent_id", subagentId)
-                    .put("subagent_type", profile.name)
-                    .put("description", description)
-                    .put("model", modelLabel)
-                    .put("status", SubagentActivitySnapshot.STATUS_COMPLETED)
-                    .put("tool_calls", tracker.toolCount())
-                    .put("summary", response.content)
-                    .put(
-                        "resume_hint",
-                        "如需在此 Subagent 已有上下文基础上继续追问或深挖，可调用 subagent(resume=\"$subagentId\", prompt=\"...\", description=\"...\")。",
-                    )
-                    .toString(),
-                command = terminalSnapshot,
-            )
-        } catch (throwable: Throwable) {
-            val partial = (throwable as? AgentModelExecutionException)?.let { ex ->
-                val partialHistory = priorHistory +
-                    AgentModelClient.buildUserHistoryMessage(prompt, emptyList()) +
-                    ex.transcript
-                SubagentSessionStore.complete(conversationKey, subagentId, partialHistory)
-                tracker.partialOutput()
-            } ?: run {
-                SubagentSessionStore.releaseRunning(conversationKey, subagentId)
-                tracker.partialOutput()
-            }
-
-            val cancelled = parentController.isCancelled ||
-                childController.isCancelled ||
-                throwable is AgentRunCancelledException
-            val errorMessage = if (cancelled) {
-                AppStrings.get(R.string.subagent_status_stopped, "已停止")
-            } else {
-                throwable.message ?: throwable.javaClass.simpleName
-            }
-            if (cancelled) {
-                tracker.markCancelled(partial)
-            } else {
-                tracker.markFailed(errorMessage, partial)
-            }
-            val terminalSnapshot = publishSnapshot(force = true)
-
-            if (parentController.isCancelled) {
-                throw AgentRunCancelledException()
-            }
-
-            AgentModelClient.ToolResult(
-                content = JSONObject()
-                    .put("ok", false)
-                    .put("code", if (cancelled) "SUBAGENT_CANCELLED" else "SUBAGENT_FAILED")
-                    .put("subagent_id", subagentId)
-                    .put("subagent_type", profile.name)
-                    .put("description", description)
-                    .put("model", modelLabel)
-                    .put(
-                        "status",
-                        if (cancelled) {
-                            SubagentActivitySnapshot.STATUS_CANCELLED
-                        } else {
-                            SubagentActivitySnapshot.STATUS_FAILED
-                        },
-                    )
-                    .put("message", errorMessage)
-                    .apply {
-                        if (partial.isNotBlank()) put("partial_output", partial)
-                        if (!cancelled) {
-                            put(
-                                "resume_hint",
-                                "可调用 subagent(resume=\"$subagentId\", prompt=\"继续完成未完部分\", description=\"$description\") 恢复执行，或由主 Agent 直接接手。",
-                            )
+                        .put("message", errorMessage)
+                        .apply {
+                            if (partial.isNotBlank()) put("partial_output", partial)
+                            if (terminalStatus != SubagentRunStatus.CANCELLED) {
+                                put(
+                                    "resume_hint",
+                                    "可调用 subagent(resume=\"$subagentId\", prompt=\"继续完成未完部分\", description=\"$description\") 恢复执行，或由主 Agent 直接接手。",
+                                )
+                            }
                         }
-                    }
-                    .toString(),
-                command = terminalSnapshot,
-            )
+                        .toString(),
+                    command = terminalSnapshot,
+                )
+            }
         } finally {
+            breakerForRecord?.stop()
+            watchdogScope?.cancel()
+            if (slotAcquired) SubagentRunRegistry.releaseSlot()
+            SubagentRunRegistry.unregisterController(subagentId)
             controllerBinding.close()
+            runCatching {
+                val finishedAtMs = System.currentTimeMillis()
+                val finishedSnapshot = trackerForRecord?.snapshot()
+                SubagentRunRegistry.recordFinished(
+                    context,
+                    SubagentRunRecord(
+                        subagentId = subagentId,
+                        conversationKey = conversationKey,
+                        subagentType = profile.name,
+                        description = description,
+                        modelName = modelLabel,
+                        status = terminalStatus,
+                        startedAtMs = runningStartedAtMs,
+                        finishedAtMs = finishedAtMs,
+                        elapsedMs = (finishedAtMs - runningStartedAtMs).coerceAtLeast(0L),
+                        stepsCount = finishedSnapshot?.toolStepCount ?: 0,
+                        inputTokens = finishedSnapshot?.usage?.inputTokens ?: 0,
+                        outputTokens = finishedSnapshot?.usage?.outputTokens ?: 0,
+                        outputSummary = finishedSnapshot?.output.orEmpty()
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                            .takeUtf16Safe(MAX_RECORD_SUMMARY_CHARS),
+                        errorMessage = terminalErrorMessage,
+                        snapshotJson = finishedSnapshot?.encodeForWire(),
+                    ),
+                )
+            }
         }
     }
 
@@ -675,5 +825,6 @@ internal class SubagentExecutor(
         private const val MAX_STEP_DETAIL_CHARS = 2_000
         private const val MAX_OUTPUT_CHARS = 12_000
         private const val MAX_STEPS = 48
+        private const val MAX_RECORD_SUMMARY_CHARS = 500
     }
 }
