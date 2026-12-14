@@ -182,6 +182,22 @@ private fun SettingsPageContent(
             }.getOrNull() ?: true,
         )
     }
+    // GitHub 下载加速：默认开启，开启后下载与检查更新优先走镜像并在失败时回落直连。
+    var githubMirrorEnabled by remember(updateFeedPrefs) {
+        mutableStateOf(
+            runCatching {
+                updateFeedPrefs?.getBoolean(Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED, true)
+            }.getOrNull() ?: true,
+        )
+    }
+    var customMirrorPrefix by remember(updateFeedPrefs) {
+        mutableStateOf(
+            runCatching {
+                updateFeedPrefs?.getString(Prefs.Keys.UPDATE_CUSTOM_MIRROR_PREFIX, "")?.trim().orEmpty()
+            }.getOrDefault(""),
+        )
+    }
+    val customMirrorState = rememberDraftTextFieldState(customMirrorPrefix) { customMirrorPrefix = it }
     val pickerState = remember(providers, selectedProviderId, selectedModelId) {
         AgentModelPickerProjector.project(providers, selectedProviderId, selectedModelId)
     }
@@ -398,22 +414,40 @@ private fun SettingsPageContent(
                         label = stringResource(R.string.ui_update_feed_label),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    GlassTextField(
+                        state = customMirrorState,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        label = "自定义下载镜像前缀（选填，如 https://ghfast.top/）",
+                        enabled = updateFeedPrefs != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp),
+                    )
+                    Text(
+                        text = "留空时依次尝试内置镜像，全部失败后自动切换直连。",
+                        style = MiuixTheme.textStyles.body2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                        modifier = Modifier.padding(top = 8.dp, start = 4.dp),
+                    )
                     DialogActions(
                         modifier = Modifier.padding(top = 16.dp),
                         confirmText = stringResource(R.string.action_save),
                         onCancel = { showUpdateFeedDialog = false },
                         onConfirm = {
                             val trimmed = updateFeedState.text.toString().trim()
+                            val trimmedPrefix = customMirrorPrefix.trim()
                             runCatching {
                                 // 换源后重置忽略版本与自动检查时间戳，让下次启动立即按新源检查。
                                 updateFeedPrefs?.edit()
                                     ?.putString(Prefs.Keys.UPDATE_FEED_URL, trimmed)
+                                    ?.putString(Prefs.Keys.UPDATE_CUSTOM_MIRROR_PREFIX, trimmedPrefix)
                                     ?.remove(Prefs.Keys.UPDATE_IGNORED_VERSION)
                                     ?.putLong(Prefs.Keys.UPDATE_LAST_AUTO_CHECK_MS, 0L)
                                     ?.apply()
                             }
                             updateFeedUrl = trimmed
                             updateFeedDraft = trimmed
+                            customMirrorPrefix = trimmedPrefix
                             showUpdateFeedDialog = false
                         },
                     )
@@ -756,6 +790,18 @@ private fun SettingsPageContent(
                         autoUpdateCheckEnabled = enabled
                         updateFeedPrefs?.edit()
                             ?.putBoolean(Prefs.Keys.UPDATE_AUTO_CHECK_ON_LAUNCH, enabled)
+                            ?.apply()
+                    },
+                )
+                SwitchPreference(
+                    title = "GitHub 下载加速",
+                    summary = "国内优先走镜像并发回落，失败自动切换直连",
+                    checked = githubMirrorEnabled,
+                    enabled = updateFeedPrefs != null,
+                    onCheckedChange = { enabled ->
+                        githubMirrorEnabled = enabled
+                        updateFeedPrefs?.edit()
+                            ?.putBoolean(Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED, enabled)
                             ?.apply()
                     },
                 )

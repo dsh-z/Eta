@@ -59,6 +59,10 @@ internal object Prefs {
         const val UPDATE_IGNORED_VERSION = "update_ignored_version"
         /** 上次自动检查更新的时间戳（毫秒）。 */
         const val UPDATE_LAST_AUTO_CHECK_MS = "update_last_auto_check_ms"
+        /** GitHub 下载是否走镜像加速（内置镜像 + 自定义前缀），默认开启。 */
+        const val UPDATE_GITHUB_MIRROR_ENABLED = "update_github_mirror_enabled"
+        /** 自定义 GitHub 镜像前缀；非空时排在所有内置镜像之前。 */
+        const val UPDATE_CUSTOM_MIRROR_PREFIX = "update_custom_mirror_prefix"
 
         /** 全部布尔开关及其默认值。 */
         val BOOLEAN_DEFAULTS: Map<String, Boolean> = mapOf(

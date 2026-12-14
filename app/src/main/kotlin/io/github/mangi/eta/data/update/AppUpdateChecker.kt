@@ -4,6 +4,7 @@ import io.github.mangi.eta.R
 import io.github.mangi.eta.core.AppStrings
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -28,8 +29,32 @@ internal data class AppLatestRelease(
  */
 internal object AppUpdateChecker {
 
-    fun fetchLatest(feedUrl: String = LATEST_RELEASE_URL): AppLatestRelease {
+    /**
+     * 拉取最新版本信息。直连 `api.github.com` 失败且 [mirrorEnabled] 为 true 时，
+     * 按内置镜像前缀顺序兜底一次，避免 GitHub API 在受限网络下不可达导致检查直接失败。
+     */
+    fun fetchLatest(
+        feedUrl: String = LATEST_RELEASE_URL,
+        mirrorEnabled: Boolean = true,
+    ): AppLatestRelease {
         val target = feedUrl.trim().ifEmpty { LATEST_RELEASE_URL }
+        try {
+            return requestLatest(target)
+        } catch (error: Exception) {
+            var lastError = error.asIOException()
+            if (!mirrorEnabled || !isGithubApiHost(target)) throw lastError
+            for (prefix in AppUpdateInstaller.GITHUB_MIRROR_PREFIXES) {
+                try {
+                    return requestLatest(prefix + target)
+                } catch (mirrorError: Exception) {
+                    lastError = mirrorError.asIOException()
+                }
+            }
+            throw lastError
+        }
+    }
+
+    private fun requestLatest(target: String): AppLatestRelease {
         val request = Request.Builder()
             .url(target)
             .header("Accept", "application/json, application/vnd.github+json")
@@ -48,6 +73,12 @@ internal object AppUpdateChecker {
             return parseLatestRelease(response.body.string())
         }
     }
+
+    private fun isGithubApiHost(url: String): Boolean =
+        url.toHttpUrlOrNull()?.host == "api.github.com"
+
+    private fun Throwable.asIOException(): IOException =
+        this as? IOException ?: IOException("更新检查失败", this)
 
     /** 解析 GitHub Release 或自定义更新源响应，两者都缺字段时抛 [IOException]。 */
     internal fun parseLatestRelease(rawJson: String): AppLatestRelease {
@@ -147,8 +178,8 @@ internal object AppUpdateChecker {
     }
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val APK_URL_KEYS = arrayOf("apkUrl", "apk_url", "download_url")
