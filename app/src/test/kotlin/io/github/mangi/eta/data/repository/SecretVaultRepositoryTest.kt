@@ -162,6 +162,116 @@ class SecretVaultRepositoryTest {
         )
     }
 
+    @Test
+    fun defaultCipherReportsVolatileFallbackWithoutAndroidKeyStore() {
+        // Robolectric 没有真实 AndroidKeyStore：自检探针必然失败，必须如实上报降级。
+        val defaultCipher = DefaultSecretVaultCipher(SecretVaultRepository.DEFAULT_KEY_ALIAS)
+        assertTrue(defaultCipher.isUsingVolatileFallback)
+
+        val defaultRepository = SecretVaultRepository(defaultCipher)
+        assertTrue(defaultRepository.isUsingVolatileFallback())
+
+        // 默认实例与密码器落在同一委托上，静态门面同样可见降级状态。
+        assertTrue(SecretVaultRepository.isUsingVolatileFallback())
+        assertTrue(SecretVaultRepository.isUsingVolatileFallback(context))
+    }
+
+    @Test
+    fun injectedNonVolatileCipherIsNotReportedAsFallback() {
+        assertFalse(repository.isUsingVolatileFallback())
+        repository.putSecret(context, "value", "plain-value")
+        assertEquals("plain-value", repository.getSecret(context, "value"))
+    }
+
+    @Test
+    fun lookupSecretReturnsFoundForReadableEntry() {
+        repository.putSecret(context, "api_token", "sk-readable-1234")
+
+        val status = repository.lookupSecret(context, "api_token")
+
+        assertEquals(SecretLookupStatus.Found("api_token", "sk-readable-1234"), status)
+        assertEquals("api_token", status.alias)
+        assertEquals("sk-readable-1234", repository.getSecret(context, "api_token"))
+    }
+
+    @Test
+    fun lookupSecretReturnsMissingWhenIndexAndCiphertextAreAbsent() {
+        assertEquals(SecretLookupStatus.Missing("nope"), repository.lookupSecret(context, "nope"))
+        // 非法别名不抛异常，同样视为缺失，保证模板渲染的容错性。
+        assertTrue(repository.lookupSecret(context, "bad alias") is SecretLookupStatus.Missing)
+        assertNull(repository.getSecret(context, "nope"))
+    }
+
+    @Test
+    fun lookupSecretReturnsUnreadableWhenIndexExistsButCiphertextCannotBeDecrypted() {
+        // 索引里有条目，但密文由进程内旧密钥加密（模拟重启后随机密钥丢失）。
+        SecretVaultRepository.createStoreForTests(context, MismatchedCipher("old-key"))
+            .putSecret(context, "stale_token", "sk-expired-1234")
+        // 重启后换了一把新密钥，读同一份数据。
+        val repositoryWithOtherKey =
+            SecretVaultRepository.createStoreForTests(context, MismatchedCipher("new-key"))
+
+        assertNull(repositoryWithOtherKey.getSecret(context, "stale_token"))
+        val status = repositoryWithOtherKey.lookupSecret(context, "stale_token")
+        assertEquals(SecretLookupStatus.Unreadable("stale_token"), status)
+        // indexKnown 同样把「索引存在、密文不可解」判为 Unreadable。
+        assertEquals(
+            SecretLookupStatus.Unreadable("stale_token"),
+            repositoryWithOtherKey.lookupSecret(context, "stale_token", indexKnown = true),
+        )
+    }
+
+    @Test
+    fun lookupSecretReturnsUnreadableWhenCiphertextEntryExistsWithoutIndex() {
+        // 密文在但不认识密钥：说明它曾经被写入过，只是当前进程解不开。
+        prefs().edit().putString("secret_orphan", "garbage-ciphertext").commit()
+
+        assertEquals(
+            SecretLookupStatus.Unreadable("orphan"),
+            repository.lookupSecret(context, "orphan"),
+        )
+        assertNull(repository.getSecret(context, "orphan"))
+    }
+
+    @Test
+    fun resolvePlaceholdersSeparatesMissingAndUnreadableAliases() {
+        repository.putSecret(context, "ok", "sk-ok-value")
+        prefs().edit().putString("secret_broken", "not-a-valid-ciphertext").commit()
+
+        val result = repository.resolvePlaceholders(
+            context,
+            "a={{secret:ok}} b={{secret:broken}} c={{secret:absent}} d={{secret:broken}}",
+        )
+
+        assertEquals(
+            "a=sk-ok-value b={{secret:broken}} c={{secret:absent}} d={{secret:broken}}",
+            result.resolvedText,
+        )
+        assertEquals(listOf("sk-ok-value"), result.resolvedValues)
+        assertEquals(listOf("absent"), result.missingAliases)
+        assertEquals(listOf("broken"), result.unreadableAliases)
+        assertFalse(result.missingAliases.contains("broken"))
+    }
+
+    @Test
+    fun unreadableAliasKeepsBackwardCompatibleLookupSignature() {
+        prefs().edit()
+            .putString("secret_legacy", "corrupted")
+            .putString(
+                SecretVaultRepository.INDEX_KEY,
+                testJson.encodeToString(listOf(SecretVaultEntry("legacy", "", 1L))),
+            )
+            .commit()
+
+        // 兼容签名仍然只在成功时返回明文，失败统一为 null。
+        assertNull(repository.getSecret(context, "legacy"))
+        // 精确读取则给出可归因的 Unreadable。
+        assertEquals(
+            SecretLookupStatus.Unreadable("legacy"),
+            repository.lookupSecret(context, "legacy"),
+        )
+    }
+
     private fun prefs(): SharedPreferences =
         context.getSharedPreferences(SecretVaultRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
 
@@ -200,5 +310,16 @@ class SecretVaultRepositoryTest {
             ignoreUnknownKeys = true
             encodeDefaults = true
         }
+    }
+
+    /**
+     * 模拟「密钥已失效」：密文带密钥指纹，只能用同一指纹的实例解密。
+     * 不同实例（同一次测试内换 key 或跨进程重启）读旧密文一律返回 null。
+     */
+    private class MismatchedCipher(private val key: String) : SecretVaultCipher {
+        override fun encrypt(plain: String): String = "$key:$plain"
+
+        override fun decrypt(encoded: String): String? =
+            if (!encoded.startsWith("$key:")) null else encoded.removePrefix("$key:").ifEmpty { null }
     }
 }

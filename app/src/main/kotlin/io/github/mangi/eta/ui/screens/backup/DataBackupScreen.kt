@@ -74,8 +74,9 @@ internal fun DataBackupScreen(
     var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
     var pendingImportSummary by remember { mutableStateOf<EtaBackupSummary?>(null) }
     var showImportDialog by remember { mutableStateOf(false) }
-    // 默认脱敏：导出与云端上传都不携带 API Key，必须由用户显式打开开关。
-    var includeApiKeys by remember { mutableStateOf(false) }
+    // 默认脱敏：本地导出与云端上传各自独立开关，互不串用，必须由用户显式打开才会保留 API Key。
+    var localIncludeApiKeys by remember { mutableStateOf(false) }
+    var webdavIncludeApiKeys by remember { mutableStateOf(false) }
 
     // WebDAV 云端同步状态
     var webDavConfig by remember { mutableStateOf(WebDavBackupConfig()) }
@@ -124,7 +125,7 @@ internal fun DataBackupScreen(
             try {
                 val output = context.contentResolver.openOutputStream(uri)
                     ?: error(context.getString(R.string.data_backup_file_open_failed))
-                val summary = output.use { exportBackup(it, includeApiKeys) }
+                val summary = output.use { exportBackup(it, localIncludeApiKeys) }
                 Toast.makeText(
                     context,
                     context.getString(
@@ -179,6 +180,9 @@ internal fun DataBackupScreen(
             append("供应商 ${preview.providerCount} · 模型 ${preview.modelCount}\n")
             append("对话 ${preview.conversationCount} · 消息 ${preview.messageCount}\n")
             append("角色 ${preview.characterCount} · 项目 ${preview.projectCount}\n")
+            if (preview.workflowCount > 0) {
+                append("工作流 ${preview.workflowCount}\n")
+            }
             append("记忆 ${Formatter.formatShortFileSize(context, preview.memoryBytes.toLong())}\n")
             append(
                 if (preview.includesApiKeys) {
@@ -268,7 +272,7 @@ internal fun DataBackupScreen(
                 val result = WebDavBackupRepository.uploadBackup(
                     context = context,
                     config = webDavConfig,
-                    includeApiKeys = includeApiKeys,
+                    includeApiKeys = webdavIncludeApiKeys,
                     onExport = exportBackup,
                     forceUpload = forceUpload,
                 )
@@ -429,9 +433,9 @@ internal fun DataBackupScreen(
                 SwitchPreference(
                     title = "包含 API Key（默认脱敏）",
                     summary = "开启后本地导出保留 API Key 明文；OAuth 登录凭证始终不会导出",
-                    checked = includeApiKeys,
+                    checked = localIncludeApiKeys,
                     enabled = !busy,
-                    onCheckedChange = { includeApiKeys = it },
+                    onCheckedChange = { localIncludeApiKeys = it },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.data_backup_import),
@@ -581,9 +585,9 @@ internal fun DataBackupScreen(
                 SwitchPreference(
                     title = "包含 API Key（默认脱敏）",
                     summary = "开启后上传的云端备份保留 API Key 明文；后台定时自动备份始终脱敏",
-                    checked = includeApiKeys,
+                    checked = webdavIncludeApiKeys,
                     enabled = !busy,
-                    onCheckedChange = { includeApiKeys = it },
+                    onCheckedChange = { webdavIncludeApiKeys = it },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.webdav_upload_backup),

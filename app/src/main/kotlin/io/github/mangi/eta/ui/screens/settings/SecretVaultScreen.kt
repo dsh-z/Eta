@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import io.github.mangi.eta.data.repository.SecretLookupStatus
 import io.github.mangi.eta.data.repository.SecretVaultEntry
 import io.github.mangi.eta.data.repository.SecretVaultRepository
 import io.github.mangi.eta.ui.components.DshPalette
@@ -80,8 +81,12 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
 
     var entries by remember { mutableStateOf(emptyList<SecretVaultEntry>()) }
     var secretLengths by remember { mutableStateOf(emptyMap<String, Int>()) }
+    // 索引存在但密文无法解密的别名：列表里常驻警示，避免用户误以为密钥仍然可用。
+    var unreadableAliases by remember { mutableStateOf(emptySet<String>()) }
     // 仅保存用户主动点开的值；离开页面或重新加载时立即清空。
     var revealedValues by remember { mutableStateOf(emptyMap<String, String>()) }
+    // 系统安全密钥库不可用时为 true：密钥只在本次运行有效，重启即失效。
+    var volatileFallback by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     var editorVisible by remember { mutableStateOf(false) }
     var editingEntry by remember { mutableStateOf<SecretVaultEntry?>(null) }
@@ -90,13 +95,29 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
     suspend fun reload() {
         val snapshot = withContext(Dispatchers.IO) {
             val list = SecretVaultRepository.listEntries(context)
-            val lengths = list.associate { entry ->
-                entry.alias to (SecretVaultRepository.getSecret(context, entry.alias)?.length ?: 0)
+            // 索引里已存在的别名：即使密文条目缺失也按「无法解密」归因，而不是当作长度 0。
+            val statuses = list.associate { entry ->
+                entry.alias to SecretVaultRepository.lookupSecret(
+                    context = context,
+                    alias = entry.alias,
+                    indexKnown = true,
+                )
             }
-            list to lengths
+            val lengths = statuses.mapValues { (_, status) ->
+                (status as? SecretLookupStatus.Found)?.value?.length ?: 0
+            }
+            val unreadable = statuses.filterValues { it is SecretLookupStatus.Unreadable }.keys
+            VaultSnapshot(
+                entries = list,
+                lengths = lengths,
+                unreadableAliases = unreadable,
+                volatileFallback = SecretVaultRepository.isUsingVolatileFallback(),
+            )
         }
-        entries = snapshot.first
-        secretLengths = snapshot.second
+        entries = snapshot.entries
+        secretLengths = snapshot.lengths
+        unreadableAliases = snapshot.unreadableAliases
+        volatileFallback = snapshot.volatileFallback
         revealedValues = emptyMap()
     }
 
@@ -115,17 +136,29 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
             revealedValues = revealedValues - entry.alias
         } else {
             scope.launch {
-                val value = withContext(Dispatchers.IO) {
-                    SecretVaultRepository.getSecret(context, entry.alias)
+                val status = withContext(Dispatchers.IO) {
+                    runCatching {
+                        SecretVaultRepository.lookupSecret(
+                            context = context,
+                            alias = entry.alias,
+                            indexKnown = true,
+                        )
+                    }.getOrNull()
                 }
-                if (value == null) {
-                    Toast.makeText(
-                        context,
-                        "无法读取「${entry.alias}」：密文可能已失效",
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                } else {
-                    revealedValues = revealedValues + (entry.alias to value)
+                when (status) {
+                    is SecretLookupStatus.Found ->
+                        revealedValues = revealedValues + (entry.alias to status.value)
+                    else -> {
+                        // 解密失败：明确告知「密钥已失效或无法解密」，并给出可执行的补救路径。
+                        if (status is SecretLookupStatus.Unreadable || status == null) {
+                            unreadableAliases = unreadableAliases + entry.alias
+                        }
+                        Toast.makeText(
+                            context,
+                            "无法显示「${entry.alias}」：密钥已失效或无法解密，请删除后重新保存",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
                 }
             }
         }
@@ -150,8 +183,9 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
         val failure = withContext(Dispatchers.IO) {
             runCatching {
                 val targetValue = if (value.isBlank() && isEditing) {
-                    SecretVaultRepository.getSecret(context, alias)
-                        ?: throw IllegalArgumentException("无法读取现有密钥，请重新输入")
+                    (SecretVaultRepository.lookupSecret(context, alias, indexKnown = true)
+                            as? SecretLookupStatus.Found)?.value
+                        ?: throw IllegalArgumentException("无法解密现有密钥，请输入新值覆盖")
                 } else {
                     value
                 }
@@ -199,7 +233,7 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
         },
     ) {
         item(key = "secret_vault_info") {
-            SecretVaultInfoCard()
+            SecretVaultInfoCard(isVolatileFallback = volatileFallback)
         }
         if (!loaded) {
             item(key = "secret_vault_loading") {
@@ -221,6 +255,7 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
                     entry = entry,
                     revealedValue = revealedValues[entry.alias],
                     secretLength = secretLengths[entry.alias],
+                    unreadable = entry.alias in unreadableAliases,
                     onToggleReveal = { toggleReveal(entry) },
                     onCopyPlaceholder = { copyPlaceholder(entry) },
                     onEdit = {
@@ -267,13 +302,32 @@ internal fun SecretVaultScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun SecretVaultInfoCard() {
+private fun SecretVaultInfoCard(isVolatileFallback: Boolean) {
     DshSurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentPadding = PaddingValues(14.dp),
     ) {
+        if (isVolatileFallback) {
+            DshTagBadge(text = "未使用系统安全密钥库", color = DshPalette.red())
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "当前设备不支持系统安全密钥库（AndroidKeyStore），保险箱已降级为进程内随机密钥：",
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = DshPalette.red(),
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "本次保存的密钥仅对当前运行有效，重启 App 或系统回收进程后将全部失效，" +
+                    "届时必须删除并重新保存。",
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = DshPalette.red(),
+            )
+            Spacer(Modifier.height(10.dp))
+        }
         Text(
             text = "本机加密保险箱",
             style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
@@ -348,6 +402,7 @@ private fun SecretEntryCard(
     entry: SecretVaultEntry,
     revealedValue: String?,
     secretLength: Int?,
+    unreadable: Boolean,
     onToggleReveal: () -> Unit,
     onCopyPlaceholder: () -> Unit,
     onEdit: () -> Unit,
@@ -424,13 +479,17 @@ private fun SecretEntryCard(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = if (revealedValue == null) {
-                    "已加密 · ${secretLength?.let { "$it 个字符" } ?: "长度未知"}"
-                } else {
-                    "明文仅本次显示，离开页面后自动隐藏"
+                text = when {
+                    revealedValue != null -> "明文仅本次显示，离开页面后自动隐藏"
+                    unreadable -> "无法解密：密钥已失效或无法解密，请删除后重新保存"
+                    else -> "已加密 · ${secretLength?.let { "$it 个字符" } ?: "长度未知"}"
                 },
                 fontSize = 11.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                color = if (unreadable && revealedValue == null) {
+                    DshPalette.red()
+                } else {
+                    MiuixTheme.colorScheme.onSurfaceVariantSummary
+                },
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -626,6 +685,14 @@ private fun SecretEntryEditorDialog(
         }
     }
 }
+
+/** 一次 IO 线程读取的全部页面状态，避免逐条目回主线程刷新。 */
+private data class VaultSnapshot(
+    val entries: List<SecretVaultEntry>,
+    val lengths: Map<String, Int>,
+    val unreadableAliases: Set<String>,
+    val volatileFallback: Boolean,
+)
 
 private val SECRET_ALIAS_PATTERN = Regex("[A-Za-z0-9_.-]{1,48}")
 

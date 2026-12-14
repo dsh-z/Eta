@@ -35,6 +35,8 @@ import io.github.mangi.eta.data.repository.CharacterMemoryRepository
 import io.github.mangi.eta.data.repository.CharacterRepository
 import io.github.mangi.eta.data.repository.ProviderCredentialRepository
 import io.github.mangi.eta.data.repository.ProviderRepository
+import io.github.mangi.eta.agent.workflow.WorkflowDefinition
+import io.github.mangi.eta.agent.workflow.WorkflowRepository
 
 /** Eta 用户数据备份；旧备份没有角色字段时保留设备上的角色库。 */
 @Serializable
@@ -55,6 +57,8 @@ internal data class EtaBackupDocument(
     val memoryMd: String = "",
     val roleplay: CharacterBackupData? = null,
     val projects: List<ProjectEntity> = emptyList(),
+    /** 可视化工作流；旧备份缺省为空列表，保持向后兼容。 */
+    val workflows: List<WorkflowDefinition> = emptyList(),
 ) {
     companion object {
         const val FORMAT = "eta-backup"
@@ -78,7 +82,14 @@ internal data class EtaBackupSummary(
     val characterCount: Int = 0,
     val projectCount: Int = 0,
     val includesApiKeys: Boolean = false,
+    val workflowCount: Int = 0,
 )
+
+/** 与其它记录一致：ID 为空或重复的工作流必须整体拒绝，不能静默覆盖。 */
+internal fun invalidWorkflowRecords(workflows: List<WorkflowDefinition>): Boolean {
+    val ids = mutableSetOf<String>()
+    return workflows.any { it.id.isBlank() || !ids.add(it.id) }
+}
 
 /**
  * 导出前的凭证脱敏：OAuth 凭证永远剥离；API Key 仅当显式要求时保留。
@@ -119,6 +130,7 @@ internal object EtaBackupRepository {
                     }
                     val memory = AgentMemoryRepository.snapshot().content
                     val projects = database.projectDao().projects()
+                    val workflows = WorkflowRepository.listWorkflows(appContext)
                     writer.value("format", String.serializer(), EtaBackupDocument.FORMAT)
                     writer.value("schemaVersion", Int.serializer(), EtaBackupDocument.SCHEMA_VERSION)
                     writer.value("includesApiKeys", Boolean.serializer(), includeApiKeys)
@@ -130,6 +142,7 @@ internal object EtaBackupRepository {
                     writer.value("conversationState", ConversationStateEntity.serializer().nullable, dao.state())
                     writer.value("memoryMd", String.serializer(), memory)
                     writer.value("projects", ListSerializer(ProjectEntity.serializer()), projects)
+                    writer.value("workflows", ListSerializer(WorkflowDefinition.serializer()), workflows)
                     val boundAvatars = linkedMapOf<String, String?>()
                     var conversationCount = 0
                     var messageCount = 0
@@ -162,7 +175,7 @@ internal object EtaBackupRepository {
                     writer.value("roleplay", CharacterBackupData.serializer().nullable, roleplay)
                     EtaBackupSummary(providers.size, providers.sumOf { it.models.size }, conversationCount,
                         messageCount, memory.toByteArray(Charsets.UTF_8).size, roleplay.characters.size, projects.size,
-                        includesApiKeys = includeApiKeys)
+                        includesApiKeys = includeApiKeys, workflowCount = workflows.size)
                 }
             }
         } catch (failure: Throwable) {
@@ -184,8 +197,18 @@ internal object EtaBackupRepository {
                 phase = "validate_import"
                 val summary = EtaBackupValidation.validate(staged)
                 val document = staged.header
+                // 校验层只认识白名单内的字段，工作流在这里补做同样的 ID 唯一性检查。
+                if (invalidWorkflowRecords(document.workflows)) {
+                    throw EtaBackupException(
+                        AppStrings.get(
+                            R.string.backup_err_invalid_records_or_characters,
+                            "备份中的记录或角色数据无效",
+                        ),
+                    )
+                }
                 val database = EtaDatabase.get(appContext)
                 val previousMemory = AgentMemoryRepository.snapshot().content
+                val previousWorkflows = WorkflowRepository.listWorkflows(appContext)
                 val previousRoleMemories = document.roleplay?.assets.orEmpty().associate {
                     it.characterId to CharacterMemoryRepository.snapshot(appContext, it.characterId).content
                 }
@@ -217,6 +240,12 @@ internal object EtaBackupRepository {
                             if (document.projects.isNotEmpty()) {
                                 phase = "restore_projects"
                                 projectDao.insertAll(document.projects)
+                            }
+                            if (document.workflows.isNotEmpty()) {
+                                phase = "restore_workflows"
+                                document.workflows.forEach {
+                                    WorkflowRepository.saveWorkflow(appContext, it)
+                                }
                             }
                             val validProjectIds = document.projects.mapTo(mutableSetOf()) { it.id }
                             phase = "restore_conversations"
@@ -254,6 +283,14 @@ internal object EtaBackupRepository {
                             cancellation.ensureActive()
                         }
                     } catch (failure: Throwable) {
+                        try {
+                            WorkflowRepository.listWorkflows(appContext).forEach {
+                                WorkflowRepository.deleteWorkflow(appContext, it.id)
+                            }
+                            previousWorkflows.forEach { WorkflowRepository.saveWorkflow(appContext, it) }
+                        } catch (restoreFailure: Throwable) {
+                            failure.addSuppressed(restoreFailure)
+                        }
                         if (memoryWriteStarted) {
                             try { AgentMemoryRepository.replaceAll(previousMemory) } catch (restoreFailure: Throwable) {
                                 failure.addSuppressed(restoreFailure)
@@ -267,6 +304,7 @@ internal object EtaBackupRepository {
                         CharacterBackupTransfer.discardAssets(avatarPaths, failure)
                         throw failure
                     }
+                    try {
                     onCommitted()
                     try {
                         phase = "clear_provider_credentials"
@@ -303,8 +341,20 @@ internal object EtaBackupRepository {
                             failure,
                         )
                     }
+                    } catch (failure: Throwable) {
+                        try {
+                            WorkflowRepository.listWorkflows(appContext).forEach {
+                                WorkflowRepository.deleteWorkflow(appContext, it.id)
+                            }
+                            previousWorkflows.forEach { WorkflowRepository.saveWorkflow(appContext, it) }
+                        } catch (restoreFailure: Throwable) {
+                            failure.addSuppressed(restoreFailure)
+                        }
+                        throw failure
+                    }
                 }
-                summary
+                // 校验层不认识工作流字段，这里按已恢复的文档补上数量。
+                summary.copy(workflowCount = document.workflows.size)
             }
         } catch (failure: Throwable) {
             logFailure("import", phase, failure)
@@ -313,7 +363,9 @@ internal object EtaBackupRepository {
     }
 
     suspend fun inspect(context: Context, input: InputStream): EtaBackupSummary = withContext(Dispatchers.IO) {
-        EtaBackupJsonStreams.stage(context.applicationContext, input).use { EtaBackupValidation.validate(it) }
+        EtaBackupJsonStreams.stage(context.applicationContext, input).use { staged ->
+            EtaBackupValidation.validate(staged).copy(workflowCount = staged.header.workflows.size)
+        }
     }
 
     private suspend fun <T> exportRows(load: suspend (Int) -> List<T>, write: suspend (T) -> Unit) {

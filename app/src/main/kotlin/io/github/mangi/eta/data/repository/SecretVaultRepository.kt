@@ -44,7 +44,25 @@ internal data class SecretResolveResult(
     val resolvedText: String,
     val missingAliases: List<String>,
     val resolvedValues: List<String>,
+    /** 索引中有条目、但密文无法解密（密钥已失效 / 已被系统清理）的别名。 */
+    val unreadableAliases: List<String> = emptyList(),
 )
+
+/**
+ * 精确读取结果：
+ * - [Found] 解密成功且明文非空白；
+ * - [Missing] 索引与密文条目都不存在；
+ * - [Unreadable] 索引或密文条目存在，但 `decrypt` 返回 null（密钥失效 / 密文损坏 / 空白明文）。
+ */
+internal sealed interface SecretLookupStatus {
+    val alias: String
+
+    data class Found(override val alias: String, val value: String) : SecretLookupStatus
+
+    data class Missing(override val alias: String) : SecretLookupStatus
+
+    data class Unreadable(override val alias: String) : SecretLookupStatus
+}
 
 /** AndroidKeyStore AES-GCM 实现：12B IV + 128-bit Tag + `Base64.NO_WRAP`。 */
 internal class AndroidKeyStoreCipher(private val keyAlias: String) : SecretVaultCipher {
@@ -140,6 +158,10 @@ internal class JvmSecretVaultCipher : SecretVaultCipher {
 internal class DefaultSecretVaultCipher(private val keyAlias: String) : SecretVaultCipher {
     private val delegate: SecretVaultCipher by lazy { resolveDelegate() }
 
+    /** 当前是否降级到进程内随机密钥（[JvmSecretVaultCipher]）：该状态下重启后旧密文不可解。 */
+    val isUsingVolatileFallback: Boolean
+        get() = delegate is JvmSecretVaultCipher
+
     override fun encrypt(plain: String): String = delegate.encrypt(plain)
 
     override fun decrypt(encoded: String): String? = delegate.decrypt(encoded)
@@ -170,11 +192,43 @@ internal class SecretVaultRepository(
 
     /** 读取明文；别名不存在或密文不可解时返回 null。 */
     @Synchronized
-    fun getSecret(context: Context, alias: String): String? {
-        val normalized = requireAlias(alias)
-        val encoded = preferences(context).getString(secretKey(normalized), null) ?: return null
-        return cipher.decrypt(encoded)?.takeIf { it.isNotBlank() }
+    fun getSecret(context: Context, alias: String): String? =
+        when (val status = lookupSecret(context, alias)) {
+            is SecretLookupStatus.Found -> status.value
+            is SecretLookupStatus.Missing, is SecretLookupStatus.Unreadable -> null
+        }
+
+    /**
+     * 精确读取：区分「索引/密文条目不存在」与「条目存在但无法解密」。
+     *
+     * 别名非法时不抛异常，统一视为 [SecretLookupStatus.Missing]，
+     * 以便 [resolvePlaceholders] 对用户模板里的任意文本保持容错。
+     *
+     * @param indexKnown 调用方已确认该别名在索引中时传 true：此时即便密文条目缺失也按
+     *   [SecretLookupStatus.Unreadable] 归因（索引与密文不一致说明数据已损坏）。
+     */
+    @Synchronized
+    fun lookupSecret(
+        context: Context,
+        alias: String,
+        indexKnown: Boolean = false,
+    ): SecretLookupStatus {
+        val normalized = requireAliasOrNull(alias) ?: return SecretLookupStatus.Missing(alias)
+        val prefs = preferences(context)
+        val indexed = indexKnown || readIndex(prefs).any { it.alias == normalized }
+        val encoded = prefs.getString(secretKey(normalized), null)
+        if (!indexed && encoded == null) return SecretLookupStatus.Missing(normalized)
+        val value = encoded?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+        return if (value == null) {
+            SecretLookupStatus.Unreadable(normalized)
+        } else {
+            SecretLookupStatus.Found(normalized, value)
+        }
     }
+
+    /** 当前存储是否降级为进程内随机密钥（仅本次运行有效）。 */
+    @Synchronized
+    fun isUsingVolatileFallback(): Boolean = resolvesVolatileFallback(cipher)
 
     /** 写入或覆盖一个秘钥；值不能为空白。 */
     @Synchronized
@@ -214,21 +268,37 @@ internal class SecretVaultRepository(
     /** 把 `{{secret:alias}}` 替换成明文；未知别名保持原样并去重保序记录。 */
     @Synchronized
     fun resolvePlaceholders(context: Context, template: String): SecretResolveResult {
-        if (template.isEmpty()) return SecretResolveResult(template, emptyList(), emptyList())
+        if (template.isEmpty()) {
+            return SecretResolveResult(template, emptyList(), emptyList(), emptyList())
+        }
         val resolvedValues = mutableListOf<String>()
         val missingAliases = LinkedHashSet<String>()
+        val unreadableAliases = LinkedHashSet<String>()
         val resolvedText = PLACEHOLDER_PATTERN.replace(template) { match ->
             val alias = match.groupValues[1]
-            val value = runCatching { getSecret(context, alias) }.getOrNull()
-            if (value == null) {
-                missingAliases += alias
-                match.value
-            } else {
-                resolvedValues += value
-                value
+            when (val status = runCatching { lookupSecret(context, alias) }.getOrNull()) {
+                is SecretLookupStatus.Found -> {
+                    resolvedValues += status.value
+                    status.value
+                }
+                // 密文存在但解密失败：不能按「缺失」上报，否则用户会重复保存或误以为没存过。
+                is SecretLookupStatus.Unreadable -> {
+                    unreadableAliases += alias
+                    match.value
+                }
+                // Missing 或读取过程中的意外异常：均按缺失处理，保持模板原样。
+                else -> {
+                    missingAliases += alias
+                    match.value
+                }
             }
         }
-        return SecretResolveResult(resolvedText, missingAliases.toList(), resolvedValues)
+        return SecretResolveResult(
+            resolvedText = resolvedText,
+            missingAliases = missingAliases.toList(),
+            resolvedValues = resolvedValues,
+            unreadableAliases = unreadableAliases.toList(),
+        )
     }
 
     /** 把文本中出现的全部已存秘钥明文替换为 `***`。 */
@@ -277,17 +347,39 @@ internal class SecretVaultRepository(
         return normalized
     }
 
+    /** 与 [requireAlias] 相同的规范化规则，但非法别名返回 null 而不抛异常。 */
+    private fun requireAliasOrNull(raw: String): String? =
+        raw.trim().takeIf { ALIAS_PATTERN.matches(it) }
+
     private fun secretKey(alias: String): String = "secret_$alias"
 
     companion object {
         const val PREFERENCES_NAME = "eta_user_secret_vault_v1"
         const val INDEX_KEY = "vault_index_json"
+        const val DEFAULT_KEY_ALIAS = "eta_user_secret_vault_v1"
 
-        private val defaultStore: SecretVaultRepository by lazy { SecretVaultRepository() }
+        /**
+         * 默认实例与其密码器共享同一懒加载对象：降级判定与实际读写落在同一个委托上。
+         * 首次触碰密码器时才会执行 Keystore 自检探针。
+         */
+        private val defaultStore: SecretVaultRepository by lazy {
+            SecretVaultRepository(defaultCipher)
+        }
+
+        private val defaultCipher: SecretVaultCipher by lazy {
+            DefaultSecretVaultCipher(DEFAULT_KEY_ALIAS)
+        }
 
         fun listEntries(context: Context): List<SecretVaultEntry> = defaultStore.listEntries(context)
 
         fun getSecret(context: Context, alias: String): String? = defaultStore.getSecret(context, alias)
+
+        /** 精确读取：区分缺失与无法解密。 */
+        fun lookupSecret(
+            context: Context,
+            alias: String,
+            indexKnown: Boolean = false,
+        ): SecretLookupStatus = defaultStore.lookupSecret(context, alias, indexKnown)
 
         fun putSecret(context: Context, alias: String, value: String, note: String = "") =
             defaultStore.putSecret(context, alias, value, note)
@@ -302,6 +394,16 @@ internal class SecretVaultRepository(
         fun redactValues(text: String, secretValues: Collection<String>): String =
             defaultStore.redactValues(text, secretValues)
 
+        /**
+         * 当前设备是否已降级到进程内随机密钥（系统安全密钥库不可用）。
+         *
+         * 第一次调用会触发一次 Keystore 自检（加解密探针），结果被缓存；失败时自动回落到
+         * [JvmSecretVaultCipher]，此时密钥仅在本次运行有效，重启后旧密文不可解。
+         */
+        fun isUsingVolatileFallback(): Boolean = defaultStore.isUsingVolatileFallback()
+
+        fun isUsingVolatileFallback(context: Context): Boolean = isUsingVolatileFallback()
+
         /** 单测注入纯接口实现，避免 Robolectric 下依赖真实 AndroidKeyStore。 */
         @VisibleForTesting
         internal fun createStoreForTests(
@@ -313,7 +415,18 @@ internal class SecretVaultRepository(
     }
 }
 
-private const val DEFAULT_KEY_ALIAS = "eta_user_secret_vault_v1"
+/**
+ * 判断密码器是否已降级到进程内随机密钥。
+ *
+ * [DefaultSecretVaultCipher] 的判定会触发一次 Keystore 自检探针（结果被缓存）；
+ * 直接注入 [JvmSecretVaultCipher] 的测试实例同样视为降级。其他自定义实现一律视为安全。
+ */
+private fun resolvesVolatileFallback(cipher: SecretVaultCipher): Boolean = when (cipher) {
+    is DefaultSecretVaultCipher -> cipher.isUsingVolatileFallback
+    is JvmSecretVaultCipher -> true
+    else -> false
+}
+
 private const val REDACTION = "***"
 private const val MIN_REDACT_LENGTH = 4
 
