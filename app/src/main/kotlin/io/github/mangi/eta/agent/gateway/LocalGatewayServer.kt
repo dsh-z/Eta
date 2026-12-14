@@ -86,6 +86,10 @@ internal class LocalGatewayServer(
     private val allNodesProvider: (() -> List<GatewayUpstreamNode>)? = null,
     /** usage 提取成功后回调：模型名、prompt tokens、completion tokens。 */
     private val onUsageRecorded: ((model: String, promptTokens: Int, completionTokens: Int) -> Unit)? = null,
+    /** Web 管理后台静态外壳 HTML 提供器；返回 null 时外壳页面路由回 404。 */
+    private val webConsoleHtmlProvider: (() -> String?)? = null,
+    /** Web 管理后台 REST API 业务委托；为 null 时 `/v1/gateway/admin/` 前缀接口统一回 404。 */
+    private val adminHandler: LocalGatewayAdminHandler? = null,
 ) : AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -176,6 +180,48 @@ internal class LocalGatewayServer(
                 val path = request.path
                 val geminiRoute = if (request.method == "POST") parseGeminiModelRoute(path) else null
                 when {
+                    request.method == "GET" && path in WEB_CONSOLE_PATHS -> {
+                        val html = webConsoleHtmlProvider?.invoke()
+                        if (html != null) {
+                            writeSimpleResponse(
+                                output,
+                                200,
+                                html,
+                                parsed.keepAlive,
+                                contentType = "text/html; charset=utf-8",
+                            )
+                        } else {
+                            writeSimpleResponse(output, 404, errorJson("not found"), parsed.keepAlive)
+                        }
+                    }
+                    request.method == "GET" && path == "/v1/gateway/admin/overview" ->
+                        respondAdmin(output, parsed.keepAlive) { it.overviewJson() }
+                    request.method == "GET" && path == "/v1/gateway/admin/config" ->
+                        respondAdmin(output, parsed.keepAlive) { it.configJson() }
+                    request.method == "POST" && path == "/v1/gateway/admin/config" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.updateConfig(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "GET" && path == "/v1/gateway/admin/config/export" ->
+                        respondAdmin(output, parsed.keepAlive) { it.exportConfigJson() }
+                    request.method == "POST" && path == "/v1/gateway/admin/config/import" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.importConfig(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "GET" && path == "/v1/gateway/admin/logs" ->
+                        respondAdmin(output, parsed.keepAlive) { it.logsJson() }
+                    request.method == "DELETE" && path == "/v1/gateway/admin/logs" ->
+                        respondAdmin(output, parsed.keepAlive) {
+                            it.clearLogs()
+                            OK_JSON
+                        }
+                    request.method == "GET" && path == "/v1/gateway/admin/usage" ->
+                        respondAdmin(output, parsed.keepAlive) { it.usageJson() }
+                    request.method == "DELETE" && path == "/v1/gateway/admin/usage" ->
+                        respondAdmin(output, parsed.keepAlive) {
+                            it.clearUsage()
+                            OK_JSON
+                        }
                     request.method == "GET" && path == "/health" -> {
                         val body = if (isHealthProbeRequest(request)) {
                             probeResultsJson(probeNodes())
@@ -213,10 +259,13 @@ internal class LocalGatewayServer(
     private fun healthBody(): String = """{"ok":true,"gateway":"eta-local-gateway"}"""
 
     /**
-     * 入站鉴权：未配置 Key 时全部放行；配置后仅豁免无探活参数的 `GET /health`。
+     * 入站鉴权：未配置 Key 时全部放行；配置后豁免无探活参数的 `GET /health` 与
+     * 静态 Web 管理后台外壳页面（`/`、`/index.html`、`/admin`、`/ui`，HTML 不含任何配置与密钥）。
+     * 所有 `/v1/gateway/admin/` 前缀接口均严格鉴权（fail-closed）。
      * 支持 `Authorization: Bearer <key>`、`x-api-key`、`x-goog-api-key` 三种携带方式。
      */
     private fun isInboundAuthorized(request: HttpRequest): Boolean {
+        if (request.method == "GET" && request.path in WEB_CONSOLE_PATHS) return true
         val provider = inboundApiKeyProvider ?: return true
         val expected = try {
             provider().trim()
@@ -1648,11 +1697,72 @@ internal class LocalGatewayServer(
         }
     }
 
-    private fun writeSimpleResponse(output: OutputStream, status: Int, body: String, keepAlive: Boolean = true) {
+    private fun respondAdmin(
+        output: OutputStream,
+        keepAlive: Boolean,
+        block: (LocalGatewayAdminHandler) -> String,
+    ) {
+        val handler = adminHandler
+        if (handler == null) {
+            writeSimpleResponse(output, 404, errorJson("not found"), keepAlive)
+            return
+        }
+        runCatching { block(handler) }.fold(
+            onSuccess = { body -> writeSimpleResponse(output, 200, body, keepAlive) },
+            onFailure = { failure ->
+                writeSimpleResponse(
+                    output,
+                    500,
+                    errorJson(failure.message?.takeIf { it.isNotBlank() } ?: "admin handler error"),
+                    keepAlive,
+                )
+            },
+        )
+    }
+
+    private fun respondAdminMutation(
+        output: OutputStream,
+        keepAlive: Boolean,
+        block: (LocalGatewayAdminHandler) -> Result<String>,
+    ) {
+        val handler = adminHandler
+        if (handler == null) {
+            writeSimpleResponse(output, 404, errorJson("not found"), keepAlive)
+            return
+        }
+        val outcome = runCatching { block(handler) }.getOrElse { failure ->
+            writeSimpleResponse(
+                output,
+                400,
+                errorJson(failure.message?.takeIf { it.isNotBlank() } ?: "invalid request"),
+                keepAlive,
+            )
+            return
+        }
+        outcome.fold(
+            onSuccess = { body -> writeSimpleResponse(output, 200, body, keepAlive) },
+            onFailure = { failure ->
+                writeSimpleResponse(
+                    output,
+                    400,
+                    errorJson(failure.message?.takeIf { it.isNotBlank() } ?: "invalid request"),
+                    keepAlive,
+                )
+            },
+        )
+    }
+
+    private fun writeSimpleResponse(
+        output: OutputStream,
+        status: Int,
+        body: String,
+        keepAlive: Boolean = true,
+        contentType: String = "application/json; charset=utf-8",
+    ) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val head = StringBuilder()
             .append("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n")
-            .append("Content-Type: application/json; charset=utf-8\r\n")
+            .append("Content-Type: ").append(contentType).append("\r\n")
             .append("Content-Length: ").append(bytes.size).append("\r\n")
             .append("Cache-Control: no-store\r\n")
             .append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n\r\n")
@@ -1797,6 +1907,8 @@ internal class LocalGatewayServer(
         const val MAX_AUDIT_SNIPPET_CHARS = 1024
         const val MAX_AUDIT_CAPTURE_CHARS = 16 * 1024
         const val AUDIT_MASK = "***"
+        const val OK_JSON = """{"ok":true}"""
+        val WEB_CONSOLE_PATHS = setOf("/", "/index.html", "/admin", "/ui")
         const val DEFAULT_VIRTUAL_MODEL = "magpie-auto"
         const val PROTOCOL_OPENAI = "openai"
         const val PROTOCOL_ANTHROPIC = "anthropic"

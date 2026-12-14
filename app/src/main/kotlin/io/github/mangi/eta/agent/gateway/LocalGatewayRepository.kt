@@ -208,7 +208,7 @@ internal object LocalGatewayRepository {
     )
 
     /** 该节点的 `apiKey` 是真密钥（需要脱敏），而不是 providerId / WorkBuddy 渠道标识。 */
-    private fun isStaticApiKeyNode(node: GatewayUpstreamNode): Boolean {
+    internal fun isStaticApiKeyNode(node: GatewayUpstreamNode): Boolean {
         val mode = node.authMode.trim().lowercase()
         if (mode in OAUTH_AUTH_MODES) return false
         return !node.protocol.trim().equals(PROTOCOL_WORKBUDDY, ignoreCase = true)

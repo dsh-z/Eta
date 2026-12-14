@@ -28,6 +28,11 @@ internal object LocalGatewayHost {
     private const val DEFAULT_PORT = 3425
     private const val LOOPBACK_HOST = "127.0.0.1"
     private const val LAN_BIND_ADDRESS = "0.0.0.0"
+    private const val WEB_CONSOLE_ASSET = "gateway/index.html"
+
+    /** Web 管理后台静态外壳 HTML 的进程内缓存；资产缺失时保持 null。 */
+    @Volatile
+    private var webConsoleHtmlCache: String? = null
 
     /** 当前持有监听的服务器；`null` 表示未运行。所有访问都在对象锁内。 */
     private var server: LocalGatewayServer? = null
@@ -239,6 +244,11 @@ internal object LocalGatewayHost {
             onUsageRecorded = { model, promptTokens, completionTokens ->
                 recordUsage(configContext, model, promptTokens, completionTokens)
             },
+            webConsoleHtmlProvider = { loadWebConsoleHtml(configContext) },
+            adminHandler = DefaultLocalGatewayAdminHandler(
+                appContext = configContext,
+                rateLimiter = rateLimiter,
+            ),
         )
 
         val actualPort = try {
@@ -321,6 +331,19 @@ internal object LocalGatewayHost {
         LocalGatewayRepository.currentConfig().groups
             .flatMap { it.nodes }
             .distinctBy { it.id }
+
+    /** 读取并缓存 Web 管理后台外壳 HTML；资产不存在时返回 null（由服务端回 404）。 */
+    private fun loadWebConsoleHtml(context: Context): String? {
+        webConsoleHtmlCache?.let { return it }
+        val app = context.applicationContext ?: context
+        val html = runCatching {
+            app.assets.open(WEB_CONSOLE_ASSET).use { input ->
+                input.readBytes().toString(Charsets.UTF_8)
+            }
+        }.getOrNull() ?: return null
+        webConsoleHtmlCache = html
+        return html
+    }
 
     private fun recordUsage(
         context: Context,

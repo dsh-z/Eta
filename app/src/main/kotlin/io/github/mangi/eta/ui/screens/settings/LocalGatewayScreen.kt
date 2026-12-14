@@ -298,6 +298,23 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             Toast.makeText(context, "已复制 ${status.baseUrl}", Toast.LENGTH_SHORT).show()
         }
     }
+    val openWebConsole: () -> Unit = {
+        if (!status.running || status.port <= 0) {
+            Toast.makeText(context, "请先启动网关", Toast.LENGTH_SHORT).show()
+        } else {
+            val url = "http://127.0.0.1:${status.port}/"
+            val launched = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.isSuccess
+            if (!launched) {
+                Toast.makeText(context, "未找到可用浏览器", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     val saveAutoStart: (Boolean) -> Unit = { checked ->
         val current = latestConfig()
         LocalGatewayRepository.saveConfig(context, current.copy(autoStart = checked))
@@ -635,6 +652,7 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                 onStop = stopGateway,
                 onRestart = restartGateway,
                 onCopyBaseUrl = copyBaseUrl,
+                onOpenWebConsole = openWebConsole,
                 onAutoStartChange = saveAutoStart,
                 onSyncToChatModels = syncToChatModels,
             )
@@ -1075,6 +1093,7 @@ private fun GatewayStatusCard(
     onStop: () -> Unit,
     onRestart: () -> Unit,
     onCopyBaseUrl: () -> Unit,
+    onOpenWebConsole: () -> Unit,
     onAutoStartChange: (Boolean) -> Unit,
     onSyncToChatModels: () -> Unit,
 ) {
@@ -1123,6 +1142,12 @@ private fun GatewayStatusCard(
                 text = "复制地址",
                 color = MiuixTheme.colorScheme.primary,
                 onClick = onCopyBaseUrl,
+            )
+            Spacer(Modifier.width(6.dp))
+            DshTagBadge(
+                text = "打开后台",
+                color = DshPalette.blue(),
+                onClick = onOpenWebConsole,
             )
         }
         Spacer(Modifier.height(9.dp))
