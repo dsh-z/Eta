@@ -13,6 +13,7 @@ import io.github.mangi.eta.agent.imagegen.GeneratedImageRecord
 import io.github.mangi.eta.agent.imagegen.GeneratedImageStore
 import io.github.mangi.eta.agent.imagegen.ImageGenClient
 import io.github.mangi.eta.agent.imagegen.ImageGenException
+import io.github.mangi.eta.agent.imagegen.ImageGenPreflight
 import io.github.mangi.eta.agent.imagegen.ImageGenRequest
 import io.github.mangi.eta.agent.runtime.AgentRunCancelledException
 import io.github.mangi.eta.agent.runtime.AgentRunController
@@ -100,14 +101,14 @@ internal class ImageGenSettingsStore(
 
     fun edit(next: ImageGenSettings) {
         settings = next
+        // 字段编辑仅刷新界面上的实时字段校验（由 settings.custom.validate() 派生），
+        // 保留上一次操作错误提示，避免用户照着报错修改字段时提示被直接抹除。
         statusMessage = null
-        errorMessage = null
     }
 
     fun editCredentials(next: ImageGenCredentials) {
         credentials = next
         statusMessage = null
-        errorMessage = null
     }
 
     fun cancelActiveTest() {
@@ -187,6 +188,12 @@ internal class ImageGenSettingsStore(
                         errorMessage = err
                         return@launch
                     }
+                    if (resolved.backend == ImageGenBackend.CUSTOM) {
+                        ImageGenPreflight.configIssue(resolved)?.let { err ->
+                            errorMessage = err
+                            return@launch
+                        }
+                    }
                 }
                 ImageGenSettingsRepository.saveCredentials(context, draftCredentials)
                 ImageGenSettingsRepository.save(normalizedSettings)
@@ -225,6 +232,12 @@ internal class ImageGenSettingsStore(
                 )
                 if (resolved.backend != ImageGenBackend.CUSTOM && resolved.apiKey.isBlank()) {
                     errorMessage = context.getString(R.string.imagegen_error_test_requires_api_key)
+                    return@launch
+                }
+                // 执行生图前先做本地配置与自定义接口模板校验，配置不合法时直接拦截，
+                // 避免发出无效请求或产生上游扣费。
+                ImageGenPreflight.configIssue(resolved)?.let { issue ->
+                    errorMessage = "$issue（本次未发起请求，不会产生费用）"
                     return@launch
                 }
                 ImageGenSettingsRepository.validateEndpointUrl(
@@ -266,11 +279,19 @@ internal class ImageGenSettingsStore(
             } catch (_: CancellationException) {
                 controller.cancel()
             } catch (e: ImageGenException) {
-                errorMessage = e.message
+                errorMessage = e.message.trim().ifEmpty {
+                    context.getString(R.string.imagegen_error_test_failed, e.code)
+                }
             } catch (throwable: Throwable) {
+                val detail = if (draftSettings.backend == ImageGenBackend.CUSTOM) {
+                    "自定义接口调用异常（${throwable.javaClass.simpleName}），" +
+                        "请检查接口地址、鉴权 Header、请求体模板与响应图片字段路径"
+                } else {
+                    throwable.javaClass.simpleName
+                }
                 errorMessage = context.getString(
                     R.string.imagegen_error_test_failed,
-                    throwable.javaClass.simpleName,
+                    detail,
                 )
             } finally {
                 if (activeTestController === controller) {

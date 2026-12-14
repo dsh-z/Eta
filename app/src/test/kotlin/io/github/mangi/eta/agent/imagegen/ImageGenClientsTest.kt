@@ -4,6 +4,8 @@ import io.github.mangi.eta.agent.model.AgentConversationCodec
 import io.github.mangi.eta.agent.model.AgentMessage
 import io.github.mangi.eta.agent.model.provider.AgentModelClient
 import io.github.mangi.eta.data.model.CustomHeader
+import io.github.mangi.eta.data.model.CustomImageConfig
+import io.github.mangi.eta.data.model.CustomImagePresets
 import io.github.mangi.eta.data.model.GeminiEndpointMode
 import io.github.mangi.eta.data.model.ImageGenAspectRatio
 import io.github.mangi.eta.data.model.ImageGenBackend
@@ -512,5 +514,235 @@ class ImageGenClientsTest {
         assertEquals("generate_image", fn.getString("name"))
         val req = fn.getJSONObject("parameters").getJSONArray("required")
         assertEquals("prompt", req.getString(0))
+    }
+
+    @Test
+    fun customConfigValidationCoversEndpointTemplateAuthAndResponsePath() {
+        val valid = CustomImageConfig(
+            endpointUrl = "https://example.com/v1/images/generations",
+            model = "my-image-model",
+            authHeaderName = "Authorization",
+            authValuePrefix = "Bearer ",
+            requestBodyTemplate = CustomImageConfig.DEFAULT_REQUEST_TEMPLATE,
+            responseImagePath = CustomImageConfig.OPENAI_RESPONSE_PATH,
+        )
+        assertTrue(valid.validate().isEmpty())
+        assertNull(valid.validationMessage())
+
+        // 缺少地址与响应路径时返回可执行的修复提示
+        val empty = CustomImageConfig()
+        assertTrue(empty.validate().any { it.contains("接口地址不能为空") })
+        assertTrue(empty.validate().any { it.contains("响应图片字段路径不能为空") })
+
+        // 协议头必须是 http:// 或 https://，且必须有主机名
+        assertTrue(
+            valid.copy(endpointUrl = "ftp://example.com/v1/images").validate()
+                .any { it.contains("http:// 或 https://") },
+        )
+        assertTrue(
+            valid.copy(endpointUrl = "example.com/v1/images").validate()
+                .any { it.contains("http:// 或 https://") },
+        )
+        assertTrue(
+            valid.copy(endpointUrl = "https:/v1/images").validate()
+                .any { it.contains("主机名") },
+        )
+
+        // 模板：非法 JSON、字符串变量未放在引号内、缺少模型名、未知占位符
+        assertTrue(
+            valid.copy(requestBodyTemplate = "{\"prompt\":\"{{prompt}}\"").validate()
+                .any { it.contains("不是合法 JSON") },
+        )
+        assertTrue(
+            valid.copy(requestBodyTemplate = "{\"prompt\":{{prompt}}}").validate()
+                .any { it.contains("引号内") },
+        )
+        assertTrue(
+            valid.copy(model = "").validate().any { it.contains("模型名") },
+        )
+        assertTrue(
+            valid.copy(requestBodyTemplate = "{\"prompt\":\"{{prompt}}\",\"seed\":\"{{seed}}\"}").validate()
+                .any { it.contains("不支持的占位符") },
+        )
+        // 合法 JSON 但未引用 {{prompt}}：不阻断，仅提示
+        val noPrompt = valid.copy(requestBodyTemplate = "{\"prompt\":\"fixed\",\"size\":\"{{size}}\"}")
+        assertTrue(noPrompt.validate().isEmpty())
+        assertTrue(noPrompt.hints().any { it.contains("{{prompt}}") })
+        // 留空模板回落默认模板：有模型名时通过
+        assertTrue(valid.copy(requestBodyTemplate = "").validate().isEmpty())
+
+        // 鉴权与响应路径校验
+        assertTrue(valid.copy(authHeaderName = "Bad Header").validate().any { it.contains("鉴权 Header") })
+        assertTrue(valid.copy(authValuePrefix = "Bearer\n").validate().any { it.contains("换行") })
+        assertTrue(valid.copy(responseImagePath = "data..url").validate().any { it.contains("格式无效") })
+        assertTrue(valid.copy(responseImagePath = "data[0].b64_json").validate().isEmpty())
+        assertTrue(valid.copy(responseImagePath = "\$.data[0].url").validate().isEmpty())
+    }
+
+    @Test
+    fun customResponseParsingHonorsConfiguredPathAndExplainsFailures() {
+        val downloadClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "image/png")
+                    .body(samplePngBytes.toResponseBody())
+                    .build()
+            }
+            .build()
+        val dataUrl = "data:image/png;base64,$samplePngBase64"
+
+        // data[0].b64_json 直接解码 data URL
+        val b64Resp = """{"data":[{"b64_json":"$dataUrl"}]}"""
+        val b64Parsed = ImageGenClient.parseCustomImageResponse(b64Resp, "data[0].b64_json", null, downloadClient)
+        assertEquals(1, b64Parsed.size)
+        assertEquals("image/png", b64Parsed[0].mimeType)
+        assertEquals(samplePngBytes.toList(), b64Parsed[0].bytes.toList())
+
+        // 下载 URL 走 httpClient，且支持 $. 前缀
+        val urlResp = """{"result":{"images":[{"url":"https://cdn.example.com/out.png"}]}}"""
+        val urlParsed = ImageGenClient.parseCustomImageResponse(urlResp, "\$.result.images[0].url", null, downloadClient)
+        assertEquals(1, urlParsed.size)
+        assertEquals("image/png", urlParsed[0].mimeType)
+
+        // 指定路径缺失 / 指向对象 / 指向非图片文本 → 明确中文错误，不再静默回落
+        val missingErr = runCatching {
+            ImageGenClient.parseCustomImageResponse(urlResp, "data[0].url", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertNotNull(missingErr)
+        val pathNotFoundError = missingErr!!
+        assertEquals("IMAGE_GEN_RESPONSE_PATH_NOT_FOUND", pathNotFoundError.code)
+        assertTrue(pathNotFoundError.message.contains("data[0].url"))
+
+        val objectErr = runCatching {
+            ImageGenClient.parseCustomImageResponse(urlResp, "result.images[0]", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertEquals("IMAGE_GEN_RESPONSE_PATH_INVALID", objectErr?.code)
+
+        val textResp = """{"result":{"status":"ok"}}"""
+        val decodeErr = runCatching {
+            ImageGenClient.parseCustomImageResponse(textResp, "result.status", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertNotNull(decodeErr)
+        val decodeFailure = decodeErr!!
+        assertEquals("IMAGE_GEN_RESPONSE_DECODE_FAILED", decodeFailure.code)
+        assertTrue(decodeFailure.message.contains("result.status"))
+
+        val nonJsonErr = runCatching {
+            ImageGenClient.parseCustomImageResponse("{not json", "data[0].url", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertEquals("IMAGE_GEN_INVALID_JSON_RESPONSE", nonJsonErr?.code)
+
+        val badPathErr = runCatching {
+            ImageGenClient.parseCustomImageResponse(b64Resp, "data..url", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertEquals("IMAGE_GEN_RESPONSE_PATH_INVALID", badPathErr?.code)
+
+        // 留空路径的历史配置仍按常见字段自动探测，失败时提示填写响应路径
+        val autoParsed = ImageGenClient.parseCustomImageResponse(b64Resp, "", null, downloadClient)
+        assertEquals(1, autoParsed.size)
+        val autoMissingErr = runCatching {
+            ImageGenClient.parseCustomImageResponse("""{"foo":1}""", "", null, downloadClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertNotNull(autoMissingErr)
+        val autoPathError = autoMissingErr!!
+        assertEquals("IMAGE_GEN_RESPONSE_PATH_NOT_FOUND", autoPathError.code)
+        assertTrue(autoPathError.message.contains("响应图片字段路径"))
+    }
+
+    @Test
+    fun customConfigPreflightAndHttpErrorsGiveActionableChineseGuidance() {
+        val base = ImageGenRuntimeConfig(
+            enabled = true,
+            backend = ImageGenBackend.CUSTOM,
+            model = "custom-model",
+            baseUrl = "https://example.com/v1/images/generations",
+            apiKey = "",
+            customAuthHeaderName = "Authorization",
+            customAuthValuePrefix = "Bearer ",
+        )
+        // 默认响应路径为空 → 直接拦截并说明如何修复
+        val missingPathIssue = ImageGenPreflight.configIssue(base)
+        assertNotNull(missingPathIssue)
+        val preflightIssue = missingPathIssue!!
+        assertTrue(preflightIssue.contains("自定义接口配置未通过本地校验"))
+        assertTrue(preflightIssue.contains("响应图片字段路径"))
+
+        val ready = base.copy(customResponseImagePath = "data[0].url")
+        assertNull(ImageGenPreflight.configIssue(ready))
+
+        // 模板引用 {{model}} 但模型名为空 → 明确提示
+        val noModelIssue = ImageGenPreflight.configIssue(ready.copy(model = ""))
+        assertNotNull(noModelIssue)
+        assertTrue(noModelIssue!!.contains("模型名"))
+
+        // HTTP 错误附带自定义接口修复指引且不泄露响应正文
+        val errorClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(404)
+                    .message("Not Found")
+                    .header("Content-Type", "application/json")
+                    .body("""{"error":{"message":"Bearer sk-secret1234567890 not found"}}""".toResponseBody())
+                    .build()
+            }
+            .build()
+        val httpErr = runCatching {
+            ImageGenClient.generate(ready, ImageGenRequest(prompt = "cat"), httpClient = errorClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertNotNull(httpErr)
+        val httpFailure = httpErr!!
+        assertEquals("HTTP_404", httpFailure.code)
+        assertTrue(httpFailure.message.contains("自定义生图接口"))
+        assertTrue(httpFailure.message.contains("请检查自定义接口地址"))
+        assertFalse(httpFailure.message.contains("sk-secret1234567890"))
+
+        // generate() 会先做本地预检，配置不合法时不发起任何请求
+        var requestCount = 0
+        val countingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                requestCount++
+                chain.proceed(chain.request())
+            }
+            .build()
+        val blocked = runCatching {
+            ImageGenClient.generate(base, ImageGenRequest(prompt = "cat"), httpClient = countingClient)
+        }.exceptionOrNull() as? ImageGenException
+        assertEquals("IMAGE_GEN_INVALID_CUSTOM_CONFIG", blocked?.code)
+        assertEquals(0, requestCount)
+    }
+
+    @Test
+    fun customPresetsFillTemplatesWithoutOverwritingEndpointAndPassValidation() {
+        val openAi = CustomImagePresets.OPENAI_COMPATIBLE.applyTo(CustomImageConfig())
+        assertEquals("https://api.openai.com/v1/images/generations", openAi.endpointUrl)
+        assertEquals(CustomImageConfig.DEFAULT_REQUEST_TEMPLATE, openAi.requestBodyTemplate)
+        assertEquals(CustomImageConfig.OPENAI_RESPONSE_PATH, openAi.responseImagePath)
+        assertEquals(CustomImagePresets.OPENAI_COMPATIBLE, CustomImagePresets.match(openAi))
+        assertTrue(openAi.copy(model = "gpt-image-1").validate().isEmpty())
+
+        // 已填地址与模型名不被预设覆盖
+        val existing = CustomImageConfig(
+            endpointUrl = "https://relay.example.com/v1/images/generations",
+            model = "relay-model",
+        )
+        val generic = CustomImagePresets.GENERIC_JSON.applyTo(existing)
+        assertEquals(existing.endpointUrl, generic.endpointUrl)
+        assertEquals("relay-model", generic.model)
+        assertEquals(CustomImageConfig.GENERIC_JSON_REQUEST_TEMPLATE, generic.requestBodyTemplate)
+        assertEquals(CustomImageConfig.OPENAI_B64_RESPONSE_PATH, generic.responseImagePath)
+        assertTrue(generic.validate().isEmpty())
+        assertEquals(CustomImagePresets.GENERIC_JSON, CustomImagePresets.match(generic))
+
+        val sd = CustomImagePresets.SD_WEBUI.applyTo(existing)
+        assertEquals(CustomImageConfig.SD_WEBUI_RESPONSE_PATH, sd.responseImagePath)
+        assertEquals("", sd.authHeaderName)
+        assertTrue(sd.validate().isEmpty())
+        assertEquals(CustomImagePresets.SD_WEBUI, CustomImagePresets.match(sd))
     }
 }

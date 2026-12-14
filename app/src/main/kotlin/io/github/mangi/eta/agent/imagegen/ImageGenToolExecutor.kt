@@ -50,6 +50,23 @@ internal class ImageGenToolExecutor(
         if (config.apiKey.isBlank() && config.backend != ImageGenBackend.CUSTOM) {
             return failure("IMAGE_GEN_MISSING_API_KEY", "AI 生图尚未配置 API Key，请前往「设置 → AI 生图」填写或关联已有服务商")
         }
+        // 本地配置预检：自定义接口模板/响应路径等不合法时直接拦截并给出修复指引，避免无效请求与扣费。
+        ImageGenPreflight.configIssue(config)?.let { issue ->
+            return failure(
+                code = "IMAGE_GEN_CONFIG_INVALID",
+                message = issue,
+                payload = GeneratedImageActivityPayload(
+                    prompt = prompt.take(600),
+                    aspectRatio = requestedRatio.wireValue,
+                    resolution = config.effectiveDefaultResolution.wireValue,
+                    model = config.model,
+                    backend = config.backend.wireValue,
+                    requestedCount = requestedCount,
+                    referenceCount = args.optJSONArray("reference_images")?.length() ?: 0,
+                    errorMessage = issue,
+                ),
+            )
+        }
 
         val capability = config.capability
         val rawResolution = args.optString("resolution").trim()
@@ -149,9 +166,12 @@ internal class ImageGenToolExecutor(
             )
         } catch (error: ImageGenException) {
             AndroidAgentLogger.warn("generate_image failed: code=${error.code}, http=${error.httpCode}")
+            val message = error.message.trim().ifEmpty {
+                "生图失败（${error.code}），请检查 AI 生图配置后重试"
+            }
             failure(
                 code = error.code,
-                message = error.message,
+                message = message,
                 payload = GeneratedImageActivityPayload(
                     prompt = prompt.take(600),
                     aspectRatio = aspectRatio.wireValue,
@@ -160,13 +180,17 @@ internal class ImageGenToolExecutor(
                     backend = config.backend.wireValue,
                     requestedCount = requestedCount,
                     referenceCount = refList.size,
-                    errorMessage = error.message,
+                    errorMessage = message,
                 ),
             )
         } catch (throwable: Exception) {
             runController.throwIfCancelled()
             AndroidAgentLogger.warn("generate_image unexpected error: type=${throwable.safeLogType()}")
-            val msg = "生图执行失败（${throwable.javaClass.simpleName}）"
+            val msg = if (config.backend == ImageGenBackend.CUSTOM) {
+                "自定义生图接口调用失败，请检查接口地址、鉴权 Header、请求体模板与响应图片字段路径后重试"
+            } else {
+                "生图执行失败（${throwable.javaClass.simpleName}），请稍后重试或检查 AI 生图配置"
+            }
             failure(
                 code = "IMAGE_GEN_ERROR",
                 message = msg,

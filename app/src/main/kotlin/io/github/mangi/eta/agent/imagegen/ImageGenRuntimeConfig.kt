@@ -215,6 +215,50 @@ internal data class ImageGenRuntimeConfig(
 }
 
 /**
+ * 生图请求前的本地配置预检：不发起任何网络请求，
+ * 配置不合法时返回可直接展示给用户的中文修复指引（避免无效请求或上游扣费）。
+ */
+internal object ImageGenPreflight {
+    /** 将运行时配置投影为自定义接口配置，复用 [CustomImageConfig.validate] 的本地校验。 */
+    fun customConfig(config: ImageGenRuntimeConfig): CustomImageConfig = CustomImageConfig(
+        endpointUrl = config.baseUrl,
+        model = config.model,
+        authHeaderName = config.customAuthHeaderName,
+        authValuePrefix = config.customAuthValuePrefix,
+        requestBodyTemplate = config.effectiveCustomRequestBodyTemplate,
+        responseImagePath = config.customResponseImagePath,
+    )
+
+    fun configIssue(config: ImageGenRuntimeConfig): String? {
+        if (config.backend == ImageGenBackend.CUSTOM) {
+            val issues = customConfig(config).validate()
+            if (issues.isNotEmpty()) {
+                return "自定义接口配置未通过本地校验：" +
+                    issues.joinToString("；") +
+                    "。请按提示修正后重试。"
+            }
+            return null
+        }
+        if (config.apiKey.isBlank()) {
+            return AppStrings.get(
+                R.string.imagegen_error_missing_api_key,
+                "未配置 AI 生图 API Key，请前往「设置 → AI 生图」填写或关联已有服务商",
+            )
+        }
+        if (config.model.isBlank()) {
+            return AppStrings.get(
+                R.string.imagegen_error_missing_model,
+                "未配置生图模型 ID，请前往「设置 → AI 生图」检查模型设置",
+            )
+        }
+        if (config.baseUrl.isBlank()) {
+            return AppStrings.get(R.string.imagegen_error_url_empty, "接口地址不能为空")
+        }
+        return null
+    }
+}
+
+/**
  * 各生图渠道的尺寸与比例映射规则（依据 2026 官方接口规范）。
  */
 internal object ImageGenSizeMapper {

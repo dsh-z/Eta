@@ -3,6 +3,7 @@ package io.github.mangi.eta.data.model
 import androidx.annotation.StringRes
 import io.github.mangi.eta.R
 import io.github.mangi.eta.core.AppStrings
+import java.net.URI
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -345,13 +346,280 @@ internal data class CustomImageConfig(
     /** 如 `data[0].url`、`data[0].b64_json`、`images[0]`；留空时自动兜底常见字段。 */
     val responseImagePath: String = "",
 ) {
+    /**
+     * 纯 Kotlin 本地配置校验（不访问网络、不依赖 Android Context）：
+     * 返回所有需要用户修复的阻断性中文提示，空列表表示配置可安全发起请求。
+     */
+    fun validate(): List<String> = buildList {
+        validateEndpointUrl()?.let { add(it) }
+        validateAuthConfig()?.let { add(it) }
+        validateRequestBodyTemplate()?.let { add(it) }
+        validateResponseImagePath()?.let { add(it) }
+    }
+
+    /** 非阻断的配置建议：用于界面提醒可能的隐患，不拦截试画。 */
+    fun hints(): List<String> = buildList {
+        val template = requestBodyTemplate.trim()
+        if (template.isEmpty()) {
+            add("请求体模板为空，将自动使用默认模板：$DEFAULT_REQUEST_TEMPLATE")
+        } else if (!template.contains(PROMPT_PLACEHOLDER)) {
+            add("请求体模板未包含 {{prompt}} 占位符，提示词不会被发送；如接口支持提示词请补充该占位符")
+        }
+        if (authHeaderName.isBlank()) {
+            add("鉴权 Header 名为空，将不携带 API Key（适用于本地 SD / ComfyUI 等无需鉴权的接口）")
+        }
+    }
+
+    /** 第一条阻断性校验提示；null 表示本地校验通过。 */
+    fun validationMessage(): String? = validate().firstOrNull()
+
+    private fun validateEndpointUrl(): String? {
+        val raw = endpointUrl.trim()
+        if (raw.isEmpty()) {
+            return "接口地址不能为空，请填写完整的图片生成接口 URL（例如 https://example.com/v1/images/generations）"
+        }
+        if (raw.any { it.isWhitespace() }) {
+            return "接口地址不能包含空格或换行，请检查地址是否被截断或误粘贴"
+        }
+        val uri = runCatching { URI(raw) }.getOrNull()
+            ?: return "接口地址格式无效，请填写完整的 http(s) URL（例如 https://example.com/v1/images/generations）"
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return "接口地址必须以 http:// 或 https:// 开头（当前为「${raw.take(48)}」）"
+        }
+        val host = uri.host?.takeIf { it.isNotBlank() }
+            ?: uri.authority?.substringBefore(':')?.takeIf { it.isNotBlank() }
+        if (host.isNullOrBlank()) {
+            return "接口地址缺少有效主机名，请检查是否填写了完整的域名与端口（例如 https://example.com/v1/images/generations）"
+        }
+        return null
+    }
+
+    private fun validateAuthConfig(): String? {
+        val header = authHeaderName.trim()
+        if (header.isNotEmpty() && !AUTH_HEADER_NAME_REGEX.matches(header)) {
+            return "鉴权 Header 名「${header.take(32)}」无效：仅支持字母、数字与连字符（例如 Authorization），留空表示不注入鉴权头"
+        }
+        if (authValuePrefix.contains('\n') || authValuePrefix.contains('\r')) {
+            return "鉴权值前缀包含换行符，已拒绝使用；请删除换行后重试"
+        }
+        return null
+    }
+
+    private fun validateRequestBodyTemplate(): String? {
+        val template = requestBodyTemplate.trim()
+        if (template.isEmpty()) {
+            return if (model.isBlank()) {
+                "模型名为空：默认请求体模板包含 {{model}} 占位符，请填写模型名或改用不引用 {{model}} 的模板"
+            } else {
+                null
+            }
+        }
+        val placeholders = scanPlaceholders(template)
+        val unknown = placeholders
+            .map { it.first }
+            .filterNot { name -> name in SUPPORTED_PLACEHOLDERS }
+            .distinct()
+        if (unknown.isNotEmpty()) {
+            return "请求体模板包含不支持的占位符 ${unknown.joinToString("、") { "{{$it}}" }}，支持的变量：" +
+                SUPPORTED_PLACEHOLDERS.joinToString(" ") { "{{$it}}" }
+        }
+        if (!looksLikeJsonBody(template)) {
+            return if (template.contains(PROMPT_PLACEHOLDER)) {
+                "请求体模板不是合法 JSON：请检查大括号和中括号是否配对、字符串引号是否闭合、逗号是否缺失"
+            } else {
+                "请求体模板既不是合法 JSON，也不包含 {{prompt}} 占位符：请检查引号与逗号，或点击预设模板一键填充"
+            }
+        }
+        val outsideString = placeholders
+            .filter { !it.second && it.first in STRING_PLACEHOLDERS }
+            .map { it.first }
+            .distinct()
+        if (outsideString.isNotEmpty()) {
+            return "占位符 ${outsideString.joinToString("、") { "{{$it}}" }} 必须放在 JSON 字符串引号内" +
+                "（例如 \"prompt\":\"{{prompt}}\"），否则替换后请求体会变成非法 JSON"
+        }
+        if (template.contains(MODEL_PLACEHOLDER) && model.isBlank()) {
+            return "请求体模板引用了 {{model}}，但模型名为空；请填写模型名，或改用不引用 {{model}} 的模板"
+        }
+        return null
+    }
+
+    private fun validateResponseImagePath(): String? {
+        val raw = responseImagePath.trim()
+        if (raw.isEmpty()) {
+            return "响应图片字段路径不能为空，请填写如 data[0].url / data[0].b64_json / images[0] 的提取路径（可点击预设模板一键填充）"
+        }
+        if (!isValidResponsePath(raw)) {
+            return "响应图片字段路径「${raw.take(64)}」格式无效：请使用 data[0].url、images[0] 这类点号与数组下标写法（开头的 \$. 可省略）"
+        }
+        return null
+    }
+
+    /** 扫描模板中的 `{{var}}` 占位符，并记录其是否位于 JSON 字符串内部。 */
+    private fun scanPlaceholders(template: String): List<Pair<String, Boolean>> {
+        val result = mutableListOf<Pair<String, Boolean>>()
+        var inString = false
+        var escaped = false
+        var index = 0
+        while (index < template.length) {
+            val c = template[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else if (c == '"') {
+                inString = true
+            }
+            if (c == '{' && index + 1 < template.length && template[index + 1] == '{') {
+                val end = template.indexOf("}}", index + 2)
+                if (end > index + 2) {
+                    val name = template.substring(index + 2, end).trim()
+                    if (name.isNotEmpty() && name.all { it.isLetterOrDigit() || it == '_' }) {
+                        result += name to inString
+                        index = end + 2
+                        continue
+                    }
+                }
+            }
+            index++
+        }
+        return result
+    }
+
+    /** 轻量 JSON 结构检查：不依赖 org.json，仅校验引号闭合、括号配对与顶层对象/数组形态。 */
+    private fun looksLikeJsonBody(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        if (trimmed.first() != '{' && trimmed.first() != '[') return false
+        val stack = ArrayDeque<Char>()
+        var inString = false
+        var escaped = false
+        for (c in trimmed) {
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> stack.addLast('}')
+                '[' -> stack.addLast(']')
+                '}', ']' -> if (stack.removeLastOrNull() != c) return false
+            }
+        }
+        return !inString && !escaped && stack.isEmpty()
+    }
+
     companion object {
         const val DEFAULT_REQUEST_TEMPLATE =
             """{"model":"{{model}}","prompt":"{{prompt}}","size":"{{size}}","n":1}"""
+        const val GENERIC_JSON_REQUEST_TEMPLATE =
+            """{"model":"{{model}}","prompt":"{{prompt}}","size":"{{size}}","n":{{n}},"response_format":"b64_json"}"""
         const val SD_WEBUI_REQUEST_TEMPLATE =
             """{"prompt":"{{prompt}}","width":{{width}},"height":{{height}},"steps":20,"batch_size":{{n}}}"""
         const val OPENAI_RESPONSE_PATH = "data[0].url"
+        const val OPENAI_B64_RESPONSE_PATH = "data[0].b64_json"
         const val SD_WEBUI_RESPONSE_PATH = "images[0]"
+
+        private const val PROMPT_PLACEHOLDER = "{{prompt}}"
+        private const val MODEL_PLACEHOLDER = "{{model}}"
+
+        /** 运行期替换时按 JSON 字符串注入的占位符，必须写在引号内。 */
+        private val STRING_PLACEHOLDERS = setOf("prompt", "model", "size", "aspect_ratio")
+        private val SUPPORTED_PLACEHOLDERS =
+            listOf("prompt", "model", "size", "width", "height", "aspect_ratio", "n")
+        private val AUTH_HEADER_NAME_REGEX = Regex("[A-Za-z0-9-]{1,64}")
+        private val RESPONSE_PATH_REGEX =
+            Regex("[A-Za-z0-9_-]+(\\[\\d+])*(\\.[A-Za-z0-9_-]+(\\[\\d+])*)*")
+
+        /** 统一响应路径写法：去掉首尾空白与可选 `$.` 前缀。 */
+        internal fun normalizeResponsePath(raw: String): String =
+            raw.trim().let { path ->
+                when {
+                    path == "$" -> ""
+                    path.startsWith("\$.") -> path.removePrefix("\$.")
+                    else -> path
+                }
+            }
+
+        internal fun isValidResponsePath(raw: String): Boolean {
+            val normalized = normalizeResponsePath(raw)
+            return normalized.isNotEmpty() && RESPONSE_PATH_REGEX.matches(normalized)
+        }
+    }
+}
+
+/** 自定义接口常用预设模板：一键填充模板、响应路径与鉴权头，保留用户已填的接口地址与模型名。 */
+internal data class CustomImagePreset(
+    val id: String,
+    val label: String,
+    val note: String,
+    val endpointUrl: String,
+    val requestBodyTemplate: String,
+    val responseImagePath: String,
+    val authHeaderName: String,
+    val authValuePrefix: String,
+) {
+    fun applyTo(config: CustomImageConfig): CustomImageConfig = config.copy(
+        endpointUrl = config.endpointUrl.trim().ifEmpty { endpointUrl },
+        requestBodyTemplate = requestBodyTemplate,
+        responseImagePath = responseImagePath,
+        authHeaderName = authHeaderName,
+        authValuePrefix = authValuePrefix,
+    )
+}
+
+internal object CustomImagePresets {
+    val OPENAI_COMPATIBLE: CustomImagePreset = CustomImagePreset(
+        id = "openai-compatible",
+        label = "OpenAI 兼容接口",
+        note = "适配 OpenAI 与多数兼容中转站：POST /v1/images/generations，Bearer 鉴权，" +
+            "请求体使用 {{model}}/{{prompt}}/{{size}}，响应读取 data[0].url。",
+        endpointUrl = "https://api.openai.com/v1/images/generations",
+        requestBodyTemplate = CustomImageConfig.DEFAULT_REQUEST_TEMPLATE,
+        responseImagePath = CustomImageConfig.OPENAI_RESPONSE_PATH,
+        authHeaderName = "Authorization",
+        authValuePrefix = "Bearer ",
+    )
+
+    val GENERIC_JSON: CustomImagePreset = CustomImagePreset(
+        id = "generic-json",
+        label = "通用自定义 JSON 接口",
+        note = "适配自建网关或中转服务：Bearer 鉴权，请求体带 {{n}} 张数与 b64_json 返回格式，" +
+            "响应读取 data[0].b64_json；若接口只返回图片 URL，请把响应路径改为 data[0].url。",
+        endpointUrl = "https://example.com/v1/images/generations",
+        requestBodyTemplate = CustomImageConfig.GENERIC_JSON_REQUEST_TEMPLATE,
+        responseImagePath = CustomImageConfig.OPENAI_B64_RESPONSE_PATH,
+        authHeaderName = "Authorization",
+        authValuePrefix = "Bearer ",
+    )
+
+    val SD_WEBUI: CustomImagePreset = CustomImagePreset(
+        id = "sd-webui",
+        label = "SD WebUI / ComfyUI 本地接口",
+        note = "适配本地 Stable Diffusion WebUI：POST /sdapi/v1/txt2img，无需鉴权，" +
+            "使用 width/height 像素尺寸，响应读取 images[0] 的 base64 图片。",
+        endpointUrl = "http://127.0.0.1:7860/sdapi/v1/txt2img",
+        requestBodyTemplate = CustomImageConfig.SD_WEBUI_REQUEST_TEMPLATE,
+        responseImagePath = CustomImageConfig.SD_WEBUI_RESPONSE_PATH,
+        authHeaderName = "",
+        authValuePrefix = "",
+    )
+
+    /** 界面按顺序展示的快捷填充预设（前两个为常用公网接口，第三个为本地接口）。 */
+    val all: List<CustomImagePreset> = listOf(OPENAI_COMPATIBLE, GENERIC_JSON, SD_WEBUI)
+
+    /** 根据当前配置匹配已套用的预设（模板与响应路径一致即视为命中）。 */
+    fun match(config: CustomImageConfig): CustomImagePreset? {
+        val template = config.requestBodyTemplate.trim()
+        val path = CustomImageConfig.normalizeResponsePath(config.responseImagePath)
+        return all.firstOrNull { it.requestBodyTemplate.trim() == template && it.responseImagePath == path }
     }
 }
 

@@ -9,6 +9,7 @@ import io.github.mangi.eta.agent.model.provider.ProviderUrls
 import io.github.mangi.eta.agent.runtime.AgentRunCancelledException
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.data.model.CustomImageConfig
 import io.github.mangi.eta.data.model.GeminiEndpointMode
 import io.github.mangi.eta.data.model.GeminiProviderSetting
 import io.github.mangi.eta.data.model.ImageGenAspectRatio
@@ -90,6 +91,17 @@ internal object ImageGenClient {
     private val JSON_PATH_TOKEN_REGEX = Regex("[^.\\[\\]]+|\\[\\d+]")
     private val BASE64_ONLY_REGEX = Regex("[A-Za-z0-9+/=\\s]+")
 
+    /** 自定义接口未填写响应路径时的自动探测顺序（覆盖 OpenAI、xAI、SD WebUI 常见结构）。 */
+    private val AUTO_DETECT_RESPONSE_PATHS = listOf(
+        "data[0].url",
+        "data[0].b64_json",
+        "data[0]",
+        "images[0]",
+        "images[0].url",
+        "output[0].url",
+        "url",
+    )
+
     /** 认证生图请求禁止任何重定向，防止跨源或降级转发 x-goog-api-key、自定义 Header 与 POST 正文。 */
     internal val authHttpClient: OkHttpClient by lazy {
         AgentHttpClient.client.newBuilder()
@@ -145,6 +157,11 @@ internal object ImageGenClient {
             config.apiKey.isNotBlank(),
         )?.let { err ->
             throw ImageGenException("IMAGE_GEN_INVALID_URL", err)
+        }
+        if (config.backend == ImageGenBackend.CUSTOM) {
+            ImageGenPreflight.configIssue(config)?.let { issue ->
+                throw ImageGenException("IMAGE_GEN_INVALID_CUSTOM_CONFIG", issue)
+            }
         }
         val normalizedPrompt = request.prompt.trim()
         if (normalizedPrompt.isEmpty()) {
@@ -899,20 +916,29 @@ internal object ImageGenClient {
         httpClient: OkHttpClient,
         imageDownloadClient: OkHttpClient,
     ): List<ImageGenOutputImage> {
-        val builder = Request.Builder()
-            .url(config.baseUrl.trim())
-            .applyCustomHeaders(config)
+        val builder = (try {
+            Request.Builder().url(config.baseUrl.trim())
+        } catch (_: IllegalArgumentException) {
+            throw ImageGenException(
+                "IMAGE_GEN_INVALID_URL",
+                "自定义接口地址格式无效：请填写完整的 http(s) URL（例如 https://example.com/v1/images/generations）",
+            )
+        }).applyCustomHeaders(config)
         val authHeaderName = config.customAuthHeaderName.trim()
         if (config.apiKey.isNotBlank() && authHeaderName.isNotEmpty()) {
             if (!AUTH_HEADER_NAME_REGEX.matches(authHeaderName)) {
                 throw ImageGenException(
                     "IMAGE_GEN_INVALID_AUTH_HEADER",
-                    "鉴权 Header 名称「$authHeaderName」无效，仅支持字母、数字与连字符",
+                    "鉴权 Header 名称「$authHeaderName」无效：仅支持字母、数字与连字符（例如 Authorization），" +
+                        "或留空表示不注入鉴权头",
                 )
             }
             val authValue = config.customAuthValuePrefix + config.apiKey
             if (authValue.contains('\n') || authValue.contains('\r')) {
-                throw ImageGenException("IMAGE_GEN_INVALID_AUTH_HEADER", "API Key 或鉴权前缀包含非法换行符，已拒绝发送")
+                throw ImageGenException(
+                    "IMAGE_GEN_INVALID_AUTH_HEADER",
+                    "API Key 或鉴权值前缀包含非法换行符，已拒绝发送；请检查密钥与鉴权前缀后重新保存",
+                )
             }
             builder.header(authHeaderName, authValue)
         }
@@ -920,7 +946,16 @@ internal object ImageGenClient {
             .header("Content-Type", "application/json")
             .post(buildCustomRequestBody(config, request).toRequestBody(JSON_MEDIA_TYPE))
             .build()
-        val responseText = executeForJsonBody(httpReq, "自定义生图接口", runController, httpClient)
+        val responseText = try {
+            executeForJsonBody(httpReq, "自定义生图接口", runController, httpClient)
+        } catch (e: ImageGenException) {
+            if (e.httpCode == null) throw e
+            throw ImageGenException(
+                code = e.code,
+                message = "${e.message}；请检查自定义接口地址、鉴权 Header 与前缀、请求体模板及模型名是否与该服务匹配",
+                httpCode = e.httpCode,
+            )
+        }
         return parseCustomImageResponse(responseText, config.customResponseImagePath, runController, imageDownloadClient)
     }
 
@@ -947,7 +982,8 @@ internal object ImageGenClient {
         if (runCatching { JSONTokener(body).nextValue() }.isFailure) {
             throw ImageGenException(
                 "IMAGE_GEN_INVALID_BODY_TEMPLATE",
-                "请求体模板不是合法的 JSON，请检查引号、逗号与变量占位符",
+                "请求体模板替换变量后不是合法 JSON：请检查引号、逗号与大括号是否配对，" +
+                    "字符串变量需写在双引号内（例如 \"prompt\":\"{{prompt}}\"）",
             )
         }
         return body
@@ -959,22 +995,81 @@ internal object ImageGenClient {
         runController: AgentRunController?,
         httpClient: OkHttpClient,
     ): List<ImageGenOutputImage> {
-        val extracted = if (responseImagePath.isBlank()) {
-            null
-        } else {
-            runCatching { extractJsonPath(rawJson, responseImagePath) }.getOrNull()
+        val root = runCatching { JSONTokener(rawJson).nextValue() }.getOrNull()
+            ?: throw ImageGenException(
+                "IMAGE_GEN_INVALID_JSON_RESPONSE",
+                "自定义接口返回的内容不是合法 JSON，无法提取图片：请确认接口地址指向图片生成接口，且响应为 JSON（而非网页或纯文本）",
+            )
+        val path = CustomImageConfig.normalizeResponsePath(responseImagePath)
+        if (path.isEmpty()) {
+            // 兼容历史配置：未填写路径时按常见字段顺序探测，失败时给出明确的修复指引。
+            for (candidate in AUTO_DETECT_RESPONSE_PATHS) {
+                val text = extractJsonScalarText(root, candidate) ?: continue
+                if (text.isBlank()) continue
+                decodeCustomImageValue(text, runController, httpClient)?.let { return listOf(it) }
+            }
+            throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_PATH_NOT_FOUND",
+                "未能从自定义接口响应中自动识别图片字段：请在「设置 → AI 生图 → 自定义接口」填写「响应图片字段路径」" +
+                    "（如 data[0].url、data[0].b64_json 或 images[0]）后重试",
+            )
         }
-        if (!extracted.isNullOrBlank()) {
-            decodeCustomImageValue(extracted, runController, httpClient)?.let { return listOf(it) }
+        if (!CustomImageConfig.isValidResponsePath(path)) {
+            throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_PATH_INVALID",
+                "响应图片字段路径「${path.take(64)}」格式无效：请使用 data[0].url、images[0] 这类点号与数组下标写法（开头的 \$. 可省略）",
+            )
         }
-        return parseOpenAiImageResponse(rawJson, runController, httpClient)
+        val value = extractJsonPathValue(root, path)
+            ?: throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_PATH_NOT_FOUND",
+                "自定义接口响应中找不到字段路径「$path」：请对照实际返回结构填写「响应图片字段路径」" +
+                    "（如 data[0].url、data[0].b64_json、images[0]）",
+            )
+        val text = when (value) {
+            is String -> value
+            is Number, is Boolean -> value.toString()
+            else -> throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_PATH_INVALID",
+                "响应字段路径「$path」指向的字段不是图片 URL 或 base64 字符串（可能是对象或数组）：" +
+                    "请把响应路径改为具体图片字段（如 data[0].url）",
+            )
+        }
+        if (text.isBlank()) {
+            throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_PATH_EMPTY",
+                "响应字段路径「$path」提取到的内容为空：请确认该字段确实返回图片 URL 或 base64 数据",
+            )
+        }
+        val image = decodeCustomImageValue(text, runController, httpClient)
+            ?: throw ImageGenException(
+                "IMAGE_GEN_RESPONSE_DECODE_FAILED",
+                "响应字段路径「$path」提取到的内容既不是图片 URL 也不是有效的 base64 图片数据：" +
+                    "请确认该路径指向图片字段，且接口返回了完整的图片地址或 base64 数据",
+            )
+        return listOf(image)
     }
 
     /** 支持 `data[0].url` / `images[0]` 这类简单点号 + 数组下标路径。 */
     internal fun extractJsonPath(rawJson: String, path: String): String? {
-        val tokens = JSON_PATH_TOKEN_REGEX.findAll(path.trim()).map { it.value }.toList()
+        val root = runCatching { JSONTokener(rawJson).nextValue() }.getOrNull() ?: return null
+        return extractJsonScalarText(root, path)
+    }
+
+    private fun extractJsonScalarText(root: Any?, path: String): String? =
+        when (val value = extractJsonPathValue(root, path)) {
+            is String -> value
+            is Number, is Boolean -> value.toString()
+            else -> null
+        }
+
+    /** 按路径从已解析的响应根节点取值，支持点号与数组下标，前缀 `$.` 会被自动忽略。 */
+    internal fun extractJsonPathValue(root: Any?, path: String): Any? {
+        val normalized = CustomImageConfig.normalizeResponsePath(path)
+        if (normalized.isEmpty() || !CustomImageConfig.isValidResponsePath(normalized)) return null
+        val tokens = JSON_PATH_TOKEN_REGEX.findAll(normalized).map { it.value }.toList()
         if (tokens.isEmpty()) return null
-        var current: Any? = JSONTokener(rawJson).nextValue()
+        var current: Any? = root
         for (token in tokens) {
             current = if (token.startsWith("[")) {
                 val index = token.removePrefix("[").removeSuffix("]").toIntOrNull() ?: return null
@@ -986,14 +1081,10 @@ internal object ImageGenClient {
             }
             if (current == null || current == JSONObject.NULL) return null
         }
-        return when (current) {
-            is String -> current
-            is Number, is Boolean -> current.toString()
-            else -> null
-        }
+        return current
     }
 
-    /** URL 直接下载，base64 / data URL 本地解码；不是图片载荷时返回 null 以便回退统一解析。 */
+    /** URL 直接下载，base64 / data URL 本地解码；不是图片载荷时返回 null，由调用方给出明确错误提示。 */
     private fun decodeCustomImageValue(
         value: String,
         runController: AgentRunController?,

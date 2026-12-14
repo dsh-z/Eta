@@ -33,7 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.imagegen.ImageGenModelCapability
-import io.github.mangi.eta.data.model.CustomImageConfig
+import io.github.mangi.eta.data.model.CustomImagePresets
 import io.github.mangi.eta.data.model.GeminiEndpointMode
 import io.github.mangi.eta.data.model.ImageGenAspectRatio
 import io.github.mangi.eta.data.model.ImageGenBackend
@@ -324,6 +324,16 @@ internal fun ImageGenSettingsScreen(
                     )
                 }
             }
+            presets.getOrNull(selectedPresetIndex)?.let { selectedPreset ->
+                Text(
+                    text = selectedPreset.note,
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 12.dp),
+                )
+            }
             if (usingLinkedProvider) {
                 Text(
                     text = stringResource(R.string.imagegen_linked_provider_footer, resolvedLink.name),
@@ -483,6 +493,12 @@ internal fun ImageGenSettingsScreen(
                             }
 
                             ImageGenBackend.CUSTOM -> {
+                                Text(
+                                    text = "自定义接口：按你填写的完整 URL、鉴权头与 JSON 模板收发请求，" +
+                                        "适配任意兼容生图协议的网关或本地部署服务。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
                                 TextField(
                                     state = rememberDraftTextFieldState(settings.custom.endpointUrl) {
                                         store.edit(settings.copy(custom = settings.custom.copy(endpointUrl = it)))
@@ -524,40 +540,71 @@ internal fun ImageGenSettingsScreen(
                                         store.edit(settings.copy(custom = settings.custom.copy(responseImagePath = it)))
                                     },
                                     lineLimits = TextFieldLineLimits.SingleLine,
-                                    label = "响应图片字段路径（如 data[0].url / images[0]，留空自动识别）",
+                                    label = "响应图片字段路径（必填，如 data[0].url / images[0]，开头的 \$. 可省略）",
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(
-                                        text = "填入 OpenAI 模板",
+                                        text = CustomImagePresets.OPENAI_COMPATIBLE.label,
                                         onClick = {
                                             store.edit(
                                                 settings.copy(
-                                                    custom = settings.custom.copy(
-                                                        requestBodyTemplate = CustomImageConfig.DEFAULT_REQUEST_TEMPLATE,
-                                                        responseImagePath = CustomImageConfig.OPENAI_RESPONSE_PATH,
-                                                        authHeaderName = "Authorization",
-                                                        authValuePrefix = "Bearer ",
-                                                    ),
+                                                    custom = CustomImagePresets.OPENAI_COMPATIBLE.applyTo(settings.custom),
                                                 ),
                                             )
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
                                     TextButton(
-                                        text = "填入 SD WebUI 模板",
+                                        text = CustomImagePresets.GENERIC_JSON.label,
                                         onClick = {
                                             store.edit(
                                                 settings.copy(
-                                                    custom = settings.custom.copy(
-                                                        requestBodyTemplate = CustomImageConfig.SD_WEBUI_REQUEST_TEMPLATE,
-                                                        responseImagePath = CustomImageConfig.SD_WEBUI_RESPONSE_PATH,
-                                                        authHeaderName = "",
-                                                        authValuePrefix = "",
-                                                    ),
+                                                    custom = CustomImagePresets.GENERIC_JSON.applyTo(settings.custom),
                                                 ),
                                             )
                                         },
                                         modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                TextButton(
+                                    text = CustomImagePresets.SD_WEBUI.label,
+                                    onClick = {
+                                        store.edit(
+                                            settings.copy(
+                                                custom = CustomImagePresets.SD_WEBUI.applyTo(settings.custom),
+                                            ),
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                val activeCustomPreset = CustomImagePresets.match(settings.custom)
+                                Text(
+                                    text = activeCustomPreset?.note
+                                        ?: "可点击上方预设模板一键填充请求体、响应路径与鉴权头" +
+                                            "（仅在接口地址为空时补充示例地址，不覆盖已填地址与模型名）。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                                val customValidationIssues = settings.custom.validate()
+                                if (customValidationIssues.isNotEmpty()) {
+                                    Text(
+                                        text = "配置校验未通过：\n" +
+                                            customValidationIssues.joinToString("\n") { "• $it" },
+                                        fontSize = 12.sp,
+                                        color = StatusError,
+                                    )
+                                } else {
+                                    Text(
+                                        text = "本地配置校验通过，可保存并试画。",
+                                        fontSize = 12.sp,
+                                        color = StatusSuccess,
+                                    )
+                                }
+                                settings.custom.hints().forEach { hint ->
+                                    Text(
+                                        text = "提示：$hint",
+                                        fontSize = 12.sp,
+                                        color = StatusWarning,
                                     )
                                 }
                             }
@@ -649,6 +696,14 @@ internal fun ImageGenSettingsScreen(
                         onCheckedChange = {
                             store.edit(settings.copy(qwen = settings.qwen.copy(watermark = it)))
                         },
+                    )
+                }
+                if (backend == ImageGenBackend.CUSTOM) {
+                    Text(
+                        text = "自定义接口的比例与分辨率会通过模板变量 {{aspect_ratio}} / {{width}} / {{height}} / {{size}} 生效。",
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
             }
