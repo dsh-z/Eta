@@ -51,6 +51,8 @@ internal object Prefs {
         const val AGENT_RUNTIME_CONFIG_JSON = "agent_runtime_config_json"
         const val AGENT_DISABLED_TOOLS_JSON = "agent_disabled_tools_json"
         const val AGENT_INLINE_UI_ENABLED = "agent_inline_ui_enabled"
+        /** 应用内更新源 URL；为空时使用内置 GitHub Release 源。 */
+        const val UPDATE_FEED_URL = "update_feed_url"
 
         /** 全部布尔开关及其默认值。 */
         val BOOLEAN_DEFAULTS: Map<String, Boolean> = mapOf(

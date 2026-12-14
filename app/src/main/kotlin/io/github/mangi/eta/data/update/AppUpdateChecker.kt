@@ -8,25 +8,29 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 
-/** GitHub 最新 Release 信息，[version] 已去掉 tag 的 v 前缀。 */
+/** 最新版本信息，[version] 已去掉 tag 的 v 前缀；[apkUrl] 为可直接下载的安装包地址。 */
 internal data class AppLatestRelease(
     val version: String,
     val url: String,
+    val apkUrl: String? = null,
+    val releaseNotes: String? = null,
 )
 
 /**
- * 应用更新检查：读取 GitHub 最新 Release 并与当前版本比较。
+ * 应用更新检查：读取更新源 JSON 并与当前版本比较。
  *
- * 版本号遵循发版流程的 v 前缀 + 点分数字约定（v3.0.6），比较按段进行：两段都是数字时
- * 按数值比较，否则按字符串比较。当前版本的构建类型后缀（-debug）与 CI 构建元数据（+提交号）不参与比较。
- * 所有网络与响应错误统一抛 [IOException]，由调用方提示。
+ * 同时兼容 GitHub Release（tag_name/html_url/body/assets[].browser_download_url）与自定义更新源
+ * （version/url/apkUrl/notes）。版本号遵循发版流程的 v 前缀 + 点分数字约定（v3.0.6），比较按段进行：
+ * 两段都是数字时按数值比较，否则按字符串比较。当前版本的构建类型后缀（-debug）与 CI 构建元数据
+ * （+提交号）不参与比较。所有网络与响应错误统一抛 [IOException]，由调用方提示。
  */
 internal object AppUpdateChecker {
 
-    fun fetchLatest(): AppLatestRelease {
+    fun fetchLatest(feedUrl: String = LATEST_RELEASE_URL): AppLatestRelease {
+        val target = feedUrl.trim().ifEmpty { LATEST_RELEASE_URL }
         val request = Request.Builder()
-            .url(LATEST_RELEASE_URL)
-            .header("Accept", "application/vnd.github+json")
+            .url(target)
+            .header("Accept", "application/json, application/vnd.github+json")
             .header("User-Agent", USER_AGENT)
             .build()
         client.newCall(request).execute().use { response ->
@@ -39,28 +43,62 @@ internal object AppUpdateChecker {
                     ),
                 )
             }
-            val json = runCatching { JSONObject(response.body.string()) }
-                .getOrElse {
-                    throw IOException(
-                        AppStrings.get(
-                            R.string.update_err_github_release_invalid_json,
-                            "GitHub Release 响应不是有效 JSON",
-                        ),
-                        it,
-                    )
-                }
-            val tag = json.optString("tag_name").trim()
-            val url = json.optString("html_url").trim()
-            if (tag.isEmpty() || url.isEmpty()) {
+            return parseLatestRelease(response.body.string())
+        }
+    }
+
+    /** 解析 GitHub Release 或自定义更新源响应，两者都缺字段时抛 [IOException]。 */
+    internal fun parseLatestRelease(rawJson: String): AppLatestRelease {
+        val json = runCatching { JSONObject(rawJson) }
+            .getOrElse {
                 throw IOException(
                     AppStrings.get(
-                        R.string.update_err_github_release_missing_fields,
-                        "GitHub Release 响应缺少 tag_name/html_url",
+                        R.string.update_err_github_release_invalid_json,
+                        "GitHub Release 响应不是有效 JSON",
                     ),
+                    it,
                 )
             }
-            return AppLatestRelease(version = tag.removePrefix("v"), url = url)
+        val version = json.optString("tag_name").ifBlank { json.optString("version") }
+            .trim()
+            .trimStart('v', 'V')
+            .trim()
+        val apkUrl = extractApkUrl(json)
+        val url = json.optString("html_url").trim()
+            .ifBlank { json.optString("url").trim() }
+            .ifBlank { apkUrl.orEmpty() }
+        if (version.isEmpty() || url.isEmpty()) {
+            throw IOException(
+                AppStrings.get(
+                    R.string.update_err_github_release_missing_fields,
+                    "GitHub Release 响应缺少 tag_name/html_url",
+                ),
+            )
         }
+        val notes = json.optString("body").ifBlank { json.optString("notes") }.takeIf { it.isNotBlank() }
+        return AppLatestRelease(version = version, url = url, apkUrl = apkUrl, releaseNotes = notes)
+    }
+
+    private fun extractApkUrl(json: JSONObject): String? {
+        for (key in APK_URL_KEYS) {
+            val direct = json.optString(key).trim()
+            if (direct.isNotEmpty()) return direct
+        }
+        val assets = json.optJSONArray("assets") ?: return null
+        var firstApk: String? = null
+        var arm64Apk: String? = null
+        for (index in 0 until assets.length()) {
+            val asset = assets.optJSONObject(index) ?: continue
+            val downloadUrl = asset.optString("browser_download_url").trim()
+            if (downloadUrl.isEmpty()) continue
+            val name = asset.optString("name").trim().ifEmpty { downloadUrl }
+            if (!name.endsWith(".apk", ignoreCase = true)) continue
+            if (firstApk == null) firstApk = downloadUrl
+            if (arm64Apk == null && downloadUrl.contains("arm64", ignoreCase = true)) {
+                arm64Apk = downloadUrl
+            }
+        }
+        return arm64Apk ?: firstApk
     }
 
     fun isNewer(latest: String, current: String): Boolean {
@@ -86,6 +124,8 @@ internal object AppUpdateChecker {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
+
+    private val APK_URL_KEYS = arrayOf("apkUrl", "apk_url", "download_url")
 
     private const val LATEST_RELEASE_URL = "https://api.github.com/repos/Mangi-11/Eta/releases/latest"
     private const val USER_AGENT = "Eta-Update-Checker"
