@@ -96,6 +96,16 @@ internal data class LocalGatewayConfig(
     val preferredPort: Int = 3425,
     val groups: List<GatewayRouteGroup> = emptyList(),
     val cooldownSeconds: Int = 30,
+    /** 是否监听局域网网卡（`0.0.0.0`）；`false` 时只绑 `127.0.0.1`。 */
+    val bindLan: Boolean = false,
+    /**
+     * 入站鉴权 Key：非空时要求客户端携带 `Authorization: Bearer <key>`。
+     *
+     * 属于敏感信息，导出配置时默认脱敏为空串。
+     */
+    val inboundApiKey: String = "",
+    /** 是否把请求/响应正文片段写进审计日志；默认关闭，避免日志占满内存。 */
+    val captureAuditBody: Boolean = false,
 )
 
 /** 单次请求日志；只在内存中保留最近若干条，不落盘。 */
@@ -109,6 +119,49 @@ internal data class GatewayRequestLog(
     val statusCode: Int,
     val elapsedMs: Long,
     val isFailover: Boolean = false,
+    val errorMessage: String? = null,
+    /** 上游返回的输入（prompt）Token 数；未知时为 `0`。 */
+    val promptTokens: Int = 0,
+    /** 上游返回的输出（completion）Token 数；未知时为 `0`。 */
+    val completionTokens: Int = 0,
+    /** 按模型定价估算的美元费用；无定价或未知时为 `0.0`。 */
+    val estimatedUsd: Double = 0.0,
+    /** 请求正文片段；仅当 `captureAuditBody` 打开时才有值。 */
+    val requestSnippet: String? = null,
+    /** 响应正文片段；仅当 `captureAuditBody` 打开时才有值。 */
+    val responseSnippet: String? = null,
+)
+
+/**
+ * 单个模型的累计用量。
+ *
+ * Token / 费用用 [Long] / [Double] 累计，避免长时间运行后 `Int` 溢出。
+ */
+@Serializable
+internal data class GatewayUsageEntry(
+    val model: String,
+    val requests: Long = 0L,
+    val promptTokens: Long = 0L,
+    val completionTokens: Long = 0L,
+    val estimatedUsd: Double = 0.0,
+)
+
+/** 网关用量的全局汇总；[byModel] 按请求数降序、同数量按模型名升序，保证展示稳定。 */
+internal data class GatewayUsageSummary(
+    val totalRequests: Long = 0L,
+    val totalPromptTokens: Long = 0L,
+    val totalCompletionTokens: Long = 0L,
+    val totalEstimatedUsd: Double = 0.0,
+    val byModel: List<GatewayUsageEntry> = emptyList(),
+)
+
+/** 单节点连通性探测结果，供设置页「测试」按钮与批量探测展示。 */
+internal data class GatewayNodeProbeResult(
+    val nodeId: String,
+    val nodeName: String,
+    val ok: Boolean,
+    val statusCode: Int,
+    val latencyMs: Long,
     val errorMessage: String? = null,
 )
 

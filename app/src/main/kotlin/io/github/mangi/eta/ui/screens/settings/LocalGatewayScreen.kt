@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -32,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -44,14 +46,17 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.mangi.eta.agent.gateway.GatewayCircuitState
+import io.github.mangi.eta.agent.gateway.GatewayNodeProbeResult
 import io.github.mangi.eta.agent.gateway.GatewayRequestLog
 import io.github.mangi.eta.agent.gateway.GatewayRouteGroup
 import io.github.mangi.eta.agent.gateway.GatewayUpstreamNode
+import io.github.mangi.eta.agent.gateway.GatewayUsageSummary
 import io.github.mangi.eta.agent.gateway.LocalGatewayConfig
 import io.github.mangi.eta.agent.gateway.LocalGatewayHost
 import io.github.mangi.eta.agent.gateway.LocalGatewayQuotaTracker
 import io.github.mangi.eta.agent.gateway.LocalGatewayRepository
 import io.github.mangi.eta.agent.gateway.LocalGatewayRuntimeStatus
+import io.github.mangi.eta.agent.gateway.LocalGatewayUsageStore
 import io.github.mangi.eta.agent.gateway.WorkBuddyAuthClient
 import io.github.mangi.eta.agent.gateway.WorkBuddyAuthStore
 import io.github.mangi.eta.agent.gateway.WorkBuddyPendingAuth
@@ -71,11 +76,13 @@ import io.github.mangi.eta.ui.components.DshPalette
 import io.github.mangi.eta.ui.components.DshSurfaceCard
 import io.github.mangi.eta.ui.components.DshTagBadge
 import io.github.mangi.eta.ui.components.ScaffoldPage
+import io.github.mangi.eta.ui.components.SecureTextField
 import io.github.mangi.eta.ui.components.TopBarActionButton
 import io.github.mangi.eta.ui.components.rememberDraftTextFieldState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -144,6 +151,7 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         LocalGatewayRepository.init(context)
+        LocalGatewayUsageStore.init(context)
         WorkBuddyAuthStore.init(context)
     }
 
@@ -161,6 +169,15 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
     var workBuddyAuthStarting by remember { mutableStateOf(false) }
     var workBuddyAuthError by remember { mutableStateOf<String?>(null) }
     var workBuddyBusySessionId by remember { mutableStateOf<String?>(null) }
+
+    // P2 观测与共享能力：用量汇总、节点探活结果、请求审计详情与配置导入导出。
+    val usage by LocalGatewayUsageStore.summaryFlow.collectAsStateWithLifecycle()
+    val probeResults by LocalGatewayHost.probeResultsFlow.collectAsStateWithLifecycle()
+    var logDetail by remember { mutableStateOf<GatewayRequestLog?>(null) }
+    var showConfigImport by remember { mutableStateOf(false) }
+    var configImportBusy by remember { mutableStateOf(false) }
+    var configImportError by remember { mutableStateOf<String?>(null) }
+    var probingNodeIds by remember { mutableStateOf(emptySet<String>()) }
 
     // 冷却状态是仓库内的易失时间戳，没有 Flow；用每秒心跳驱动标签与「清除冷却」即时刷新。
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -285,23 +302,108 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
         val current = latestConfig()
         LocalGatewayRepository.saveConfig(context, current.copy(autoStart = checked))
     }
-    val savePort: (Int) -> Unit = { port ->
-        val current = latestConfig()
-        LocalGatewayRepository.saveConfig(context, current.copy(preferredPort = port))
-        Toast.makeText(
-            context,
-            "端口已保存为 $port，重启网关后生效",
-            Toast.LENGTH_SHORT,
-        ).show()
+    /**
+     * P2：配置落地统一走 [LocalGatewayHost.saveConfigAndApply]。
+     *
+     * 端口与局域网绑定需要重新绑定监听套接字，冷却 / 入站密钥 / 审计抓包由 Provider 动态读取；
+     * 统一交给宿主判断是否需要平滑重启，界面不再提示「需手动重启」。
+     */
+    val applyConfig: ((LocalGatewayConfig) -> LocalGatewayConfig, String) -> Unit = { transform, successMessage ->
+        scope.launch {
+            val failure = withContext(Dispatchers.IO) {
+                // 基于最新落盘配置做增量修改，避免连点开关时用旧快照覆盖其它字段。
+                runCatching {
+                    LocalGatewayHost.saveConfigAndApply(context, transform(latestConfig()))
+                }.exceptionOrNull()
+            }
+            val message = failure?.let { error ->
+                "保存配置失败：" + (error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName)
+            } ?: successMessage
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
     }
-    val saveCooldown: (Int) -> Unit = { seconds ->
-        val current = latestConfig()
-        LocalGatewayRepository.saveConfig(context, current.copy(cooldownSeconds = seconds))
-        Toast.makeText(
-            context,
-            "冷却时间已保存为 $seconds 秒，重启网关后生效",
-            Toast.LENGTH_SHORT,
-        ).show()
+    val clearUsage: () -> Unit = {
+        LocalGatewayUsageStore.clear(context)
+        Toast.makeText(context, "已清空网关用量统计", Toast.LENGTH_SHORT).show()
+    }
+    val exportConfig: () -> Unit = {
+        scope.launch {
+            val exported = withContext(Dispatchers.IO) {
+                runCatching { LocalGatewayRepository.exportConfigJson(includeApiKeys = false) }
+            }
+            val raw = exported.getOrNull()
+            if (raw.isNullOrBlank()) {
+                Toast.makeText(context, "导出配置失败", Toast.LENGTH_SHORT).show()
+            } else {
+                runCatching {
+                    clipboard.setClipEntry(
+                        ClipEntry(ClipData.newPlainText("Eta Local Gateway config", raw)),
+                    )
+                }
+                Toast.makeText(
+                    context,
+                    "已复制脱敏配置（不含 API Key / 入站密钥）",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+    val importConfig: (String) -> Unit = { rawJson ->
+        if (!configImportBusy) {
+            configImportBusy = true
+            configImportError = null
+            scope.launch {
+                val imported = withContext(Dispatchers.IO) {
+                    // 导入会先落盘，之后宿主必须再重启一次才能让端口 / 局域网绑定立刻生效。
+                    val previous = LocalGatewayRepository.currentConfig(context)
+                    val result = LocalGatewayRepository.importConfigJson(context, rawJson)
+                    val applied = result.getOrNull()
+                    val requiresRebind = applied != null &&
+                        LocalGatewayRepository.statusFlow.value.running &&
+                        (
+                            previous.preferredPort != applied.preferredPort ||
+                                previous.bindLan != applied.bindLan ||
+                                previous.cooldownSeconds != applied.cooldownSeconds
+                            )
+                    if (requiresRebind) {
+                        runCatching { LocalGatewayHost.restart(context) }
+                    }
+                    result
+                }
+                val newConfig = imported.getOrNull()
+                if (newConfig != null) {
+                    configImportBusy = false
+                    showConfigImport = false
+                    Toast.makeText(
+                        context,
+                        "已导入配置：${newConfig.groups.size} 个分组",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    configImportBusy = false
+                    configImportError = imported.exceptionOrNull()
+                        ?.message
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "导入失败"
+                }
+            }
+        }
+    }
+    val probeNode: (String) -> Unit = { nodeId ->
+        if (nodeId.isNotBlank() && nodeId !in probingNodeIds) {
+            probingNodeIds = probingNodeIds + nodeId
+            scope.launch {
+                val failure = withContext(Dispatchers.IO) {
+                    runCatching { LocalGatewayHost.probeNodes(context, nodeId) }.exceptionOrNull()
+                }
+                probingNodeIds = probingNodeIds - nodeId
+                failure?.let { error ->
+                    val reason = error.message?.takeIf { it.isNotBlank() }
+                        ?: error.javaClass.simpleName
+                    Toast.makeText(context, "探活失败：$reason", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
     val syncToChatModels: () -> Unit = {
         scope.launch {
@@ -555,8 +657,19 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
         item(key = "gateway_config") {
             GatewayConfigCard(
                 config = config,
-                onSavePort = savePort,
-                onSaveCooldown = saveCooldown,
+                onApplyConfig = applyConfig,
+            )
+        }
+        item(key = "gateway_usage") {
+            GatewayUsageCard(
+                summary = usage,
+                onClear = clearUsage,
+            )
+        }
+        item(key = "gateway_transfer") {
+            GatewayConfigTransferCard(
+                onExport = exportConfig,
+                onImport = { showConfigImport = true },
             )
         }
         item(key = "gateway_groups_title") {
@@ -577,6 +690,8 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                 GatewayGroupCard(
                     group = group,
                     nowMs = nowMs,
+                    probeResults = probeResults,
+                    probingNodeIds = probingNodeIds,
                     onEdit = {
                         groupEditorIndex = index
                         showGroupEditor = true
@@ -588,6 +703,7 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                     },
                     onToggleNode = { nodeId, enabled -> toggleNode(index, nodeId, enabled) },
                     onClearCooldown = clearNodeCooldown,
+                    onProbeNode = probeNode,
                     onDeleteNode = { nodeId -> deleteNode(index, nodeId) },
                 )
             }
@@ -599,12 +715,14 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             GatewayLogsCard(
                 logs = logs,
                 onClear = { LocalGatewayRepository.clearLogs() },
+                onSelectLog = { log -> logDetail = log },
             )
         }
         item(key = "gateway_footer") {
             Text(
-                text = "网关只监听 127.0.0.1，不会暴露到局域网；虚拟模型名可填入任意对话模型的自定义 ID。" +
-                    "日志与冷却状态仅保存在内存中，重启 App 后归零。",
+                text = "默认只监听 127.0.0.1；开启「局域网共享」后会绑定 0.0.0.0，" +
+                    "建议同时设置入站访问密钥，否则同网段设备可直接调用网关。" +
+                    "用量统计会落盘保存，日志、冷却与探活结果仅保存在内存中，重启 App 后归零。",
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -661,6 +779,25 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             errorMessage = workBuddyAuthError,
             onReopenBrowser = reopenWorkBuddyBrowser,
             onCancel = cancelWorkBuddyLogin,
+        )
+    }
+
+    logDetail?.let { log ->
+        GatewayLogDetailDialog(
+            log = log,
+            onDismiss = { logDetail = null },
+        )
+    }
+
+    if (showConfigImport) {
+        GatewayConfigImportDialog(
+            busy = configImportBusy,
+            errorMessage = configImportError,
+            onDismiss = {
+                showConfigImport = false
+                configImportError = null
+            },
+            onImport = importConfig,
         )
     }
 }
@@ -1080,11 +1217,11 @@ private fun GatewayStatusCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun GatewayConfigCard(
     config: LocalGatewayConfig,
-    onSavePort: (Int) -> Unit,
-    onSaveCooldown: (Int) -> Unit,
+    onApplyConfig: ((LocalGatewayConfig) -> LocalGatewayConfig, String) -> Unit,
 ) {
     var portText by remember(config.preferredPort) {
         mutableStateOf(config.preferredPort.toString())
@@ -1092,10 +1229,16 @@ private fun GatewayConfigCard(
     var cooldownText by remember(config.cooldownSeconds) {
         mutableStateOf(config.cooldownSeconds.toString())
     }
+    var inboundKeyText by remember(config.inboundApiKey) {
+        mutableStateOf(config.inboundApiKey)
+    }
+    var inboundKeyVisible by remember { mutableStateOf(false) }
     var portError by remember { mutableStateOf<String?>(null) }
     var cooldownError by remember { mutableStateOf<String?>(null) }
+    var keyError by remember { mutableStateOf<String?>(null) }
     val portState = rememberDraftTextFieldState(portText) { portText = it }
     val cooldownState = rememberDraftTextFieldState(cooldownText) { cooldownText = it }
+    val keyState = rememberDraftTextFieldState(inboundKeyText) { inboundKeyText = it }
 
     DshSurfaceCard(
         modifier = Modifier
@@ -1103,7 +1246,7 @@ private fun GatewayConfigCard(
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentPadding = PaddingValues(14.dp),
     ) {
-        DshCardHeader(title = "监听与冷却")
+        DshCardHeader(title = "监听、共享与审计")
         TextField(
             state = portState,
             inputTransformation = DecimalDigits,
@@ -1114,7 +1257,7 @@ private fun GatewayConfigCard(
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "端口被占用时会自动顺延；保存后需重启网关生效",
+                text = "端口被占用时会自动顺延；保存后由宿主自动平滑热重载网关",
                 fontSize = 11.5.sp,
                 lineHeight = 16.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -1130,7 +1273,10 @@ private fun GatewayConfigCard(
                         port == null || port !in 1..65535 -> portError = "端口需为 1-65535 的整数"
                         else -> {
                             portError = null
-                            onSavePort(port)
+                            onApplyConfig(
+                                { current -> current.copy(preferredPort = port) },
+                                "端口已保存为 $port，网关已平滑应用",
+                            )
                         }
                     }
                 },
@@ -1167,7 +1313,10 @@ private fun GatewayConfigCard(
                         seconds == null || seconds !in 0..3600 -> cooldownError = "冷却时间需为 0-3600 的整数"
                         else -> {
                             cooldownError = null
-                            onSaveCooldown(seconds)
+                            onApplyConfig(
+                                { current -> current.copy(cooldownSeconds = seconds) },
+                                "冷却时间已保存为 $seconds 秒，网关已平滑应用",
+                            )
                         }
                     }
                 },
@@ -1176,6 +1325,339 @@ private fun GatewayConfigCard(
         cooldownError?.let { message ->
             Spacer(Modifier.height(4.dp))
             Text(text = message, fontSize = 11.5.sp, color = DshPalette.red())
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "局域网共享（绑定 0.0.0.0）",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "开启后同网段设备可用本机局域网 IP 访问；关闭时只监听 127.0.0.1。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Switch(
+                checked = config.bindLan,
+                onCheckedChange = { enabled ->
+                    onApplyConfig(
+                        { current -> current.copy(bindLan = enabled) },
+                        if (enabled) {
+                            "已开启局域网共享，网关已平滑重载"
+                        } else {
+                            "已关闭局域网共享，网关已平滑重载"
+                        },
+                    )
+                },
+            )
+        }
+        if (config.bindLan && config.inboundApiKey.isBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "当前已绑定 0.0.0.0：未配置入站密钥时，同网段设备可直接调用网关，建议立即在下方设置密钥。",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = DshPalette.red(),
+            )
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = "入站访问密钥（inboundApiKey）",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = MiuixTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = "非空时客户端必须携带 Authorization: Bearer <key>（或 x-api-key）；留空表示不鉴权。",
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(6.dp))
+        SecureTextField(
+            state = keyState,
+            label = "留空表示不鉴权",
+            visible = inboundKeyVisible,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DshTagBadge(
+                text = "随机生成",
+                color = DshPalette.blue(),
+                onClick = {
+                    keyError = null
+                    inboundKeyText = UUID.randomUUID().toString().replace("-", "")
+                },
+            )
+            DshTagBadge(
+                text = if (inboundKeyVisible) "隐藏密钥" else "显示密钥",
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                onClick = { inboundKeyVisible = !inboundKeyVisible },
+            )
+            DshTagBadge(
+                text = "保存密钥",
+                color = MiuixTheme.colorScheme.primary,
+                onClick = {
+                    val normalized = inboundKeyText.trim()
+                    when {
+                        normalized.length > 128 -> keyError = "入站密钥最长 128 个字符"
+                        else -> {
+                            keyError = null
+                            onApplyConfig(
+                                { current -> current.copy(inboundApiKey = normalized) },
+                                if (normalized.isEmpty()) {
+                                    "已关闭入站鉴权，即时生效"
+                                } else {
+                                    "入站访问密钥已保存，即时生效"
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
+        keyError?.let { message ->
+            Spacer(Modifier.height(4.dp))
+            Text(text = message, fontSize = 11.5.sp, color = DshPalette.red())
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            text = if (config.inboundApiKey.isBlank()) {
+                "当前状态：未配置（不鉴权）"
+            } else {
+                "当前状态：已配置（${config.inboundApiKey.length} 位）"
+            },
+            fontSize = 11.sp,
+            color = if (config.inboundApiKey.isBlank()) {
+                MiuixTheme.colorScheme.onSurfaceVariantSummary
+            } else {
+                DshPalette.green()
+            },
+        )
+        Text(
+            text = "「随机生成」只填充草稿，需点「保存密钥」后才会生效。",
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "请求审计摘要抓包",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "开启后把脱敏的请求 / 响应正文摘要写入内存日志，便于排查；关闭时只记录状态与 Token。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Switch(
+                checked = config.captureAuditBody,
+                onCheckedChange = { enabled ->
+                    onApplyConfig(
+                        { current -> current.copy(captureAuditBody = enabled) },
+                        if (enabled) {
+                            "已开启请求审计摘要抓包"
+                        } else {
+                            "已关闭请求审计摘要抓包"
+                        },
+                    )
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GatewayUsageCard(
+    summary: GatewayUsageSummary,
+    onClear: () -> Unit,
+) {
+    DshSurfaceCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        DshCardHeader(
+            title = "用量统计摘要",
+            trailing = {
+                DshTagBadge(
+                    text = "清空统计",
+                    color = DshPalette.red(),
+                    onClick = onClear,
+                )
+            },
+        )
+        Text(
+            text = "按虚拟模型累计请求数、输入 / 输出 Token 与估算费用；统计会落盘保存，不含任何请求正文。",
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            GatewayUsageMetric(
+                label = "累计请求",
+                value = summary.totalRequests.toString(),
+                color = DshPalette.blue(),
+                modifier = Modifier.weight(1f),
+            )
+            GatewayUsageMetric(
+                label = "输入 Token",
+                value = formatGatewayCount(summary.totalPromptTokens),
+                color = DshPalette.cyan(),
+                modifier = Modifier.weight(1f),
+            )
+            GatewayUsageMetric(
+                label = "输出 Token",
+                value = formatGatewayCount(summary.totalCompletionTokens),
+                color = DshPalette.green(),
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(9.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "估算费用",
+                fontSize = 12.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = formatGatewayUsd(summary.totalEstimatedUsd),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = DshPalette.orange(),
+            )
+        }
+        Text(
+            text = "费用按模型定价估算，仅供参考；无定价的模型不计费。",
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        if (summary.byModel.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "按模型明细（前 3）",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.onSurface,
+            )
+            summary.byModel.take(3).forEach { entry ->
+                Spacer(Modifier.height(5.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = entry.model,
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "${formatGatewayCount(entry.requests)} 次 · ${formatGatewayUsd(entry.estimatedUsd)}",
+                        fontSize = 11.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GatewayUsageMetric(
+    label: String,
+    value: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier) {
+        Text(
+            text = value,
+            style = MiuixTheme.textStyles.title4.copy(
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GatewayConfigTransferCard(
+    onExport: () -> Unit,
+    onImport: () -> Unit,
+) {
+    DshSurfaceCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        DshCardHeader(title = "配置导入 / 导出")
+        Text(
+            text = "导出会抹掉所有静态 API Key 与入站访问密钥，可直接贴到 issue 或分享给他人；" +
+                "导入会整体替换当前监听、共享、鉴权与渠道池配置，并在成功后平滑重载网关。",
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(9.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DshTagBadge(
+                text = "脱敏导出配置",
+                color = MiuixTheme.colorScheme.primary,
+                onClick = onExport,
+            )
+            DshTagBadge(
+                text = "导入配置",
+                color = DshPalette.blue(),
+                onClick = onImport,
+            )
         }
     }
 }
@@ -1215,11 +1697,14 @@ private fun GatewayEmptyGroupsCard(onAddGroup: () -> Unit) {
 private fun GatewayGroupCard(
     group: GatewayRouteGroup,
     nowMs: Long,
+    probeResults: Map<String, GatewayNodeProbeResult>,
+    probingNodeIds: Set<String>,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onAddNode: () -> Unit,
     onToggleNode: (String, Boolean) -> Unit,
     onClearCooldown: (String) -> Unit,
+    onProbeNode: (String) -> Unit,
     onDeleteNode: (String) -> Unit,
 ) {
     val strategyLabel = when (group.strategy) {
@@ -1314,6 +1799,9 @@ private fun GatewayGroupCard(
                 GatewayNodeRow(
                     node = node,
                     nowMs = nowMs,
+                    probeResult = probeResults[node.id],
+                    probing = node.id in probingNodeIds,
+                    onProbe = { onProbeNode(node.id) },
                     onToggleEnabled = { enabled -> onToggleNode(node.id, enabled) },
                     onClearCooldown = { onClearCooldown(node.id) },
                     onDelete = { onDeleteNode(node.id) },
@@ -1328,6 +1816,9 @@ private fun GatewayGroupCard(
 private fun GatewayNodeRow(
     node: GatewayUpstreamNode,
     nowMs: Long,
+    probeResult: GatewayNodeProbeResult?,
+    probing: Boolean,
+    onProbe: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onClearCooldown: () -> Unit,
     onDelete: () -> Unit,
@@ -1443,6 +1934,28 @@ private fun GatewayNodeRow(
             } else if (retryAfterActive) {
                 DshTagBadge(text = "限流冷却中", color = DshPalette.orange(), selected = true)
             }
+            DshTagBadge(
+                text = when {
+                    probing -> "探活中…"
+                    !node.enabled -> "启用后可探活"
+                    else -> "探活测试"
+                },
+                color = DshPalette.blue(),
+                onClick = if (probing || !node.enabled) null else onProbe,
+            )
+            if (probeResult != null) {
+                DshTagBadge(
+                    text = if (probeResult.ok) {
+                        "${probeResult.latencyMs}ms · HTTP ${probeResult.statusCode}"
+                    } else if (probeResult.statusCode > 0) {
+                        "探活失败 · HTTP ${probeResult.statusCode}"
+                    } else {
+                        "探活失败 · ${probeResult.latencyMs}ms"
+                    },
+                    color = if (probeResult.ok) DshPalette.green() else DshPalette.red(),
+                    selected = probeResult.ok,
+                )
+            }
             if (circuit.state != GatewayCircuitState.CLOSED) {
                 DshTagBadge(
                     text = "清除冷却",
@@ -1487,6 +2000,17 @@ private fun GatewayNodeRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        probeResult?.takeIf { !it.ok }?.errorMessage?.takeIf { it.isNotBlank() }?.let { message ->
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "探活：$message",
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = DshPalette.red(),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -1494,6 +2018,7 @@ private fun GatewayNodeRow(
 private fun GatewayLogsCard(
     logs: List<GatewayRequestLog>,
     onClear: () -> Unit,
+    onSelectLog: (GatewayRequestLog) -> Unit,
 ) {
     val isDark = DshPalette.isDark()
     DshSurfaceCard(
@@ -1513,7 +2038,7 @@ private fun GatewayLogsCard(
             },
         )
         Text(
-            text = "仅保存在内存中，最多保留 ${LocalGatewayRepository.MAX_LOG_ENTRIES} 条",
+            text = "仅保存在内存中，最多保留 ${LocalGatewayRepository.MAX_LOG_ENTRIES} 条；点击任意记录查看 Token 与审计摘要",
             fontSize = 11.5.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
@@ -1528,14 +2053,22 @@ private fun GatewayLogsCard(
         } else {
             logs.asReversed().forEach { log ->
                 Spacer(Modifier.height(8.dp))
-                GatewayLogRow(log = log, isDark = isDark)
+                GatewayLogRow(
+                    log = log,
+                    isDark = isDark,
+                    onClick = { onSelectLog(log) },
+                )
             }
         }
     }
 }
 
 @Composable
-private fun GatewayLogRow(log: GatewayRequestLog, isDark: Boolean) {
+private fun GatewayLogRow(
+    log: GatewayRequestLog,
+    isDark: Boolean,
+    onClick: () -> Unit,
+) {
     val statusColor = when (log.statusCode) {
         in 200..299 -> DshPalette.green()
         in 400..599 -> DshPalette.red()
@@ -1552,6 +2085,7 @@ private fun GatewayLogRow(log: GatewayRequestLog, isDark: Boolean) {
                     MiuixTheme.colorScheme.surfaceContainer
                 },
             )
+            .clickable(onClick = onClick)
             .padding(9.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1592,6 +2126,17 @@ private fun GatewayLogRow(log: GatewayRequestLog, isDark: Boolean) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (log.promptTokens > 0 || log.completionTokens > 0 || log.estimatedUsd > 0.0) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Token ${log.promptTokens}/${log.completionTokens} · ${formatGatewayUsd(log.estimatedUsd)}",
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = DshPalette.cyan(),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         log.errorMessage?.takeIf { it.isNotBlank() }?.let { error ->
             Spacer(Modifier.height(3.dp))
             Text(
@@ -1602,6 +2147,274 @@ private fun GatewayLogRow(log: GatewayRequestLog, isDark: Boolean) {
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+/**
+ * 请求日志审计详情：Token / 估算费用与（可选的）请求、响应正文摘要。
+ *
+ * 正文片段只在 [LocalGatewayConfig.captureAuditBody] 打开时由服务端写入，
+ * 因此这里对缺失片段给出明确提示，而不是展示空白。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GatewayLogDetailDialog(
+    log: GatewayRequestLog,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        DshSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(16.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "请求审计详情",
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = formatGatewayLogDateTime(log.timestampMs),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    DshTagBadge(
+                        text = "HTTP ${log.statusCode}",
+                        color = when (log.statusCode) {
+                            in 200..299 -> DshPalette.green()
+                            in 400..599 -> DshPalette.red()
+                            else -> DshPalette.orange()
+                        },
+                    )
+                    DshTagBadge(text = "${log.elapsedMs} ms", color = DshPalette.blue())
+                    if (log.isFailover) {
+                        DshTagBadge(text = "Failover", color = DshPalette.orange())
+                    }
+                }
+                GatewayLogDetailLine("虚拟模型", log.virtualModel)
+                GatewayLogDetailLine("命中节点", log.targetNodeName)
+                GatewayLogDetailLine("请求", "${log.method} ${log.path}")
+                Text(
+                    text = "Token 与费用",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GatewayUsageMetric(
+                        label = "输入 Token",
+                        value = log.promptTokens.toString(),
+                        color = DshPalette.cyan(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    GatewayUsageMetric(
+                        label = "输出 Token",
+                        value = log.completionTokens.toString(),
+                        color = DshPalette.green(),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Text(
+                    text = "promptTokens / completionTokens 来自上游 usage；estimatedUsd 按本地模型定价估算。",
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "估算费用（estimatedUsd）",
+                        fontSize = 11.5.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = formatGatewayUsd(log.estimatedUsd),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = DshPalette.orange(),
+                    )
+                }
+                log.errorMessage?.takeIf { it.isNotBlank() }?.let { error ->
+                    Text(
+                        text = "错误：$error",
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        color = DshPalette.red(),
+                    )
+                }
+                log.requestSnippet?.takeIf { it.isNotBlank() }?.let { snippet ->
+                    Text(
+                        text = "请求摘要（requestSnippet）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = snippet,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+                log.responseSnippet?.takeIf { it.isNotBlank() }?.let { snippet ->
+                    Text(
+                        text = "响应摘要（responseSnippet）",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = snippet,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+                if (log.requestSnippet.isNullOrBlank() && log.responseSnippet.isNullOrBlank()) {
+                    Text(
+                        text = "当前没有正文摘要：请到「监听、共享与审计」开启「请求审计摘要抓包」后重试。",
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    DshTagBadge(
+                        text = "关闭",
+                        color = MiuixTheme.colorScheme.primary,
+                        onClick = onDismiss,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GatewayLogDetailLine(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = label,
+            fontSize = 11.5.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = value,
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun GatewayConfigImportDialog(
+    busy: Boolean,
+    errorMessage: String?,
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit,
+) {
+    var rawText by remember { mutableStateOf("") }
+    val rawState = rememberDraftTextFieldState(rawText) { rawText = it }
+
+    Dialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        DshSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(16.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "导入网关配置",
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "粘贴由「脱敏导出配置」得到的 JSON。导入会整体替换当前监听、共享、鉴权与渠道池配置，" +
+                        "并在成功后平滑重载网关。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                TextField(
+                    state = rawState,
+                    lineLimits = TextFieldLineLimits.MultiLine(
+                        minHeightInLines = 6,
+                        maxHeightInLines = 10,
+                    ),
+                    label = "配置 JSON",
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                errorMessage?.let { message ->
+                    Text(
+                        text = message,
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.sp,
+                        color = DshPalette.red(),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DshTagBadge(
+                        text = "取消",
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        onClick = if (busy) null else onDismiss,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    DshTagBadge(
+                        text = if (busy) "导入中…" else "确认导入",
+                        color = MiuixTheme.colorScheme.primary,
+                        onClick = if (busy) {
+                            null
+                        } else {
+                            { onImport(rawText.trim()) }
+                        },
+                    )
+                }
+            }
         }
     }
 }
@@ -2372,3 +3185,22 @@ private fun gatewayNodeFromProvider(
 
 private fun formatGatewayLogTime(timestampMs: Long): String =
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
+
+private fun formatGatewayLogDateTime(timestampMs: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
+
+/** 估算费用展示：固定 4 位小数，负值 / NaN 统一按 0 处理，避免出现 `$NaN`。 */
+private fun formatGatewayUsd(value: Double): String {
+    val safe = if (value.isFinite() && value > 0.0) value else 0.0
+    return "$" + String.format(Locale.US, "%.4f", safe)
+}
+
+/** Token / 请求计数的紧凑展示：万级以上折算为 K / M，避免摘要卡被长数字撑破。 */
+private fun formatGatewayCount(value: Long): String {
+    val safe = value.coerceAtLeast(0L)
+    return when {
+        safe >= 1_000_000L -> String.format(Locale.US, "%.2fM", safe / 1_000_000.0)
+        safe >= 10_000L -> String.format(Locale.US, "%.1fK", safe / 1_000.0)
+        else -> safe.toString()
+    }
+}

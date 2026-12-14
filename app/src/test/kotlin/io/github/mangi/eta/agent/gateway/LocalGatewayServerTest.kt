@@ -19,10 +19,13 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSource
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -1060,6 +1063,259 @@ class LocalGatewayServerTest {
         assertEquals(listOf("primary", "secondary"), released.toList())
     }
 
+    @Test
+    fun inboundApiKeyRequiresAuthExceptPlainHealth() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val upstreamNode = node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)
+        startGateway(
+            inboundApiKeyProvider = { "gateway-secret" },
+            allNodesProvider = { listOf(upstreamNode) },
+        ) { listOf(upstreamNode) }
+
+        val (healthCode, _) = get("/health")
+        assertEquals("plain /health must stay unauthenticated", 200, healthCode)
+
+        val (probeNoAuthCode, probeNoAuthBody) = get("/health?probe=1")
+        assertEquals(401, probeNoAuthCode)
+        assertTrue("401 body should be JSON error: $probeNoAuthBody", JSONObject(probeNoAuthBody).has("error"))
+
+        val (modelsNoAuthCode, modelsNoAuthBody) = get("/v1/models")
+        assertEquals(401, modelsNoAuthCode)
+        assertTrue("401 body should be JSON error: $modelsNoAuthBody", JSONObject(modelsNoAuthBody).has("error"))
+
+        val (chatNoAuthCode, _) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(401, chatNoAuthCode)
+        assertEquals("unauthorized request must not hit upstream", 0, upstream.requests.size)
+
+        assertEquals(
+            401,
+            request("GET", "/v1/models", headers = mapOf("Authorization" to "Bearer wrong-key")).first,
+        )
+        assertEquals(
+            200,
+            request("GET", "/v1/models", headers = mapOf("Authorization" to "Bearer gateway-secret")).first,
+        )
+        assertEquals(
+            200,
+            request("GET", "/v1/models", headers = mapOf("x-api-key" to "gateway-secret")).first,
+        )
+        assertEquals(
+            200,
+            request("GET", "/v1/models", headers = mapOf("x-goog-api-key" to "gateway-secret")).first,
+        )
+        assertEquals(
+            200,
+            request("GET", "/health?probe=1", headers = mapOf("x-api-key" to "gateway-secret")).first,
+        )
+    }
+
+    @Test
+    fun probeEndpointsCheckEnabledNodesAndSupportNodeFilter() {
+        val primary = FakeUpstream {
+            FakeResponse(status = 200, contentType = JSON_CONTENT_TYPE, chunks = listOf("""{"data":[]}"""))
+        }
+        val secondary = FakeUpstream {
+            FakeResponse(status = 500, contentType = JSON_CONTENT_TYPE, chunks = listOf("""{"error":"broken"}"""))
+        }
+        val disabledUpstream = FakeUpstream {
+            FakeResponse(status = 200, contentType = JSON_CONTENT_TYPE, chunks = listOf("""{"data":[]}"""))
+        }
+        upstreams += primary
+        upstreams += secondary
+        upstreams += disabledUpstream
+        val primaryNode = node(id = "primary", baseUrl = primary.baseUrl, priority = 0)
+        val secondaryNode = node(id = "secondary", baseUrl = secondary.baseUrl, priority = 1)
+        val disabledNode = node(id = "disabled", baseUrl = disabledUpstream.baseUrl, priority = 2)
+            .copy(enabled = false)
+        startGateway(
+            allNodesProvider = { listOf(primaryNode, secondaryNode, disabledNode) },
+        ) { listOf(primaryNode, secondaryNode) }
+
+        val (probeOneCode, probeOneBody) = post("/v1/gateway/probe", """{"nodeId":"primary"}""")
+        assertEquals(200, probeOneCode)
+        val one = JSONArray(probeOneBody)
+        assertEquals(1, one.length())
+        val primaryResult = one.getJSONObject(0)
+        assertEquals("primary", primaryResult.getString("nodeId"))
+        assertTrue(primaryResult.getBoolean("ok"))
+        assertEquals(200, primaryResult.getInt("statusCode"))
+        val sentProbe = primary.requests.single()
+        assertEquals("/v1/models", sentProbe.path)
+        assertEquals("Bearer sk-test-primary", sentProbe.headers["authorization"])
+        assertEquals(0, secondary.requests.size)
+        assertEquals(0, disabledUpstream.requests.size)
+
+        val (allCode, allBody) = get("/health?probe=1")
+        assertEquals(200, allCode)
+        val all = JSONArray(allBody)
+        assertEquals("only enabled nodes should be probed", 2, all.length())
+        val byId = (0 until all.length()).associate { index ->
+            val item = all.getJSONObject(index)
+            item.getString("nodeId") to item
+        }
+        assertTrue(byId.getValue("primary").getBoolean("ok"))
+        assertFalse(byId.getValue("secondary").getBoolean("ok"))
+        assertEquals(500, byId.getValue("secondary").getInt("statusCode"))
+        assertEquals(0, disabledUpstream.requests.size)
+    }
+
+    @Test
+    fun nonStreamUsageIsExtractedRecordedInLogAndReported() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val recorded = CopyOnWriteArrayList<Triple<String, Int, Int>>()
+        startGateway(
+            onUsageRecorded = { model, prompt, completion -> recorded += Triple(model, prompt, completion) },
+        ) { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, _) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        val log = logs.single { it.path == "/v1/chat/completions" && it.statusCode == 200 }
+        assertEquals(1, log.promptTokens)
+        assertEquals(1, log.completionTokens)
+        assertNull(log.requestSnippet)
+        assertNull(log.responseSnippet)
+        assertEquals(listOf(Triple("magpie-auto", 1, 1)), recorded.toList())
+    }
+
+    @Test
+    fun streamingUsageFromLastChunkIsExtractedAndReported() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}""" + "\n\n",
+                    """data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += upstream
+        val recorded = CopyOnWriteArrayList<Triple<String, Int, Int>>()
+        startGateway(
+            onUsageRecorded = { model, prompt, completion -> recorded += Triple(model, prompt, completion) },
+        ) { listOf(node(id = "stream", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post("/v1/chat/completions", STREAM_REQUEST)
+        assertEquals(200, code)
+        assertTrue("stream should relay final chunk: $body", body.contains("[DONE]"))
+        val log = logs.single { it.path == "/v1/chat/completions" && it.statusCode == 200 }
+        assertEquals(12, log.promptTokens)
+        assertEquals(7, log.completionTokens)
+        assertEquals(listOf(Triple("magpie-auto", 12, 7)), recorded.toList())
+    }
+
+    @Test
+    fun usageIsExtractedForAnthropicAndGeminiCompatibleResponses() {
+        val anthropicResponse =
+            """{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"model":"upstream-model","stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":6}}"""
+        val geminiResponse =
+            """{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5},"modelVersion":"upstream-model"}"""
+        val anthropic = FakeUpstream(basePath = "") {
+            FakeResponse(status = 200, contentType = JSON_CONTENT_TYPE, chunks = listOf(anthropicResponse))
+        }
+        val gemini = FakeUpstream(basePath = "") {
+            FakeResponse(status = 200, contentType = JSON_CONTENT_TYPE, chunks = listOf(geminiResponse))
+        }
+        upstreams += anthropic
+        upstreams += gemini
+        val anthropicNode = GatewayUpstreamNode(
+            id = "anthropic",
+            name = "node-anthropic",
+            baseUrl = anthropic.baseUrl,
+            apiKey = "anthropic-key",
+            modelId = "upstream-model",
+            protocol = "anthropic",
+            enabled = true,
+            priority = 0,
+        )
+        val geminiNode = GatewayUpstreamNode(
+            id = "gemini",
+            name = "node-gemini",
+            baseUrl = gemini.baseUrl,
+            apiKey = "gemini-key",
+            modelId = "upstream-model",
+            protocol = "gemini",
+            enabled = true,
+            priority = 0,
+        )
+        val recorded = CopyOnWriteArrayList<Triple<String, Int, Int>>()
+        startGateway(
+            onUsageRecorded = { model, prompt, completion -> recorded += Triple(model, prompt, completion) },
+        ) { model -> if (model == "magpie-auto") listOf(anthropicNode) else listOf(geminiNode) }
+
+        val (anthropicCode, _) = post(
+            "/v1/messages",
+            """{"model":"magpie-auto","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}""",
+        )
+        assertEquals(200, anthropicCode)
+        val (geminiCode, _) = post(
+            "/v1beta/models/magpie-fast:generateContent",
+            """{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}""",
+        )
+        assertEquals(200, geminiCode)
+
+        assertEquals(Triple("magpie-auto", 4, 6), recorded[0])
+        assertEquals(Triple("magpie-fast", 2, 3), recorded[1])
+        val anthropicLog = logs.single { it.path == "/v1/messages" && it.statusCode == 200 }
+        assertEquals(4, anthropicLog.promptTokens)
+        assertEquals(6, anthropicLog.completionTokens)
+        val geminiLog = logs.single { it.path.contains(":generateContent") && it.statusCode == 200 }
+        assertEquals(2, geminiLog.promptTokens)
+        assertEquals(3, geminiLog.completionTokens)
+    }
+
+    @Test
+    fun auditSnippetsRedactSecretsAndLimitLength() {
+        val responseBody =
+            """{"id":"chatcmpl-audit","object":"chat.completion","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7},"apiKey":"response-api-secret","token":"response-token-secret"}"""
+        val upstream = FakeUpstream {
+            FakeResponse(status = 200, contentType = JSON_CONTENT_TYPE, chunks = listOf(responseBody))
+        }
+        upstreams += upstream
+        startGateway(
+            captureAuditBodyProvider = { true },
+        ) { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val longMessage = "x".repeat(2000)
+        val requestBody =
+            """{"model":"magpie-auto","apiKey":"request-api-secret","token":"request-token-secret","secret":"request-secret-value","messages":[{"role":"user","content":"$longMessage"}]}"""
+        val (code, _) = post("/v1/chat/completions", requestBody)
+        assertEquals(200, code)
+
+        val log = logs.single { it.path == "/v1/chat/completions" && it.statusCode == 200 }
+        val requestSnippet = log.requestSnippet
+        val responseSnippet = log.responseSnippet
+        assertNotNull(requestSnippet)
+        assertNotNull(responseSnippet)
+        assertTrue("request snippet must be capped: ${requestSnippet!!.length}", requestSnippet.length <= 1024)
+        assertTrue("response snippet must be capped: ${responseSnippet!!.length}", responseSnippet.length <= 1024)
+        assertFalse(requestSnippet.contains("request-api-secret"))
+        assertFalse(requestSnippet.contains("request-token-secret"))
+        assertFalse(requestSnippet.contains("request-secret-value"))
+        assertTrue("sensitive request field should be masked: $requestSnippet", requestSnippet.contains("\"apiKey\":\"***\""))
+        assertTrue("sensitive request field should be masked: $requestSnippet", requestSnippet.contains("\"token\":\"***\""))
+        assertFalse(responseSnippet.contains("response-api-secret"))
+        assertFalse(responseSnippet.contains("response-token-secret"))
+        assertTrue("sensitive response field should be masked: $responseSnippet", responseSnippet.contains("\"apiKey\":\"***\""))
+        assertEquals(3, log.promptTokens)
+        assertEquals(4, log.completionTokens)
+    }
+
     private fun fakeJwt(accountId: String): String {
         fun encode(value: String): String = java.util.Base64.getUrlEncoder()
             .withoutPadding()
@@ -1079,6 +1335,10 @@ class LocalGatewayServerTest {
         routeGroupProvider: ((virtualModel: String) -> GatewayRouteGroup?)? = null,
         tryAcquireNode: ((node: GatewayUpstreamNode) -> Boolean)? = null,
         releaseNode: ((nodeId: String) -> Unit)? = null,
+        inboundApiKeyProvider: (() -> String)? = null,
+        captureAuditBodyProvider: (() -> Boolean)? = null,
+        allNodesProvider: (() -> List<GatewayUpstreamNode>)? = null,
+        onUsageRecorded: ((model: String, promptTokens: Int, completionTokens: Int) -> Unit)? = null,
         candidates: (String) -> List<GatewayUpstreamNode>,
     ): LocalGatewayServer {
         val gateway = LocalGatewayServer(
@@ -1099,6 +1359,10 @@ class LocalGatewayServerTest {
             routeGroupProvider = routeGroupProvider,
             tryAcquireNode = tryAcquireNode,
             releaseNode = releaseNode,
+            inboundApiKeyProvider = inboundApiKeyProvider,
+            captureAuditBodyProvider = captureAuditBodyProvider,
+            allNodesProvider = allNodesProvider,
+            onUsageRecorded = onUsageRecorded,
         )
         server = gateway
         val port = gateway.start()
@@ -1119,6 +1383,24 @@ class LocalGatewayServerTest {
             .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         return httpClient.newCall(request).execute().use { response ->
+            response.code to response.body?.string().orEmpty()
+        }
+    }
+
+    private fun request(
+        method: String,
+        path: String,
+        body: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): Pair<Int, String> {
+        val builder = Request.Builder().url("$baseUrl$path")
+        headers.forEach { (name, value) -> builder.header(name, value) }
+        if (method.equals("GET", ignoreCase = true)) {
+            builder.get()
+        } else {
+            builder.post((body ?: "").toRequestBody(JSON_MEDIA_TYPE))
+        }
+        return httpClient.newCall(builder.build()).execute().use { response ->
             response.code to response.body?.string().orEmpty()
         }
     }

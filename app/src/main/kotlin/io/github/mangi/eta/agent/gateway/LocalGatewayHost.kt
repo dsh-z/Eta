@@ -3,7 +3,15 @@ package io.github.mangi.eta.agent.gateway
 import android.content.Context
 import io.github.mangi.eta.agent.runtime.AgentRunController
 import io.github.mangi.eta.data.repository.ProviderCredentialRepository
+import io.github.mangi.eta.data.repository.TokenUsageAnalyticsRepository
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 
 /**
  * 本地原生网关的进程内生命周期宿主。
@@ -18,7 +26,8 @@ import kotlinx.coroutines.runBlocking
  */
 internal object LocalGatewayHost {
     private const val DEFAULT_PORT = 3425
-    private const val LOOPBACK_BASE_URL = "http://127.0.0.1"
+    private const val LOOPBACK_HOST = "127.0.0.1"
+    private const val LAN_BIND_ADDRESS = "0.0.0.0"
 
     /** 当前持有监听的服务器；`null` 表示未运行。所有访问都在对象锁内。 */
     private var server: LocalGatewayServer? = null
@@ -32,9 +41,15 @@ internal object LocalGatewayHost {
     private var generation = 0L
 
     private var boundPort = DEFAULT_PORT
+    private var boundHost = LOOPBACK_HOST
     private var totalRequests = 0L
     private var failoverCount = 0L
     private var lastError: String? = null
+
+    private val _probeResults = MutableStateFlow<Map<String, GatewayNodeProbeResult>>(emptyMap())
+
+    /** 最近一次主动探活结果，按节点 id 索引。 */
+    val probeResultsFlow: StateFlow<Map<String, GatewayNodeProbeResult>> = _probeResults.asStateFlow()
 
     /** 网关专用运行控制器：只用于 OAuth 令牌获取时的取消检查，随服务器实例创建与取消。 */
     private var credentialRunController: AgentRunController? = null
@@ -51,9 +66,7 @@ internal object LocalGatewayHost {
     @Synchronized
     fun ensureStarted(context: Context) {
         try {
-            WorkBuddyAuthStore.init(context)
-            ProviderCredentialRepository.init(context)
-            LocalGatewayRepository.init(context)
+            initDependencies(context)
             val config = LocalGatewayRepository.currentConfig(context)
             if (!config.autoStart || server != null) return
             startLocked(config, context)
@@ -71,9 +84,7 @@ internal object LocalGatewayHost {
         }
         var attemptedPort: Int? = null
         try {
-            WorkBuddyAuthStore.init(context)
-            ProviderCredentialRepository.init(context)
-            LocalGatewayRepository.init(context)
+            initDependencies(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
             startLocked(config, context)
@@ -103,9 +114,7 @@ internal object LocalGatewayHost {
         closeLocked()
         var attemptedPort: Int? = null
         try {
-            WorkBuddyAuthStore.init(context)
-            ProviderCredentialRepository.init(context)
-            LocalGatewayRepository.init(context)
+            initDependencies(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
             startLocked(config, context)
@@ -124,6 +133,7 @@ internal object LocalGatewayHost {
         val runController = AgentRunController()
         credentialRunController = runController
         val nextServer = LocalGatewayServer(
+            bindAddress = if (config.bindLan) LAN_BIND_ADDRESS else LOOPBACK_HOST,
             port = config.preferredPort,
             candidateProvider = { virtualModel ->
                 val selected = LocalGatewayRepository.selectCandidateNodes(virtualModel)
@@ -143,7 +153,24 @@ internal object LocalGatewayHost {
                     LocalGatewayRepository.markNodeFailed(nodeId, cooldownMs)
                 }
             },
-            onRequestLog = { log -> recordRequest(log, requestGeneration) },
+            onRequestLog = { log ->
+                val enriched = if (log.promptTokens > 0 || log.completionTokens > 0) {
+                    val estimatedUsd = runCatching {
+                        runBlocking {
+                            TokenUsageAnalyticsRepository.estimateSingleModelCost(
+                                context = configContext,
+                                apiModelId = log.virtualModel,
+                                inputTokens = log.promptTokens.coerceAtLeast(0).toLong(),
+                                outputTokens = log.completionTokens.coerceAtLeast(0).toLong(),
+                            ).estimatedUsd
+                        }
+                    }.getOrNull()
+                    if (estimatedUsd != null) log.copy(estimatedUsd = estimatedUsd) else log
+                } else {
+                    log
+                }
+                recordRequest(enriched, requestGeneration)
+            },
             workBuddySessionProvider = { sessionId ->
                 WorkBuddyAuthStore.getSession(configContext, sessionId)
             },
@@ -202,6 +229,16 @@ internal object LocalGatewayHost {
             releaseNode = { nodeId ->
                 rateLimiter.release(nodeId)
             },
+            inboundApiKeyProvider = {
+                LocalGatewayRepository.currentConfig().inboundApiKey
+            },
+            captureAuditBodyProvider = {
+                LocalGatewayRepository.currentConfig().captureAuditBody
+            },
+            allNodesProvider = { allGatewayNodes() },
+            onUsageRecorded = { model, promptTokens, completionTokens ->
+                recordUsage(configContext, model, promptTokens, completionTokens)
+            },
         )
 
         val actualPort = try {
@@ -217,9 +254,111 @@ internal object LocalGatewayHost {
         totalRequests = 0L
         failoverCount = 0L
         boundPort = actualPort.takeIf { it > 0 } ?: nextServer.actualPort
+        boundHost = if (config.bindLan) resolveLanIpv4() ?: LOOPBACK_HOST else LOOPBACK_HOST
         lastError = null
         publishStatus()
     }
+
+    /**
+     * 保存配置并热应用。
+     *
+     * `inboundApiKey` / `captureAuditBody` / 路由分组等由 Provider 动态读取，无需重启；
+     * 仅当 `preferredPort`、`bindLan` 或 `cooldownSeconds` 变化且网关正在运行时平滑重启。
+     */
+    @Synchronized
+    fun saveConfigAndApply(context: Context, newConfig: LocalGatewayConfig) {
+        initDependencies(context)
+        val previous = LocalGatewayRepository.currentConfig(context)
+        LocalGatewayRepository.saveConfig(context, newConfig)
+        val requiresRestart = previous.preferredPort != newConfig.preferredPort ||
+            previous.bindLan != newConfig.bindLan ||
+            previous.cooldownSeconds != newConfig.cooldownSeconds
+        if (requiresRestart && server != null) {
+            restart(context)
+        }
+    }
+
+    /**
+     * 主动探测已启用节点（可只探指定 [nodeId]），结果同时更新 [probeResultsFlow]。
+     * 网关未运行时也会临时复用服务器探测逻辑，保证设置页随时可测连通性。
+     */
+    suspend fun probeNodes(context: Context, nodeId: String? = null): List<GatewayNodeProbeResult> =
+        withContext(Dispatchers.IO) {
+            initDependencies(context)
+            val current = synchronized(this@LocalGatewayHost) { server }
+            val results = if (current != null) {
+                current.probeNodes(nodeId)
+            } else {
+                val transient = LocalGatewayServer(
+                    bindAddress = LOOPBACK_HOST,
+                    port = 0,
+                    candidateProvider = { emptyList() },
+                    allNodesProvider = { allGatewayNodes() },
+                )
+                try {
+                    transient.probeNodes(nodeId)
+                } finally {
+                    runCatching { transient.close() }
+                }
+            }
+            val updated = if (nodeId.isNullOrBlank()) {
+                results.associateBy { it.nodeId }
+            } else {
+                _probeResults.value + results.associateBy { it.nodeId }
+            }
+            _probeResults.value = updated
+            results
+        }
+
+    private fun initDependencies(context: Context) {
+        WorkBuddyAuthStore.init(context)
+        ProviderCredentialRepository.init(context)
+        LocalGatewayRepository.init(context)
+        LocalGatewayUsageStore.init(context)
+    }
+
+    private fun allGatewayNodes(): List<GatewayUpstreamNode> =
+        LocalGatewayRepository.currentConfig().groups
+            .flatMap { it.nodes }
+            .distinctBy { it.id }
+
+    private fun recordUsage(
+        context: Context,
+        model: String,
+        promptTokens: Int,
+        completionTokens: Int,
+    ) {
+        runCatching {
+            val estimatedUsd = runBlocking {
+                TokenUsageAnalyticsRepository.estimateSingleModelCost(
+                    context = context.applicationContext ?: context,
+                    apiModelId = model,
+                    inputTokens = promptTokens.coerceAtLeast(0).toLong(),
+                    outputTokens = completionTokens.coerceAtLeast(0).toLong(),
+                ).estimatedUsd
+            }
+            LocalGatewayUsageStore.record(model, promptTokens, completionTokens, estimatedUsd)
+        }
+    }
+
+    /** 尝试获取本机局域网 IPv4；优先站点本地地址，取不到返回 null 由调用方回退环回地址。 */
+    private fun resolveLanIpv4(): String? = runCatching {
+        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+        val candidates = mutableListOf<Pair<String, Boolean>>()
+        while (interfaces.hasMoreElements()) {
+            val network = interfaces.nextElement()
+            if (!network.isUp || network.isLoopback) continue
+            val addresses = network.inetAddresses
+            while (addresses.hasMoreElements()) {
+                val address = addresses.nextElement()
+                if (address !is Inet4Address) continue
+                if (address.isLoopbackAddress || address.isLinkLocalAddress) continue
+                val host = address.hostAddress?.takeIf { it.isNotBlank() } ?: continue
+                candidates += host to address.isSiteLocalAddress
+            }
+        }
+        candidates.firstOrNull { it.second }?.first ?: candidates.firstOrNull()?.first
+    }.getOrNull()
 
     /** 调用方必须持有对象锁；关闭失败不阻断后续重启。 */
     private fun closeLocked() {
@@ -263,7 +402,7 @@ internal object LocalGatewayHost {
             LocalGatewayRuntimeStatus(
                 running = server != null,
                 port = boundPort,
-                baseUrl = "$LOOPBACK_BASE_URL:$boundPort/v1",
+                baseUrl = "http://$boundHost:$boundPort/v1",
                 totalRequests = totalRequests,
                 failoverCount = failoverCount,
                 lastError = lastError,

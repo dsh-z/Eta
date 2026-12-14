@@ -36,6 +36,9 @@ class LocalGatewayRoutingTest {
             .edit()
             .clear()
             .commit()
+        // 用量统计是另一个 SharedPreferences，同样要清干净。
+        usagePrefs().edit().clear().commit()
+        LocalGatewayUsageStore.resetForTests()
         LocalGatewayRepository.resetForTests()
         LocalGatewayRepository.init(context)
     }
@@ -43,11 +46,13 @@ class LocalGatewayRoutingTest {
     @After
     fun tearDown() {
         LocalGatewayRepository.resetForTests()
+        LocalGatewayUsageStore.resetForTests()
         if (::context.isInitialized) {
             context.getSharedPreferences("eta_local_gateway_v1", Context.MODE_PRIVATE)
                 .edit()
                 .clear()
                 .commit()
+            usagePrefs().edit().clear().commit()
         }
     }
 
@@ -650,7 +655,229 @@ class LocalGatewayRoutingTest {
         assertEquals(status, LocalGatewayRepository.statusFlow.value)
     }
 
+    @Test
+    fun usageStoreAggregatesPerModelAndTotals() {
+        LocalGatewayUsageStore.init(context)
+
+        LocalGatewayUsageStore.record("magpie-auto", 120L, 80L, 0.25)
+        LocalGatewayUsageStore.record("magpie-auto", 100L, 40L, 0.15)
+        LocalGatewayUsageStore.record("claude-sonnet-4", 30L, 10L, 0.02)
+        // 脏数据（负数 / NaN）按 0 处理，不能把统计减成负数，也不能污染序列化。
+        LocalGatewayUsageStore.record("magpie-auto", -5L, -1L, Double.NaN)
+
+        val summary = LocalGatewayUsageStore.summaryFlow.value
+        assertEquals(4L, summary.totalRequests)
+        assertEquals(250L, summary.totalPromptTokens)
+        assertEquals(130L, summary.totalCompletionTokens)
+        assertEquals(0.42, summary.totalEstimatedUsd, 1e-9)
+
+        // 按请求数降序，同数量按模型名升序。
+        assertEquals(listOf("magpie-auto", "claude-sonnet-4"), summary.byModel.map { it.model })
+        val magpie = summary.byModel.first()
+        assertEquals(3L, magpie.requests)
+        assertEquals(220L, magpie.promptTokens)
+        assertEquals(120L, magpie.completionTokens)
+        assertEquals(0.40, magpie.estimatedUsd, 1e-9)
+
+        // 空模型名归入 unknown 桶，而不是丢弃。
+        LocalGatewayUsageStore.record("  ", 1L, 1L, 0.0)
+        assertTrue(
+            LocalGatewayUsageStore.summaryFlow.value.byModel
+                .any { it.model == LocalGatewayUsageStore.UNKNOWN_MODEL },
+        )
+
+        // Int 重载（上游解析出的计数就是 Int）与 Long 版本口径一致。
+        LocalGatewayUsageStore.record("int-overload", 10, 5, 0.1)
+        val intEntry = LocalGatewayUsageStore.summaryFlow.value.byModel
+            .first { it.model == "int-overload" }
+        assertEquals(1L, intEntry.requests)
+        assertEquals(10L, intEntry.promptTokens)
+        assertEquals(5L, intEntry.completionTokens)
+        assertEquals(0.1, intEntry.estimatedUsd, 1e-9)
+    }
+
+    @Test
+    fun usageStorePersistsAcrossProcessRestartAndClearsOnDemand() {
+        LocalGatewayUsageStore.init(context)
+        LocalGatewayUsageStore.record("magpie-auto", 200L, 50L, 0.5)
+        LocalGatewayUsageStore.record("claude-sonnet-4", 10L, 5L, 0.01)
+
+        // 模拟进程重启：只清内存，磁盘上的聚合结果仍应被 init 重新加载。
+        LocalGatewayUsageStore.resetForTests()
+        assertTrue(LocalGatewayUsageStore.summaryFlow.value.byModel.isEmpty())
+
+        LocalGatewayUsageStore.init(context)
+        val restored = LocalGatewayUsageStore.summaryFlow.value
+        assertEquals(2L, restored.totalRequests)
+        assertEquals(210L, restored.totalPromptTokens)
+        assertEquals(55L, restored.totalCompletionTokens)
+        assertEquals(0.51, restored.totalEstimatedUsd, 1e-9)
+        // 两个模型请求数相同，按模型名升序；磁盘里的顺序不重要。
+        assertEquals(listOf("claude-sonnet-4", "magpie-auto"), restored.byModel.map { it.model })
+
+        // 重复 init 不能把同一份磁盘历史加两次。
+        LocalGatewayUsageStore.init(context)
+        assertEquals(2L, LocalGatewayUsageStore.summaryFlow.value.totalRequests)
+
+        // 清空后内存立即归零，磁盘数据也必须删除，重启也不能恢复。
+        LocalGatewayUsageStore.clear(context)
+        assertTrue(LocalGatewayUsageStore.summaryFlow.value.byModel.isEmpty())
+        assertNull(usagePrefs().getString("usage_json", null))
+
+        LocalGatewayUsageStore.resetForTests()
+        LocalGatewayUsageStore.init(context)
+        assertEquals(0L, LocalGatewayUsageStore.summaryFlow.value.totalRequests)
+        assertTrue(LocalGatewayUsageStore.summaryFlow.value.byModel.isEmpty())
+    }
+
+    @Test
+    fun usageStoreKeepsRecordedCountersWhenInitHappensLater() {
+        // 先记用量再 init（网关先接请求、UI 后初始化）：内存计数不能被磁盘历史覆盖掉。
+        LocalGatewayUsageStore.resetForTests()
+        LocalGatewayUsageStore.record("magpie-auto", 7L, 3L, 0.01)
+        assertEquals(1L, LocalGatewayUsageStore.currentSummary().totalRequests)
+
+        LocalGatewayUsageStore.init(context)
+
+        val summary = LocalGatewayUsageStore.currentSummary()
+        assertEquals(1L, summary.totalRequests)
+        assertEquals(7L, summary.totalPromptTokens)
+        assertEquals(3L, summary.totalCompletionTokens)
+        assertEquals(0.01, summary.totalEstimatedUsd, 1e-9)
+    }
+
+    @Test
+    fun exportConfigJsonRedactsStaticKeysAndInboundKey() {
+        val config = LocalGatewayConfig(
+            autoStart = false,
+            preferredPort = 4567,
+            groups = listOf(
+                GatewayRouteGroup(
+                    virtualModel = "magpie-auto",
+                    nodes = listOf(
+                        node("static", priority = 0).copy(apiKey = "sk-static-secret"),
+                        node("oauth", priority = 1)
+                            .copy(apiKey = "provider-123", authMode = "openai_chatgpt"),
+                        node("wb", priority = 2)
+                            .copy(apiKey = "wb-channel-id", protocol = "workbuddy"),
+                    ),
+                ),
+            ),
+            cooldownSeconds = 12,
+            bindLan = true,
+            inboundApiKey = "gw-inbound-secret",
+            captureAuditBody = true,
+        )
+        LocalGatewayRepository.saveConfig(context, config)
+
+        val exported = LocalGatewayRepository.exportConfigJson()
+
+        // 明文密钥不能出现在导出结果里。
+        assertFalse(exported.contains("sk-static-secret"))
+        assertFalse(exported.contains("gw-inbound-secret"))
+
+        val masked = decodeConfig(exported)
+        assertEquals("", masked.inboundApiKey)
+        assertEquals(
+            listOf("", "provider-123", "wb-channel-id"),
+            masked.groups.single().nodes.map { it.apiKey },
+        )
+        // 脱敏只动密钥：路由结构与非敏感字段必须原样保留。
+        assertEquals(config.preferredPort, masked.preferredPort)
+        assertEquals(config.cooldownSeconds, masked.cooldownSeconds)
+        assertEquals(config.bindLan, masked.bindLan)
+        assertEquals(config.captureAuditBody, masked.captureAuditBody)
+        assertEquals(
+            config.groups.single().nodes.map { Triple(it.id, it.protocol, it.priority) },
+            masked.groups.single().nodes.map { Triple(it.id, it.protocol, it.priority) },
+        )
+
+        // 显式 includeApiKeys = true 时导出完整配置（要在导入覆盖内存配置之前比对）。
+        val fullExport = LocalGatewayRepository.exportConfigJson(includeApiKeys = true)
+        assertTrue(fullExport.contains("sk-static-secret"))
+        assertTrue(fullExport.contains("gw-inbound-secret"))
+        assertEquals(config, decodeConfig(fullExport))
+
+        // 脱敏后的配置可以原样导入回去（OAuth / WorkBuddy 的标识不会丢）。
+        val imported = LocalGatewayRepository.importConfigJson(context, exported)
+        assertTrue(imported.isSuccess)
+        assertEquals(masked, imported.getOrNull())
+        assertEquals(masked, LocalGatewayRepository.configFlow.value)
+    }
+
+    @Test
+    fun importConfigJsonReplacesConfigPersistsAndRejectsInvalidPayloads() {
+        val original = LocalGatewayConfig(
+            autoStart = false,
+            preferredPort = 4567,
+            groups = listOf(
+                GatewayRouteGroup(
+                    virtualModel = "magpie-auto",
+                    strategy = "weighted",
+                    modelAliases = listOf("magpie"),
+                    nodes = listOf(
+                        node("a", priority = 0, weight = 3).copy(apiKey = "sk-a"),
+                        node("b", priority = 1, weight = 1),
+                    ),
+                    overrideTemperature = 0.3,
+                ),
+            ),
+            cooldownSeconds = 12,
+            bindLan = true,
+            inboundApiKey = "gw-inbound",
+            captureAuditBody = true,
+        )
+        LocalGatewayRepository.saveConfig(context, original)
+        val exported = LocalGatewayRepository.exportConfigJson(includeApiKeys = true)
+
+        // 换成另一份配置，验证导入是整体替换而不是合并。
+        LocalGatewayRepository.saveConfig(context, LocalGatewayConfig(preferredPort = 4999))
+        assertEquals(4999, LocalGatewayRepository.configFlow.value.preferredPort)
+
+        val result = LocalGatewayRepository.importConfigJson(context, exported)
+        assertTrue(result.isSuccess)
+        assertEquals(original, result.getOrNull())
+        assertEquals(original, LocalGatewayRepository.configFlow.value)
+
+        // 持久化：模拟重启后应读到导入的配置。
+        LocalGatewayRepository.resetForTests()
+        LocalGatewayRepository.init(context)
+        assertEquals(original, LocalGatewayRepository.currentConfig())
+
+        val current = LocalGatewayRepository.configFlow.value
+        assertTrue(LocalGatewayRepository.importConfigJson(context, "   ").isFailure)
+        assertTrue(LocalGatewayRepository.importConfigJson(context, "{not json").isFailure)
+        assertTrue(
+            LocalGatewayRepository.importConfigJson(context, """{"preferredPort":70000}""").isFailure,
+        )
+        assertTrue(
+            LocalGatewayRepository.importConfigJson(
+                context,
+                """
+                    {"groups":[{"virtualModel":"g","nodes":[
+                      {"id":"n","name":"n","baseUrl":"ftp://example.com","apiKey":"k","modelId":"m"}
+                    ]}]}
+                """.trimIndent(),
+            ).isFailure,
+        )
+        assertTrue(
+            LocalGatewayRepository.importConfigJson(
+                context,
+                """{"groups":[{"virtualModel":"","nodes":[]}]}""",
+            ).isFailure,
+        )
+        // 校验失败的导入不能改动当前配置。
+        assertEquals(current, LocalGatewayRepository.configFlow.value)
+        assertEquals(original, LocalGatewayRepository.currentConfig())
+    }
+
     private fun prefs() = context.getSharedPreferences("eta_local_gateway_v1", Context.MODE_PRIVATE)
+
+    private fun usagePrefs() =
+        context.getSharedPreferences("eta_local_gateway_usage_v1", Context.MODE_PRIVATE)
+
+    private fun decodeConfig(raw: String): LocalGatewayConfig = Json { ignoreUnknownKeys = true }
+        .decodeFromString(LocalGatewayConfig.serializer(), raw)
 
     private class TestSecretVaultCipher : SecretVaultCipher {
         override fun encrypt(plain: String): String =

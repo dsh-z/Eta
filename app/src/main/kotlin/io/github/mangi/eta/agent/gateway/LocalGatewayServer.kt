@@ -78,6 +78,14 @@ internal class LocalGatewayServer(
     private val tryAcquireNode: ((node: GatewayUpstreamNode) -> Boolean)? = null,
     /** 与 [tryAcquireNode] 成对调用：节点单次请求结束（含流式结束或异常）后释放限流槽位。 */
     private val releaseNode: ((nodeId: String) -> Unit)? = null,
+    /** 入站鉴权 Key 提供器；返回非空时校验除无探活参数 GET /health 外的所有请求。 */
+    private val inboundApiKeyProvider: (() -> String)? = null,
+    /** 是否截取脱敏后的请求/响应摘要写入审计日志。 */
+    private val captureAuditBodyProvider: (() -> Boolean)? = null,
+    /** 主动探活使用的全部节点；缺省回退到 [candidateProvider]。 */
+    private val allNodesProvider: (() -> List<GatewayUpstreamNode>)? = null,
+    /** usage 提取成功后回调：模型名、prompt tokens、completion tokens。 */
+    private val onUsageRecorded: ((model: String, promptTokens: Int, completionTokens: Int) -> Unit)? = null,
 ) : AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -89,6 +97,9 @@ internal class LocalGatewayServer(
         0, 16, 60L, TimeUnit.SECONDS, SynchronousQueue<Runnable>(),
     ) { runnable -> Thread(runnable, "eta-gateway-http-${threadIds.incrementAndGet()}").apply { isDaemon = true } }
     private val acceptThread = Thread(::acceptLoop, "eta-gateway-accept").apply { isDaemon = true }
+    private val probeClient: OkHttpClient by lazy {
+        httpClient.newBuilder().callTimeout(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
+    }
 
     /** 实际绑定成功的端口；未启动时为 -1。 */
     @Volatile
@@ -156,21 +167,35 @@ internal class LocalGatewayServer(
                     writeSimpleResponse(output, 400, errorJson("bad request"), keepAlive = false)
                     return
                 }
-                val path = parsed.request.path
-                val geminiRoute = if (parsed.request.method == "POST") parseGeminiModelRoute(path) else null
+                val request = parsed.request
+                if (!isInboundAuthorized(request)) {
+                    writeSimpleResponse(output, 401, errorJson("unauthorized"), parsed.keepAlive)
+                    if (!parsed.keepAlive) return
+                    continue
+                }
+                val path = request.path
+                val geminiRoute = if (request.method == "POST") parseGeminiModelRoute(path) else null
                 when {
-                    parsed.request.method == "GET" && path == "/health" ->
-                        writeSimpleResponse(output, 200, healthBody(), parsed.keepAlive)
-                    parsed.request.method == "GET" && path == "/v1/models" ->
+                    request.method == "GET" && path == "/health" -> {
+                        val body = if (isHealthProbeRequest(request)) {
+                            probeResultsJson(probeNodes())
+                        } else {
+                            healthBody()
+                        }
+                        writeSimpleResponse(output, 200, body, parsed.keepAlive)
+                    }
+                    request.method == "GET" && path == "/v1/models" ->
                         writeSimpleResponse(output, 200, modelsBody(), parsed.keepAlive)
-                    parsed.request.method == "POST" && path == "/v1/chat/completions" ->
-                        handleChatCompletions(parsed.request, output, parsed.keepAlive)
-                    parsed.request.method == "POST" && path == "/v1/messages" ->
-                        handleMessages(parsed.request, output, parsed.keepAlive)
-                    parsed.request.method == "POST" && path == "/v1/responses" ->
-                        handleResponses(parsed.request, output, parsed.keepAlive)
+                    request.method == "POST" && path == "/v1/gateway/probe" ->
+                        handleProbe(request, output, parsed.keepAlive)
+                    request.method == "POST" && path == "/v1/chat/completions" ->
+                        handleChatCompletions(request, output, parsed.keepAlive)
+                    request.method == "POST" && path == "/v1/messages" ->
+                        handleMessages(request, output, parsed.keepAlive)
+                    request.method == "POST" && path == "/v1/responses" ->
+                        handleResponses(request, output, parsed.keepAlive)
                     geminiRoute != null ->
-                        handleGemini(parsed.request, geminiRoute.first, geminiRoute.second, output, parsed.keepAlive)
+                        handleGemini(request, geminiRoute.first, geminiRoute.second, output, parsed.keepAlive)
                     else -> writeSimpleResponse(output, 404, errorJson("not found"), parsed.keepAlive)
                 }
                 if (!parsed.keepAlive) return
@@ -186,6 +211,145 @@ internal class LocalGatewayServer(
     // ---------------------------------------------------------------- routes
 
     private fun healthBody(): String = """{"ok":true,"gateway":"eta-local-gateway"}"""
+
+    /**
+     * 入站鉴权：未配置 Key 时全部放行；配置后仅豁免无探活参数的 `GET /health`。
+     * 支持 `Authorization: Bearer <key>`、`x-api-key`、`x-goog-api-key` 三种携带方式。
+     */
+    private fun isInboundAuthorized(request: HttpRequest): Boolean {
+        val provider = inboundApiKeyProvider ?: return true
+        val expected = try {
+            provider().trim()
+        } catch (_: Throwable) {
+            // 提供器异常时 fail-closed：拒绝访问，避免鉴权配置读取失败导致接口裸奔。
+            return false
+        }
+        if (expected.isEmpty()) return true
+        if (request.method == "GET" && request.path == "/health" && queryParameter(request.query, "probe") == null) {
+            return true
+        }
+        val authorization = request.headers["authorization"].orEmpty().trim()
+        if (authorization.startsWith("Bearer ", ignoreCase = true) &&
+            authorization.substring(BEARER_PREFIX_LENGTH).trim() == expected
+        ) {
+            return true
+        }
+        if (request.headers["x-api-key"].orEmpty().trim() == expected) return true
+        if (request.headers["x-goog-api-key"].orEmpty().trim() == expected) return true
+        return false
+    }
+
+    private fun isHealthProbeRequest(request: HttpRequest): Boolean =
+        request.method == "GET" &&
+            request.path == "/health" &&
+            queryParameter(request.query, "probe") == "1"
+
+    private fun queryParameter(query: String, name: String): String? {
+        if (query.isEmpty()) return null
+        return query.split('&').firstNotNullOfOrNull { pair ->
+            val key = pair.substringBefore('=')
+            if (key.equals(name, ignoreCase = true)) {
+                val raw = pair.substringAfter('=', "")
+                runCatching { URLDecoder.decode(raw, Charsets.UTF_8) }.getOrDefault(raw)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun handleProbe(request: HttpRequest, output: OutputStream, keepAlive: Boolean) {
+        val bodyText = request.body.toString(Charsets.UTF_8).trim()
+        val nodeId = if (bodyText.isEmpty()) {
+            null
+        } else {
+            val payload = parseJsonBody(request, output, keepAlive) ?: return
+            (payload["nodeId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        writeSimpleResponse(output, 200, probeResultsJson(probeNodes(nodeId)), keepAlive)
+    }
+
+    /**
+     * 对已启用节点发轻量探测请求（`/models` 或 `/v1/models`，5 秒超时）。
+     * [nodeId] 非空时只探测指定节点；供宿主与 HTTP 探活入口直接复用。
+     */
+    internal fun probeNodes(nodeId: String? = null): List<GatewayNodeProbeResult> {
+        val source = runCatching { allNodesProvider?.invoke() }.getOrNull()
+            ?: runCatching { candidateProvider(nodeId.orEmpty()) }.getOrNull().orEmpty()
+        val enabled = source.filter { it.enabled }.distinctBy { it.id }
+        val targets = if (nodeId.isNullOrBlank()) enabled else enabled.filter { it.id == nodeId }
+        return targets.map { probeNode(it) }
+    }
+
+    private fun probeNode(node: GatewayUpstreamNode): GatewayNodeProbeResult {
+        val startedAt = System.currentTimeMillis()
+        var statusCode = 0
+        var errorMessage: String? = null
+        var ok = false
+        try {
+            val request = buildProbeRequest(node)
+            probeClient.newCall(request).execute().use { response ->
+                statusCode = response.code
+                ok = statusCode in 200..299
+                if (!ok) errorMessage = "HTTP $statusCode"
+            }
+        } catch (failure: Exception) {
+            errorMessage = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
+        }
+        return GatewayNodeProbeResult(
+            nodeId = node.id,
+            nodeName = node.name,
+            ok = ok,
+            statusCode = statusCode,
+            latencyMs = System.currentTimeMillis() - startedAt,
+            errorMessage = errorMessage,
+        )
+    }
+
+    private fun buildProbeRequest(node: GatewayUpstreamNode): Request {
+        val base = node.baseUrl.trim().trimEnd('/')
+        val protocol = node.protocol.lowercase(Locale.ROOT)
+        val builder = Request.Builder()
+        when (protocol) {
+            PROTOCOL_ANTHROPIC -> {
+                val root = if (base.endsWith("/v1", ignoreCase = true)) base else "$base/v1"
+                builder.url("$root/models")
+                if (node.apiKey.isNotBlank()) builder.header("x-api-key", node.apiKey)
+                builder.header("anthropic-version", ANTHROPIC_VERSION)
+            }
+            PROTOCOL_GEMINI -> {
+                val root = if (base.endsWith("/v1beta", ignoreCase = true)) base else "$base/v1beta"
+                builder.url("$root/models")
+                if (node.apiKey.isNotBlank()) builder.header("x-goog-api-key", node.apiKey)
+            }
+            PROTOCOL_WORKBUDDY -> {
+                val root = if (base.endsWith("/v2", ignoreCase = true)) base else "$base/v2"
+                builder.url("$root/models")
+            }
+            else -> {
+                val root = if (base.endsWith("/v1", ignoreCase = true) || base.endsWith("/v1beta", ignoreCase = true)) {
+                    base
+                } else {
+                    "$base/v1"
+                }
+                builder.url("$root/models")
+                if (node.apiKey.isNotBlank()) builder.header("Authorization", "Bearer ${node.apiKey}")
+            }
+        }
+        return builder.header("Accept", "application/json").get().build()
+    }
+
+    private fun probeResultsJson(results: List<GatewayNodeProbeResult>): String = buildJsonArray {
+        results.forEach { result ->
+            add(buildJsonObject {
+                put("nodeId", result.nodeId)
+                put("nodeName", result.nodeName)
+                put("ok", result.ok)
+                put("statusCode", result.statusCode)
+                put("latencyMs", result.latencyMs)
+                result.errorMessage?.let { put("errorMessage", it) } ?: put("errorMessage", JsonNull)
+            })
+        }
+    }.toString()
 
     private fun modelsBody(): String {
         val models = virtualModelsProvider().ifEmpty { listOf(DEFAULT_VIRTUAL_MODEL) }
@@ -293,6 +457,8 @@ internal class LocalGatewayServer(
         }
         val startedAt = System.currentTimeMillis()
         val routeGroup = routeGroupProvider?.invoke(virtualModel)
+        val captureAudit = shouldCaptureAuditBody()
+        val requestSnippet = if (captureAudit) redactSnippet(payload.toString()) else null
         var lastError: String? = null
         var anyAttempted = false
         var rateLimitedCount = 0
@@ -322,6 +488,8 @@ internal class LocalGatewayServer(
                         kind = kind,
                         path = path,
                         onHeadersCommitted = { clientCommitted = true },
+                        requestSnippet = requestSnippet,
+                        captureAudit = captureAudit,
                     )) {
                         is WorkBuddyOutcome.Done -> return
                         is WorkBuddyOutcome.Failover -> lastError = outcome.message
@@ -342,6 +510,8 @@ internal class LocalGatewayServer(
                         attemptIndex = attemptIndex,
                         path = path,
                         onHeadersCommitted = { clientCommitted = true },
+                        requestSnippet = requestSnippet,
+                        captureAudit = captureAudit,
                     )) {
                         is OAuthOutcome.Done -> return
                         is OAuthOutcome.Failover -> lastError = outcome.message
@@ -373,6 +543,8 @@ internal class LocalGatewayServer(
                         relayStream(
                             response, output, node, kind, virtualModel, attemptIndex, elapsed, keepAlive, path,
                             onHeadersCommitted = { clientCommitted = true },
+                            requestSnippet = requestSnippet,
+                            captureAudit = captureAudit,
                         )
                         // 流完整结束才算节点成功；中途断流由 catch 统一标记失败一次。
                         onNodeResult(node.id, true)
@@ -380,7 +552,15 @@ internal class LocalGatewayServer(
                         val text = response.body?.string().orEmpty()
                         val finalBody = convertNonStreamResponse(kind, node.protocol, text, virtualModel)
                         onNodeResult(node.id, true)
-                        logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
+                        val totals = extractUsageFromResponse(text, finalBody).toTotals()
+                        recordUsage(virtualModel.ifBlank { node.modelId }, totals)
+                        logRequest(
+                            virtualModel, node, 200, elapsed, attemptIndex > 0, path = path,
+                            promptTokens = totals.promptTokens,
+                            completionTokens = totals.completionTokens,
+                            requestSnippet = requestSnippet,
+                            responseSnippet = if (captureAudit) redactSnippet(finalBody) else null,
+                        )
                         clientCommitted = true
                         writeSimpleResponse(output, 200, finalBody, keepAlive)
                     }
@@ -396,6 +576,7 @@ internal class LocalGatewayServer(
                         virtualModel, node, 200, System.currentTimeMillis() - startedAt, attemptIndex > 0,
                         path = path,
                         errorMessage = "stream aborted after response committed: ${failure.message}",
+                        requestSnippet = requestSnippet,
                     )
                     throw failure
                 }
@@ -568,6 +749,8 @@ internal class LocalGatewayServer(
         kind: InboundKind,
         path: String,
         onHeadersCommitted: () -> Unit,
+        requestSnippet: String?,
+        captureAudit: Boolean,
     ): WorkBuddyOutcome {
         var session: WorkBuddySession = workBuddySessionProvider?.invoke(node.apiKey)
             ?: run {
@@ -611,13 +794,23 @@ internal class LocalGatewayServer(
                     relayStream(
                         response, output, node, kind, virtualModel, attemptIndex, elapsed, keepAlive, path,
                         onHeadersCommitted = onHeadersCommitted,
+                        requestSnippet = requestSnippet,
+                        captureAudit = captureAudit,
                     )
                     onNodeResult(node.id, true)
                 } else {
                     val text = response.body?.string().orEmpty()
                     val finalBody = convertNonStreamResponse(kind, node.protocol, text, virtualModel)
                     onNodeResult(node.id, true)
-                    logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
+                    val totals = extractUsageFromResponse(text, finalBody).toTotals()
+                    recordUsage(virtualModel.ifBlank { node.modelId }, totals)
+                    logRequest(
+                        virtualModel, node, 200, elapsed, attemptIndex > 0, path = path,
+                        promptTokens = totals.promptTokens,
+                        completionTokens = totals.completionTokens,
+                        requestSnippet = requestSnippet,
+                        responseSnippet = if (captureAudit) redactSnippet(finalBody) else null,
+                    )
                     onHeadersCommitted()
                     writeSimpleResponse(output, 200, finalBody, keepAlive)
                 }
@@ -654,6 +847,8 @@ internal class LocalGatewayServer(
         attemptIndex: Int,
         path: String,
         onHeadersCommitted: () -> Unit,
+        requestSnippet: String?,
+        captureAudit: Boolean,
     ): OAuthOutcome {
         val provider = oauthTokenProvider ?: run {
             onNodeResult(node.id, false)
@@ -721,6 +916,8 @@ internal class LocalGatewayServer(
                                 onHeadersCommitted()
                             },
                             rawPassThrough = codexResponsesMode && kind == InboundKind.RESPONSES,
+                            requestSnippet = requestSnippet,
+                            captureAudit = captureAudit,
                         )
                         onNodeResult(node.id, true)
                     } else {
@@ -731,7 +928,15 @@ internal class LocalGatewayServer(
                             convertNonStreamResponse(kind, node.protocol, text, virtualModel)
                         }
                         onNodeResult(node.id, true)
-                        logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
+                        val totals = extractUsageFromResponse(text, finalBody).toTotals()
+                        recordUsage(virtualModel.ifBlank { node.modelId }, totals)
+                        logRequest(
+                            virtualModel, node, 200, elapsed, attemptIndex > 0, path = path,
+                            promptTokens = totals.promptTokens,
+                            completionTokens = totals.completionTokens,
+                            requestSnippet = requestSnippet,
+                            responseSnippet = if (captureAudit) redactSnippet(finalBody) else null,
+                        )
                         clientCommitted = true
                         onHeadersCommitted()
                         writeSimpleResponse(output, 200, finalBody, keepAlive)
@@ -749,6 +954,7 @@ internal class LocalGatewayServer(
                         virtualModel, node, 200, System.currentTimeMillis() - startedAt, attemptIndex > 0,
                         path = path,
                         errorMessage = "stream aborted after response committed: ${failure.message}",
+                        requestSnippet = requestSnippet,
                     )
                     throw failure
                 }
@@ -1010,9 +1216,28 @@ internal class LocalGatewayServer(
         path: String,
         onHeadersCommitted: () -> Unit,
         rawPassThrough: Boolean = false,
+        requestSnippet: String? = null,
+        captureAudit: Boolean = false,
     ) {
         val source = response.body?.source() ?: throw IOException("empty upstream body")
-        logRequest(virtualModel, node, 200, elapsedMs, attemptIndex > 0, path = path)
+        val usageAccumulator = UsageAccumulator()
+        val auditBuffer = if (captureAudit) StringBuilder() else null
+
+        fun captureLine(line: String) {
+            val buffer = auditBuffer ?: return
+            if (buffer.length < MAX_AUDIT_CAPTURE_CHARS) buffer.append(line).append('\n')
+        }
+
+        fun observeLine(line: String) {
+            captureLine(line)
+            val trimmed = line.trimStart()
+            if (!trimmed.startsWith("data:")) return
+            val data = trimmed.removePrefix("data:").trim()
+            if (data.isEmpty() || data == "[DONE]") return
+            val event = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return
+            usageAccumulator.observe(event)
+        }
+
         val head = StringBuilder()
             .append("HTTP/1.1 200 OK\r\n")
             .append("Content-Type: text/event-stream; charset=utf-8\r\n")
@@ -1030,23 +1255,43 @@ internal class LocalGatewayServer(
                 rawPassThrough -> {
                     while (!closed.get()) {
                         val line = source.readUtf8Line() ?: break
+                        observeLine(line)
                         writer.writeLine(line)
                     }
                 }
                 kind == InboundKind.MESSAGES && protocol == PROTOCOL_ANTHROPIC -> {
                     while (!closed.get()) {
                         val line = source.readUtf8Line() ?: break
+                        observeLine(line)
                         writer.writeLine(line)
                     }
                 }
                 kind == InboundKind.GEMINI && protocol == PROTOCOL_GEMINI -> {
                     while (!closed.get()) {
                         val line = source.readUtf8Line() ?: break
+                        observeLine(line)
                         writer.writeLine(line)
                     }
                 }
-                else -> relayTransformedStream(source, writer, protocol, kind, virtualModel)
+                else -> relayTransformedStream(
+                    source,
+                    writer,
+                    protocol,
+                    kind,
+                    virtualModel,
+                    onUpstreamLine = ::captureLine,
+                    onUpstreamEvent = { event -> usageAccumulator.observe(event) },
+                )
             }
+            val totals = usageAccumulator.toTotals()
+            recordUsage(virtualModel.ifBlank { node.modelId }, totals)
+            logRequest(
+                virtualModel, node, 200, elapsedMs, attemptIndex > 0, path = path,
+                promptTokens = totals.promptTokens,
+                completionTokens = totals.completionTokens,
+                requestSnippet = requestSnippet,
+                responseSnippet = auditBuffer?.let { redactSnippet(it.toString()) },
+            )
         } finally {
             runCatching { writer.close() }
             runCatching { output.flush() }
@@ -1059,6 +1304,8 @@ internal class LocalGatewayServer(
         upstreamProtocol: String,
         kind: InboundKind,
         virtualModel: String,
+        onUpstreamLine: ((String) -> Unit)? = null,
+        onUpstreamEvent: ((JsonObject) -> Unit)? = null,
     ) {
         val anthropicToChat = if (upstreamProtocol == PROTOCOL_ANTHROPIC) {
             LocalGatewayProtocolTranslator.AnthropicStreamToOpenAiConverter(virtualModel)
@@ -1105,12 +1352,14 @@ internal class LocalGatewayServer(
 
         while (!closed.get()) {
             val line = source.readUtf8Line() ?: break
+            onUpstreamLine?.invoke(line)
             if (!line.startsWith("data:")) continue
             val data = line.removePrefix("data:").trim()
             if (data.isEmpty()) continue
             // 上游的结束事件不在此处转写，统一在循环外按需补发。
             if (data == "[DONE]") break
             val event = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+            onUpstreamEvent?.invoke(event)
             val chunks = when (upstreamProtocol) {
                 PROTOCOL_ANTHROPIC -> anthropicToChat!!.processEvent(event)
                 PROTOCOL_GEMINI -> geminiToChat!!.processEvent(event)
@@ -1233,6 +1482,137 @@ internal class LocalGatewayServer(
 
     // ----------------------------------------------------------------- infra
 
+    private data class UsageTotals(
+        val promptTokens: Int = 0,
+        val completionTokens: Int = 0,
+    )
+
+    private data class ExtractedUsage(
+        val promptTokens: Int? = null,
+        val completionTokens: Int? = null,
+    ) {
+        fun toTotals(): UsageTotals = UsageTotals(
+            promptTokens = promptTokens?.coerceAtLeast(0) ?: 0,
+            completionTokens = completionTokens?.coerceAtLeast(0) ?: 0,
+        )
+    }
+
+    private inner class UsageAccumulator {
+        private var promptTokens: Int? = null
+        private var completionTokens: Int? = null
+
+        fun observe(event: JsonObject) {
+            val usage = extractUsage(event) ?: return
+            usage.promptTokens?.let { promptTokens = it.coerceAtLeast(0) }
+            usage.completionTokens?.let { completionTokens = it.coerceAtLeast(0) }
+        }
+
+        fun toTotals(): UsageTotals = UsageTotals(
+            promptTokens = promptTokens ?: 0,
+            completionTokens = completionTokens ?: 0,
+        )
+    }
+
+    private fun extractUsageFromResponse(raw: String, finalBody: String): ExtractedUsage {
+        parseJsonObject(raw)?.let { extractUsage(it) }?.let { return it }
+        parseJsonObject(finalBody)?.let { extractUsage(it) }?.let { return it }
+        return ExtractedUsage()
+    }
+
+    /** 兼容 OpenAI（prompt/completion）、Anthropic（input/output）与 Gemini（usageMetadata）三种 usage 结构。 */
+    private fun extractUsage(obj: JsonObject): ExtractedUsage? {
+        (obj["usage"] as? JsonObject)?.let { usage -> extractUsageFields(usage)?.let { return it } }
+        (obj["usageMetadata"] as? JsonObject)?.let { metadata -> extractUsageFields(metadata)?.let { return it } }
+        (obj["message"] as? JsonObject)?.let { message ->
+            (message["usage"] as? JsonObject)?.let { usage -> extractUsageFields(usage)?.let { return it } }
+        }
+        (obj["response"] as? JsonObject)?.let { response -> extractUsage(response)?.let { return it } }
+        return extractUsageFields(obj)
+    }
+
+    private fun extractUsageFields(obj: JsonObject): ExtractedUsage? {
+        val prompt = jsonInt(obj["prompt_tokens"])
+            ?: jsonInt(obj["input_tokens"])
+            ?: jsonInt(obj["promptTokenCount"])
+        val completion = jsonInt(obj["completion_tokens"])
+            ?: jsonInt(obj["output_tokens"])
+            ?: jsonInt(obj["candidatesTokenCount"])
+        if (prompt == null && completion == null) return null
+        return ExtractedUsage(promptTokens = prompt, completionTokens = completion)
+    }
+
+    private fun jsonInt(element: JsonElement?): Int? =
+        (element as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
+
+    private fun recordUsage(model: String, totals: UsageTotals) {
+        runCatching { onUsageRecorded?.invoke(model, totals.promptTokens, totals.completionTokens) }
+    }
+
+    private fun shouldCaptureAuditBody(): Boolean =
+        runCatching { captureAuditBodyProvider?.invoke() == true }.getOrDefault(false)
+
+    private fun redactSnippet(text: String): String {
+        if (text.isEmpty()) return ""
+        return redactText(text).take(MAX_AUDIT_SNIPPET_CHARS)
+    }
+
+    private fun redactText(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            val parsed = runCatching { Json.parseToJsonElement(trimmed) }.getOrNull()
+            if (parsed != null) return redactJsonElement(parsed).toString()
+        }
+        if (text.lineSequence().any { it.trimStart().startsWith("data:") }) {
+            return text.lineSequence().joinToString("\n") { line ->
+                val trimmedLine = line.trimStart()
+                val leading = line.substring(0, line.length - trimmedLine.length)
+                if (trimmedLine.startsWith("data:")) {
+                    val payload = trimmedLine.removePrefix("data:").trim()
+                    if (payload.isEmpty() || payload == "[DONE]") {
+                        line
+                    } else {
+                        val parsed = runCatching { Json.parseToJsonElement(payload) }.getOrNull()
+                        if (parsed != null) {
+                            leading + "data: " + redactJsonElement(parsed).toString()
+                        } else {
+                            maskInlineSensitive(trimmedLine)
+                        }
+                    }
+                } else {
+                    maskInlineSensitive(line)
+                }
+            }
+        }
+        return maskInlineSensitive(text)
+    }
+
+    private fun redactJsonElement(element: JsonElement): JsonElement = when (element) {
+        is JsonObject -> JsonObject(
+            element.mapValues { (key, value) ->
+                if (isSensitiveAuditKey(key)) JsonPrimitive(AUDIT_MASK) else redactJsonElement(value)
+            },
+        )
+        is JsonArray -> JsonArray(element.map { redactJsonElement(it) })
+        else -> element
+    }
+
+    private fun isSensitiveAuditKey(key: String): Boolean {
+        val normalized = key.lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+        if (normalized.isEmpty()) return false
+        if (normalized.contains("apikey") ||
+            normalized.contains("secret") ||
+            normalized.contains("password") ||
+            normalized.contains("authorization") ||
+            normalized.contains("cookie")
+        ) {
+            return true
+        }
+        return normalized == "token" || normalized == "tokens" || normalized.endsWith("token")
+    }
+
+    private fun maskInlineSensitive(text: String): String =
+        SENSITIVE_TEXT_REGEX.replace(text) { match -> match.groupValues[1] + AUDIT_MASK }
+
     private fun logRequest(
         virtualModel: String,
         node: GatewayUpstreamNode,
@@ -1241,6 +1621,10 @@ internal class LocalGatewayServer(
         isFailover: Boolean,
         path: String = "/v1/chat/completions",
         errorMessage: String? = null,
+        promptTokens: Int = 0,
+        completionTokens: Int = 0,
+        requestSnippet: String? = null,
+        responseSnippet: String? = null,
     ) {
         runCatching {
             onRequestLog(
@@ -1255,6 +1639,10 @@ internal class LocalGatewayServer(
                     elapsedMs = elapsedMs,
                     isFailover = isFailover,
                     errorMessage = errorMessage,
+                    promptTokens = promptTokens,
+                    completionTokens = completionTokens,
+                    requestSnippet = requestSnippet,
+                    responseSnippet = responseSnippet,
                 )
             )
         }
@@ -1276,6 +1664,7 @@ internal class LocalGatewayServer(
     private fun reason(status: Int): String = when (status) {
         200 -> "OK"
         400 -> "Bad Request"
+        401 -> "Unauthorized"
         404 -> "Not Found"
         429 -> "Too Many Requests"
         502 -> "Bad Gateway"
@@ -1315,6 +1704,8 @@ internal class LocalGatewayServer(
         val method: String,
         val path: String,
         val body: ByteArray,
+        val headers: Map<String, String> = emptyMap(),
+        val query: String = "",
     )
 
     private class Parsed(val request: HttpRequest, val keepAlive: Boolean)
@@ -1345,7 +1736,9 @@ internal class LocalGatewayServer(
         val connection = headers["connection"]?.lowercase(Locale.ROOT).orEmpty()
         val keepAlive = if (parts[2] == "HTTP/1.0") connection.contains("keep-alive") else !connection.contains("close")
         val target = parts[1]
-        return Parsed(HttpRequest(parts[0], target.substringBefore('?'), body), keepAlive)
+        val path = target.substringBefore('?')
+        val query = if (target.contains('?')) target.substringAfter('?') else ""
+        return Parsed(HttpRequest(parts[0], path, body, headers, query), keepAlive)
     }
 
     private fun readChunked(input: java.io.InputStream): ByteArray {
@@ -1399,6 +1792,11 @@ internal class LocalGatewayServer(
         const val MAX_HEADER_BYTES = 16 * 1024
         const val MAX_BODY_BYTES = 8 * 1024 * 1024
         const val IDLE_TIMEOUT_MS = 300_000
+        const val PROBE_TIMEOUT_MS = 5_000L
+        const val BEARER_PREFIX_LENGTH = 7
+        const val MAX_AUDIT_SNIPPET_CHARS = 1024
+        const val MAX_AUDIT_CAPTURE_CHARS = 16 * 1024
+        const val AUDIT_MASK = "***"
         const val DEFAULT_VIRTUAL_MODEL = "magpie-auto"
         const val PROTOCOL_OPENAI = "openai"
         const val PROTOCOL_ANTHROPIC = "anthropic"
@@ -1415,6 +1813,9 @@ internal class LocalGatewayServer(
         const val GROK_DEFAULT_BASE_URL = "https://cli-chat-proxy.grok.com/v1"
         const val GROK_TOKEN_AUTH = "xai-grok-cli"
         const val GROK_CLIENT_VERSION = "1.0.77"
+        val SENSITIVE_TEXT_REGEX = Regex(
+            """(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|authorization)\s*["']?\s*[:=]\s*["']?)([^"',\s}\]]+)""",
+        )
         val CODEX_UNSUPPORTED_FIELDS = setOf(
             "max_output_tokens", "max_tokens", "temperature", "top_p", "background", "conversation",
         )

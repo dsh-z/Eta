@@ -41,8 +41,23 @@ internal object LocalGatewayRepository {
     /** 请求日志只保留最近 [MAX_LOG_ENTRIES] 条，防止长期运行时无限增长。 */
     internal const val MAX_LOG_ENTRIES = 50
 
+    private const val STRATEGY_FAILOVER = "failover"
     private const val STRATEGY_ROUND_ROBIN = "round_robin"
     private const val STRATEGY_WEIGHTED = "weighted"
+
+    private val KNOWN_STRATEGIES = setOf(STRATEGY_FAILOVER, STRATEGY_ROUND_ROBIN, STRATEGY_WEIGHTED)
+
+    /** 复用 `ProviderCredentialRepository` 凭证的认证方式；这类节点的 `apiKey` 存的是 providerId，不是密钥。 */
+    private const val AUTH_OPENAI_CHATGPT = "openai_chatgpt"
+    private const val AUTH_XAI_GROK = "xai_grok"
+
+    private val OAUTH_AUTH_MODES = setOf(AUTH_OPENAI_CHATGPT, AUTH_XAI_GROK)
+
+    /** WorkBuddy 走独立会话鉴权，节点的 `apiKey` 只是渠道标识，不属于需要脱敏的静态 Key。 */
+    private const val PROTOCOL_WORKBUDDY = "workbuddy"
+
+    /** 导入配置时允许的冷却上限（7 天）；超过基本可以断定是写错的配置。 */
+    internal const val MAX_IMPORT_COOLDOWN_SECONDS = 7 * 24 * 60 * 60
 
     /** 指数退避的冷却上限：10 分钟。 */
     internal const val MAX_COOLDOWN_MS = 10 * 60 * 1000L
@@ -53,6 +68,13 @@ internal object LocalGatewayRepository {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    /** 导出用的 Json：`prettyPrint` 让人工查看/比对配置文件时不必再格式化一次。 */
+    private val exportJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
     }
 
     private val stateLock = Any()
@@ -127,6 +149,110 @@ internal object LocalGatewayRepository {
 
     fun updateStatus(status: LocalGatewayRuntimeStatus) {
         _status.value = status
+    }
+
+    /**
+     * 导出当前配置为可读 JSON。
+     *
+     * [includeApiKeys] 默认 `false`：所有「静态 Key」节点（[GatewayUpstreamNode.authMode] 不是已知
+     * OAuth 模式、且 `protocol != "workbuddy"`）的 `apiKey` 置空，并清空
+     * [LocalGatewayConfig.inboundApiKey]，方便把配置贴到 issue / 分享给他人。
+     * OAuth（`openai_chatgpt` / `xai_grok`）与 WorkBuddy 节点的 `apiKey` 只是 providerId /
+     * 渠道标识，保留才能还原路由。
+     */
+    fun exportConfigJson(includeApiKeys: Boolean = false): String {
+        val config = if (includeApiKeys) {
+            _config.value
+        } else {
+            redactConfig(_config.value)
+        }
+        return exportJson.encodeToString(LocalGatewayConfig.serializer(), config)
+    }
+
+    /**
+     * 校验并导入配置 JSON，成功后立即持久化并刷新 [configFlow]。
+     *
+     * 失败只返回 [Result.failure]，不会改动当前配置；错误信息可直接展示给用户。
+     */
+    fun importConfigJson(context: Context, rawJson: String): Result<LocalGatewayConfig> {
+        val raw = rawJson.trim()
+        if (raw.isEmpty()) {
+            return Result.failure(IllegalArgumentException("配置内容为空"))
+        }
+        val parsed = runCatching {
+            json.decodeFromString(LocalGatewayConfig.serializer(), raw)
+        }.getOrElse { error ->
+            return Result.failure(
+                IllegalArgumentException("配置 JSON 解析失败：${error.message ?: error::class.simpleName}"),
+            )
+        }
+        validateConfig(parsed)?.let { message ->
+            return Result.failure(IllegalArgumentException(message))
+        }
+        return runCatching {
+            saveConfig(context, parsed)
+            parsed
+        }
+    }
+
+    /** 脱敏：抹掉静态 `apiKey` 与入站鉴权 Key，路由结构与其余字段保持原样。 */
+    private fun redactConfig(config: LocalGatewayConfig): LocalGatewayConfig = config.copy(
+        inboundApiKey = "",
+        groups = config.groups.map { group ->
+            group.copy(
+                nodes = group.nodes.map { node ->
+                    if (isStaticApiKeyNode(node)) node.copy(apiKey = "") else node
+                },
+            )
+        },
+    )
+
+    /** 该节点的 `apiKey` 是真密钥（需要脱敏），而不是 providerId / WorkBuddy 渠道标识。 */
+    private fun isStaticApiKeyNode(node: GatewayUpstreamNode): Boolean {
+        val mode = node.authMode.trim().lowercase()
+        if (mode in OAUTH_AUTH_MODES) return false
+        return !node.protocol.trim().equals(PROTOCOL_WORKBUDDY, ignoreCase = true)
+    }
+
+    /**
+     * 导入前的最小合法性校验；返回 `null` 表示通过，否则返回可展示的中文错误信息。
+     *
+     * 刻意只拦「一定跑不起来」的配置（端口越界、缺模型名、地址不是 http(s)、重复 id 等），
+     * 不给可选字段加额外约束，避免用户手写配置被莫名其妙拒绝。
+     */
+    internal fun validateConfig(config: LocalGatewayConfig): String? {
+        if (config.preferredPort !in 1..65535) {
+            return "监听端口必须在 1-65535 之间：${config.preferredPort}"
+        }
+        if (config.cooldownSeconds < 0) {
+            return "冷却秒数不能为负数：${config.cooldownSeconds}"
+        }
+        if (config.cooldownSeconds > MAX_IMPORT_COOLDOWN_SECONDS) {
+            return "冷却秒数不能超过 $MAX_IMPORT_COOLDOWN_SECONDS：${config.cooldownSeconds}"
+        }
+        val seenModels = HashSet<String>()
+        val seenNodeIds = HashSet<String>()
+        config.groups.forEach { group ->
+            val virtualModel = group.virtualModel.trim()
+            if (virtualModel.isEmpty()) return "存在缺少虚拟模型名的路由分组"
+            if (!seenModels.add(virtualModel)) return "路由分组的虚拟模型名重复：$virtualModel"
+            if (group.strategy.trim().lowercase() !in KNOWN_STRATEGIES) {
+                return "不支持的路由策略：${group.strategy}（分组 $virtualModel）"
+            }
+            group.nodes.forEach { node ->
+                if (node.id.isBlank()) return "分组 $virtualModel 存在缺少 id 的节点"
+                if (!seenNodeIds.add(node.id)) return "节点 id 重复：${node.id}"
+                if (node.modelId.isBlank()) return "节点 ${node.id} 缺少上游模型 ID"
+                val baseUrl = node.baseUrl.trim()
+                if (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://")) {
+                    return "节点 ${node.id} 的地址必须是 http(s) 链接：${node.baseUrl}"
+                }
+                if (node.weight < 0) return "节点 ${node.id} 的权重不能为负数"
+                if (node.maxQps < 0) return "节点 ${node.id} 的 QPS 上限不能为负数"
+                if (node.maxConcurrent < 0) return "节点 ${node.id} 的并发上限不能为负数"
+            }
+        }
+        return null
     }
 
     /** 追加一条请求日志；超出上限时丢弃最旧的记录。 */
