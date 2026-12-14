@@ -474,11 +474,13 @@
   <string name="ui_about_version_title">版本</string>
   <string name="ui_about_update_title">檢查更新</string>
   <string name="ui_about_update_checking">正在檢查…</string>
+  <string name="ui_about_auto_update_title">啟動時自動檢查更新</string>
+  <string name="ui_about_auto_update_summary">應用啟動後在背景靜默檢查新版本</string>
   <string name="ui_about_feedback_title">問題回饋</string>
   <string name="ui_update_already_latest">目前已是最新版本</string>
   <string name="ui_update_check_failed">檢查更新失敗，請稍後重試</string>
   <string name="ui_update_available_title">發現新版本</string>
-  <string name="ui_update_available_message">最新版本 %1$s，目前版本 %2$s</string>
+  <string name="ui_update_available_message">目前 v%2$s → 最新 v%1$s</string>
   <string name="ui_update_go_download">前往下載</string>
   <string name="ui_update_feed_title">更新來源設定</string>
   <string name="ui_update_feed_default">預設（GitHub Release）</string>
@@ -493,6 +495,10 @@
   <string name="ui_update_apk_ready">安裝包已就緒，點選「立即安裝」完成安裝</string>
   <string name="ui_update_need_install_permission">需先開啟「安裝未知應用程式」權限</string>
   <string name="ui_update_install_failed">無法開啟系統安裝器</string>
+  <string name="ui_update_meta_line">%1$s · 發佈於 %2$s</string>
+  <string name="ui_update_notes_empty">暫無更新說明</string>
+  <string name="ui_update_ignore_version">忽略此版本</string>
+  <string name="ui_update_later">稍後</string>
   <string name="ui_click_to_reinstall_dc60de">點選重新安裝</string>
   <string name="ui_environmental_status_5b32a1">環境狀態</string>
   <string name="ui_user_skills_748e7f">使用者安裝</string>

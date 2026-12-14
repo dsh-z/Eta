@@ -41,8 +41,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import io.github.mangi.eta.BuildConfig
 import io.github.mangi.eta.EtaApp
 import io.github.mangi.eta.R
+import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.agent.device.BoundedRootCommandExecutor
 import io.github.mangi.eta.agent.device.DeviceLocationProvider
 import io.github.mangi.eta.agent.device.RootAccess
@@ -59,12 +61,14 @@ import io.github.mangi.eta.ui.screens.settings.LocalGatewayScreen
 import io.github.mangi.eta.ui.screens.settings.UsageDashboardScreen
 import io.github.mangi.eta.ui.IncomingShareRequest
 import io.github.mangi.eta.ui.screens.settings.SettingsScreen
+import io.github.mangi.eta.ui.components.AppUpdateDialog
 import io.github.mangi.eta.ui.components.ChatImagePreviewHost
 import io.github.mangi.eta.ui.components.chat.ConversationShareExportDialog
 import io.github.mangi.eta.ui.components.pane.ConversationContextInspectorPanel
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
+import io.github.mangi.eta.ui.components.rememberAppUpdateController
 import io.github.mangi.eta.ui.model.AgentHomeAction
 import io.github.mangi.eta.ui.model.AgentMemoryAction
 import io.github.mangi.eta.ui.model.AgentSkillsAction
@@ -172,6 +176,8 @@ fun AgentAppRoot(
     onAssistantConversationOpened: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val agentPrefs = remember { Prefs.localAgentPreferences() }
+    val appUpdateController = rememberAppUpdateController(context)
     val resources = LocalResources.current
     val uiScope = rememberCoroutineScope()
     val backStack = rememberNavBackStack<AppRoute>(AppRoute.Home)
@@ -217,6 +223,33 @@ fun AgentAppRoot(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // 授权「安装未知应用」后返回 App 时，让更新控制器继续未完成的安装。
+    DisposableEffect(lifecycleOwner, appUpdateController) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                appUpdateController.onLifecycleResume()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    // 启动时静默检查更新：受「启动时自动检查更新」开关与最小检查间隔约束。
+    LaunchedEffect(Unit) {
+        val autoCheck = agentPrefs?.getBoolean(Prefs.Keys.UPDATE_AUTO_CHECK_ON_LAUNCH, true) ?: true
+        if (autoCheck) {
+            val feedUrl = agentPrefs?.getString(Prefs.Keys.UPDATE_FEED_URL, "")?.trim().orEmpty()
+            val ignoredVersion = agentPrefs?.getString(Prefs.Keys.UPDATE_IGNORED_VERSION, null)
+            val lastCheckMs = agentPrefs?.getLong(Prefs.Keys.UPDATE_LAST_AUTO_CHECK_MS, 0L) ?: 0L
+            appUpdateController.checkAutoIfNeeded(
+                feedUrl = feedUrl,
+                currentVersion = BuildConfig.VERSION_NAME,
+                ignoredVersion = ignoredVersion,
+                lastCheckMs = lastCheckMs,
+            ) { nowMs ->
+                agentPrefs?.edit()?.putLong(Prefs.Keys.UPDATE_LAST_AUTO_CHECK_MS, nowMs)?.apply()
+            }
+        }
     }
 
     var conversationPaneOpen by rememberSaveable { mutableStateOf(false) }
@@ -1195,6 +1228,15 @@ fun AgentAppRoot(
     }
 
     val sceneBackdrop = currentGlassOverlayBackdrop()
+    AppUpdateDialog(
+        controller = appUpdateController,
+        backdrop = sceneBackdrop,
+        currentVersionName = BuildConfig.VERSION_NAME,
+        showIgnoreOption = true,
+        onIgnoreVersion = { version ->
+            agentPrefs?.edit()?.putString(Prefs.Keys.UPDATE_IGNORED_VERSION, version)?.apply()
+        },
+    )
     var retainedNotice by remember { mutableStateOf<String?>(null) }
     characterStore.notice?.let { retainedNotice = it }
     GlassDialog(

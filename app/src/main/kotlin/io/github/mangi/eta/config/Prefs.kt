@@ -53,6 +53,12 @@ internal object Prefs {
         const val AGENT_INLINE_UI_ENABLED = "agent_inline_ui_enabled"
         /** 应用内更新源 URL；为空时使用内置 GitHub Release 源。 */
         const val UPDATE_FEED_URL = "update_feed_url"
+        /** 启动时是否允许后台静默检查更新。 */
+        const val UPDATE_AUTO_CHECK_ON_LAUNCH = "update_auto_check_on_launch"
+        /** 用户主动忽略的版本号（无 v 前缀）。 */
+        const val UPDATE_IGNORED_VERSION = "update_ignored_version"
+        /** 上次自动检查更新的时间戳（毫秒）。 */
+        const val UPDATE_LAST_AUTO_CHECK_MS = "update_last_auto_check_ms"
 
         /** 全部布尔开关及其默认值。 */
         val BOOLEAN_DEFAULTS: Map<String, Boolean> = mapOf(

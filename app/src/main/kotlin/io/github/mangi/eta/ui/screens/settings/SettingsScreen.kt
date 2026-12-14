@@ -21,9 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -40,21 +38,17 @@ import io.github.mangi.eta.data.model.enabledModel
 import io.github.mangi.eta.data.provider.BuiltinProviders
 import io.github.mangi.eta.data.repository.ProviderRepository
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
-import io.github.mangi.eta.data.update.AppLatestRelease
-import io.github.mangi.eta.data.update.AppUpdateChecker
-import io.github.mangi.eta.data.update.AppUpdateInstaller
 import io.github.mangi.eta.ui.state.EnhancementSettingsHistory
+import io.github.mangi.eta.ui.components.AppUpdateDialog
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.LanguagePreference
 import io.github.mangi.eta.ui.components.ScaffoldPage
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
+import io.github.mangi.eta.ui.components.rememberAppUpdateController
 import io.github.mangi.eta.ui.components.rememberDraftTextFieldState
 import io.github.mangi.eta.ui.model.AgentModelPickerProjector
 import io.github.mangi.eta.ui.navigation.AppRoute
-import java.io.File
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -174,89 +168,19 @@ private fun SettingsPageContent(
     var showUpdateFeedDialog by remember { mutableStateOf(false) }
     var updateFeedDraft by remember { mutableStateOf(updateFeedUrl) }
     val updateFeedState = rememberDraftTextFieldState(updateFeedDraft) { updateFeedDraft = it }
-    var checkingUpdate by remember { mutableStateOf(false) }
-    var availableUpdate by remember { mutableStateOf<AppLatestRelease?>(null) }
-    var retainedUpdate by remember { mutableStateOf<AppLatestRelease?>(null) }
-    if (availableUpdate != null) retainedUpdate = availableUpdate
-    var updateDownloadJob by remember { mutableStateOf<Job?>(null) }
-    var downloadedBytes by remember { mutableStateOf(0L) }
-    var totalBytes by remember { mutableStateOf(-1L) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
-    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
-    var pendingInstallApk by remember { mutableStateOf<File?>(null) }
+    // 更新检查、下载与安装状态由共享控制器持有，页面只负责「更新源设置」与开关。
+    val updateController = rememberAppUpdateController(context)
     val updateFeedSummary = if (updateFeedUrl.isBlank()) {
         stringResource(R.string.ui_update_feed_default)
     } else {
         updateFeedUrl
     }
-
-    fun launchInstall(apkFile: File) {
-        if (AppUpdateInstaller.canRequestPackageInstalls(context)) {
-            pendingInstallApk = null
+    var autoUpdateCheckEnabled by remember(updateFeedPrefs) {
+        mutableStateOf(
             runCatching {
-                context.startActivity(AppUpdateInstaller.createInstallApkIntent(context, apkFile))
-            }.onFailure {
-                Toast.makeText(
-                    context.applicationContext,
-                    context.getString(R.string.ui_update_install_failed),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        } else {
-            pendingInstallApk = apkFile
-            Toast.makeText(
-                context.applicationContext,
-                context.getString(R.string.ui_update_need_install_permission),
-                Toast.LENGTH_SHORT,
-            ).show()
-            runCatching {
-                val intent = AppUpdateInstaller.createManageUnknownSourcesIntent(context)
-                if (context !is android.app.Activity) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-            }.onFailure {
-                Toast.makeText(
-                    context.applicationContext,
-                    context.getString(R.string.ui_update_install_failed),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
-        }
-    }
-
-    val checkForUpdate: () -> Unit = {
-        if (!checkingUpdate) {
-            checkingUpdate = true
-            coroutineScope.launch {
-                val release = runCatching {
-                    withContext(Dispatchers.IO) { AppUpdateChecker.fetchLatest(updateFeedUrl) }
-                }.getOrNull()
-                checkingUpdate = false
-                when {
-                    release == null -> Toast.makeText(
-                        context.applicationContext,
-                        context.getString(R.string.ui_update_check_failed),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    AppUpdateChecker.isNewer(release.version, appVersionName) -> {
-                        updateDownloadJob?.cancel()
-                        updateDownloadJob = null
-                        downloadedBytes = 0L
-                        totalBytes = -1L
-                        downloadError = null
-                        downloadedApkFile = null
-                        pendingInstallApk = null
-                        availableUpdate = release
-                    }
-                    else -> Toast.makeText(
-                        context.applicationContext,
-                        context.getString(R.string.ui_update_already_latest),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                }
-            }
-        }
+                updateFeedPrefs?.getBoolean(Prefs.Keys.UPDATE_AUTO_CHECK_ON_LAUNCH, true)
+            }.getOrNull() ?: true,
+        )
     }
     val pickerState = remember(providers, selectedProviderId, selectedModelId) {
         AgentModelPickerProjector.project(providers, selectedProviderId, selectedModelId)
@@ -348,11 +272,7 @@ private fun SettingsPageContent(
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshSystemStatuses()
                 // 从「安装未知应用」授权页返回后，自动继续拉起系统安装器。
-                val pendingApk = pendingInstallApk
-                if (pendingApk != null && AppUpdateInstaller.canRequestPackageInstalls(context)) {
-                    pendingInstallApk = null
-                    launchInstall(pendingApk)
-                }
+                updateController.onLifecycleResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -458,132 +378,12 @@ private fun SettingsPageContent(
         title = stringResource(R.string.ui_set_up_7debf9),
         onBack = onBack,
         overlay = {
-            val activeUpdate = availableUpdate ?: retainedUpdate
-            val activeDownloadError = downloadError
-            val downloadedMb = downloadedBytes / (1024.0 * 1024.0)
-            val totalMb = totalBytes / (1024.0 * 1024.0)
-            val downloadProgressText = when {
-                updateDownloadJob == null -> null
-                totalBytes > 0L -> stringResource(
-                    R.string.ui_update_progress,
-                    ((downloadedBytes * 100L) / totalBytes).toInt(),
-                    downloadedMb,
-                    totalMb,
-                )
-                else -> stringResource(R.string.ui_update_downloaded, downloadedMb)
-            }
-            val confirmLabel = when {
-                activeUpdate?.apkUrl.isNullOrBlank() -> stringResource(R.string.ui_update_go_download)
-                downloadedApkFile != null -> stringResource(R.string.ui_update_install_now)
-                updateDownloadJob != null -> stringResource(R.string.ui_update_downloading)
-                else -> stringResource(R.string.ui_update_download_install)
-            }
-            GlassDialog(
-                show = availableUpdate != null,
+            AppUpdateDialog(
+                controller = updateController,
                 backdrop = currentGlassOverlayBackdrop(),
-                title = stringResource(R.string.ui_update_available_title),
-                summary = activeUpdate?.let { update ->
-                    stringResource(R.string.ui_update_available_message, update.version, appVersionName)
-                },
-                onDismissRequest = {
-                    updateDownloadJob?.cancel()
-                    updateDownloadJob = null
-                    availableUpdate = null
-                },
-                onDismissFinished = { if (availableUpdate == null) retainedUpdate = null },
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    val notes = activeUpdate?.releaseNotes?.takeIf { it.isNotBlank() }
-                    if (notes != null) {
-                        Text(
-                            text = notes,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            maxLines = 6,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        )
-                    }
-                    if (downloadProgressText != null) {
-                        Text(
-                            text = downloadProgressText,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = MiuixTheme.colorScheme.primary,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                    if (activeDownloadError != null) {
-                        Text(
-                            text = stringResource(R.string.ui_update_download_failed, activeDownloadError),
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = MiuixTheme.colorScheme.error,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                    if (downloadedApkFile != null) {
-                        Text(
-                            text = stringResource(R.string.ui_update_apk_ready),
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            color = MiuixTheme.colorScheme.primary,
-                            modifier = Modifier.padding(top = 8.dp),
-                        )
-                    }
-                    DialogActions(
-                        modifier = Modifier.padding(top = 16.dp),
-                        confirmText = confirmLabel,
-                        confirmEnabled = activeUpdate != null && updateDownloadJob == null,
-                        onCancel = {
-                            updateDownloadJob?.cancel()
-                            updateDownloadJob = null
-                            downloadedBytes = 0L
-                            totalBytes = -1L
-                            availableUpdate = null
-                        },
-                        onConfirm = {
-                            val target = activeUpdate
-                            when {
-                                target == null -> Unit
-                                target.apkUrl.isNullOrBlank() -> {
-                                    availableUpdate = null
-                                    openUrl(target.url)
-                                }
-                                downloadedApkFile != null -> launchInstall(downloadedApkFile!!)
-                                updateDownloadJob != null -> Unit
-                                else -> {
-                                    val apkUrl = target.apkUrl.orEmpty()
-                                    downloadError = null
-                                    downloadedBytes = 0L
-                                    totalBytes = -1L
-                                    updateDownloadJob = coroutineScope.launch {
-                                        try {
-                                            val file = AppUpdateInstaller.downloadApk(
-                                                context = context,
-                                                apkUrl = apkUrl,
-                                                onProgress = { downloaded, total ->
-                                                    downloadedBytes = downloaded
-                                                    totalBytes = total
-                                                },
-                                            )
-                                            downloadedApkFile = file
-                                            updateDownloadJob = null
-                                            launchInstall(file)
-                                        } catch (cancelled: CancellationException) {
-                                            updateDownloadJob = null
-                                            throw cancelled
-                                        } catch (error: Exception) {
-                                            updateDownloadJob = null
-                                            downloadError = error.message ?: error.javaClass.simpleName
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    )
-                }
-            }
+                currentVersionName = appVersionName,
+                showIgnoreOption = false,
+            )
             GlassDialog(
                 show = showUpdateFeedDialog,
                 backdrop = currentGlassOverlayBackdrop(),
@@ -605,8 +405,11 @@ private fun SettingsPageContent(
                         onConfirm = {
                             val trimmed = updateFeedState.text.toString().trim()
                             runCatching {
+                                // 换源后重置忽略版本与自动检查时间戳，让下次启动立即按新源检查。
                                 updateFeedPrefs?.edit()
                                     ?.putString(Prefs.Keys.UPDATE_FEED_URL, trimmed)
+                                    ?.remove(Prefs.Keys.UPDATE_IGNORED_VERSION)
+                                    ?.putLong(Prefs.Keys.UPDATE_LAST_AUTO_CHECK_MS, 0L)
                                     ?.apply()
                             }
                             updateFeedUrl = trimmed
@@ -928,13 +731,13 @@ private fun SettingsPageContent(
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_about_update_title),
-                    summary = if (checkingUpdate) {
+                    summary = if (updateController.checkingUpdate) {
                         stringResource(R.string.ui_about_update_checking)
                     } else {
                         stringResource(R.string.settings_about_update_summary)
                     },
-                    enabled = !checkingUpdate,
-                    onClick = checkForUpdate,
+                    enabled = !updateController.checkingUpdate,
+                    onClick = { updateController.checkManual(updateFeedUrl, appVersionName) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_update_feed_title),
@@ -942,6 +745,18 @@ private fun SettingsPageContent(
                     onClick = {
                         updateFeedDraft = updateFeedUrl
                         showUpdateFeedDialog = true
+                    },
+                )
+                SwitchPreference(
+                    title = stringResource(R.string.ui_about_auto_update_title),
+                    summary = stringResource(R.string.ui_about_auto_update_summary),
+                    checked = autoUpdateCheckEnabled,
+                    enabled = updateFeedPrefs != null,
+                    onCheckedChange = { enabled ->
+                        autoUpdateCheckEnabled = enabled
+                        updateFeedPrefs?.edit()
+                            ?.putBoolean(Prefs.Keys.UPDATE_AUTO_CHECK_ON_LAUNCH, enabled)
+                            ?.apply()
                     },
                 )
                 ArrowPreference(

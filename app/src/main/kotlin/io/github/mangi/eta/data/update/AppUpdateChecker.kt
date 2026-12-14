@@ -14,6 +14,8 @@ internal data class AppLatestRelease(
     val url: String,
     val apkUrl: String? = null,
     val releaseNotes: String? = null,
+    val publishedAt: String? = null,
+    val apkSizeBytes: Long? = null,
 )
 
 /**
@@ -63,7 +65,8 @@ internal object AppUpdateChecker {
             .trim()
             .trimStart('v', 'V')
             .trim()
-        val apkUrl = extractApkUrl(json)
+        val apkAsset = extractApkAsset(json)
+        val apkUrl = apkAsset?.url
         val url = json.optString("html_url").trim()
             .ifBlank { json.optString("url").trim() }
             .ifBlank { apkUrl.orEmpty() }
@@ -76,29 +79,52 @@ internal object AppUpdateChecker {
             )
         }
         val notes = json.optString("body").ifBlank { json.optString("notes") }.takeIf { it.isNotBlank() }
-        return AppLatestRelease(version = version, url = url, apkUrl = apkUrl, releaseNotes = notes)
+        val publishedAt = extractPublishedAt(json)
+        val topLevelSize = json.optLong("apkSize", -1L)
+            .takeIf { it > 0L }
+            ?: json.optLong("size", -1L).takeIf { it > 0L }
+        val apkSizeBytes = topLevelSize ?: apkAsset?.sizeBytes
+        return AppLatestRelease(
+            version = version,
+            url = url,
+            apkUrl = apkUrl,
+            releaseNotes = notes,
+            publishedAt = publishedAt,
+            apkSizeBytes = apkSizeBytes,
+        )
     }
 
-    private fun extractApkUrl(json: JSONObject): String? {
+    private data class ApkAsset(val url: String, val sizeBytes: Long?)
+
+    private fun extractApkAsset(json: JSONObject): ApkAsset? {
         for (key in APK_URL_KEYS) {
             val direct = json.optString(key).trim()
-            if (direct.isNotEmpty()) return direct
+            if (direct.isNotEmpty()) return ApkAsset(direct, null)
         }
         val assets = json.optJSONArray("assets") ?: return null
-        var firstApk: String? = null
-        var arm64Apk: String? = null
+        var firstApk: ApkAsset? = null
+        var arm64Apk: ApkAsset? = null
         for (index in 0 until assets.length()) {
             val asset = assets.optJSONObject(index) ?: continue
             val downloadUrl = asset.optString("browser_download_url").trim()
             if (downloadUrl.isEmpty()) continue
             val name = asset.optString("name").trim().ifEmpty { downloadUrl }
             if (!name.endsWith(".apk", ignoreCase = true)) continue
-            if (firstApk == null) firstApk = downloadUrl
+            val sizeBytes = asset.optLong("size", -1L).takeIf { it > 0L }
+            val candidate = ApkAsset(downloadUrl, sizeBytes)
+            if (firstApk == null) firstApk = candidate
             if (arm64Apk == null && downloadUrl.contains("arm64", ignoreCase = true)) {
-                arm64Apk = downloadUrl
+                arm64Apk = candidate
             }
         }
         return arm64Apk ?: firstApk
+    }
+
+    private fun extractPublishedAt(json: JSONObject): String? {
+        val raw = json.optString("published_at").trim()
+            .ifBlank { json.optString("publishedAt").trim() }
+        if (raw.isEmpty()) return null
+        return if (raw.length >= 10 && raw.contains('T')) raw.substring(0, 10) else raw
     }
 
     fun isNewer(latest: String, current: String): Boolean {

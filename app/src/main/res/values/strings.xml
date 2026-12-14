@@ -496,11 +496,13 @@
   <string name="ui_about_version_title">Version</string>
   <string name="ui_about_update_title">Check for updates</string>
   <string name="ui_about_update_checking">Checking…</string>
+  <string name="ui_about_auto_update_title">Check for updates on launch</string>
+  <string name="ui_about_auto_update_summary">Silently check for a new version when the app starts</string>
   <string name="ui_about_feedback_title">Feedback</string>
   <string name="ui_update_already_latest">Already on the latest version</string>
   <string name="ui_update_check_failed">Update check failed. Try again later</string>
   <string name="ui_update_available_title">Update available</string>
-  <string name="ui_update_available_message">Latest version %1$s, current version %2$s</string>
+  <string name="ui_update_available_message">Current v%2$s → Latest v%1$s</string>
   <string name="ui_update_go_download">Download</string>
   <string name="ui_update_feed_title">Update source</string>
   <string name="ui_update_feed_default">Default (GitHub Release)</string>
@@ -515,6 +517,10 @@
   <string name="ui_update_apk_ready">Package ready. Tap Install now to install.</string>
   <string name="ui_update_need_install_permission">Allow installing unknown apps to continue</string>
   <string name="ui_update_install_failed">Unable to open the system installer</string>
+  <string name="ui_update_meta_line">%1$s · Released %2$s</string>
+  <string name="ui_update_notes_empty">No release notes</string>
+  <string name="ui_update_ignore_version">Ignore this version</string>
+  <string name="ui_update_later">Later</string>
   <string name="ui_click_to_reinstall_dc60de">Click to reinstall</string>
   <string name="ui_environmental_status_5b32a1">Environment status</string>
   <string name="ui_user_skills_748e7f">Installed by you</string>

@@ -56,10 +56,11 @@ class AppUpdateCheckerTest {
               "tag_name": "v3.1.0",
               "html_url": "https://github.com/Mangi-11/Eta/releases/tag/v3.1.0",
               "body": "修复若干问题\n新增应用内更新",
+              "published_at": "2026-12-14T12:00:00Z",
               "assets": [
-                {"name": "eta-3.1.0-x86_64.apk", "browser_download_url": "https://example.test/eta-x86_64.apk"},
-                {"name": "eta-3.1.0-arm64-v8a.apk", "browser_download_url": "https://example.test/eta-arm64-v8a.apk"},
-                {"name": "eta-3.1.0.zip", "browser_download_url": "https://example.test/eta.zip"}
+                {"name": "eta-3.1.0-x86_64.apk", "size": 100, "browser_download_url": "https://example.test/eta-x86_64.apk"},
+                {"name": "eta-3.1.0-arm64-v8a.apk", "size": 16588838, "browser_download_url": "https://example.test/eta-arm64-v8a.apk"},
+                {"name": "eta-3.1.0.zip", "size": 50, "browser_download_url": "https://example.test/eta.zip"}
               ]
             }
             """.trimIndent(),
@@ -68,6 +69,8 @@ class AppUpdateCheckerTest {
         assertEquals("https://github.com/Mangi-11/Eta/releases/tag/v3.1.0", release.url)
         assertEquals("https://example.test/eta-arm64-v8a.apk", release.apkUrl)
         assertEquals("修复若干问题\n新增应用内更新", release.releaseNotes)
+        assertEquals("2026-12-14", release.publishedAt)
+        assertEquals(16588838L, release.apkSizeBytes)
     }
 
     @Test
@@ -86,6 +89,8 @@ class AppUpdateCheckerTest {
         assertEquals("3.2.0", release.version)
         assertNull(release.apkUrl)
         assertNull(release.releaseNotes)
+        assertNull(release.publishedAt)
+        assertNull(release.apkSizeBytes)
         assertEquals("https://github.com/Mangi-11/Eta/releases/tag/3.2.0", release.url)
     }
 
@@ -96,7 +101,9 @@ class AppUpdateCheckerTest {
             {
               "version": "v3.3.0",
               "apkUrl": "https://mirror.test/eta-3.3.0.apk",
-              "notes": "自定义更新源说明"
+              "notes": "自定义更新源说明",
+              "publishedAt": "2026-12-14T12:00:00Z",
+              "apkSize": 16588838
             }
             """.trimIndent(),
         )
@@ -104,5 +111,27 @@ class AppUpdateCheckerTest {
         assertEquals("https://mirror.test/eta-3.3.0.apk", release.url)
         assertEquals("https://mirror.test/eta-3.3.0.apk", release.apkUrl)
         assertEquals("自定义更新源说明", release.releaseNotes)
+        assertEquals("2026-12-14", release.publishedAt)
+        assertEquals(16588838L, release.apkSizeBytes)
+    }
+
+    @Test
+    fun customFeedSizeAndPlainPublishedDateAreParsed() {
+        val release = AppUpdateChecker.parseLatestRelease(
+            """
+            {
+              "version": "v3.4.0",
+              "url": "https://mirror.test/releases/3.4.0",
+              "apk_url": "https://mirror.test/eta-3.4.0.apk",
+              "published_at": "2026-12-14",
+              "size": 16588838
+            }
+            """.trimIndent(),
+        )
+        assertEquals("3.4.0", release.version)
+        assertEquals("https://mirror.test/releases/3.4.0", release.url)
+        assertEquals("https://mirror.test/eta-3.4.0.apk", release.apkUrl)
+        assertEquals("2026-12-14", release.publishedAt)
+        assertEquals(16588838L, release.apkSizeBytes)
     }
 }
