@@ -137,6 +137,8 @@ internal class ImageGenSettingsStore(
         ImageGenBackend.DOUBAO -> settings.doubao.linkedProviderId
         ImageGenBackend.QWEN -> settings.qwen.linkedProviderId
         ImageGenBackend.SILICONFLOW -> settings.siliconFlow.linkedProviderId
+        // 自定义接口不复用模型服务商配置，始终按独立凭据处理。
+        ImageGenBackend.CUSTOM -> ImageGenSettings.STANDALONE_LINK_ID
     }
 
     fun currentApiKey(backend: ImageGenBackend): String = when (backend) {
@@ -146,6 +148,7 @@ internal class ImageGenSettingsStore(
         ImageGenBackend.DOUBAO -> credentials.doubaoApiKey
         ImageGenBackend.QWEN -> credentials.qwenApiKey
         ImageGenBackend.SILICONFLOW -> credentials.siliconFlowApiKey
+        ImageGenBackend.CUSTOM -> credentials.customApiKey
     }
 
     fun save() {
@@ -166,15 +169,21 @@ internal class ImageGenSettingsStore(
                     defaultResolution = resolved.effectiveDefaultResolution,
                 )
                 if (draftSettings.enabled) {
-                    if (resolved.apiKey.isBlank()) {
+                    if (resolved.backend != ImageGenBackend.CUSTOM && resolved.apiKey.isBlank()) {
                         errorMessage = context.getString(R.string.imagegen_error_enable_requires_api_key)
                         return@launch
                     }
-                    if (resolved.model.isBlank()) {
+                    val modelRequired = resolved.backend != ImageGenBackend.CUSTOM ||
+                        resolved.customTemplateRequiresModel
+                    if (resolved.model.isBlank() && modelRequired) {
                         errorMessage = context.getString(R.string.imagegen_error_model_id_empty)
                         return@launch
                     }
-                    ImageGenSettingsRepository.validateEndpointUrl(resolved.baseUrl)?.let { err ->
+                    ImageGenSettingsRepository.validateEndpointUrl(
+                        resolved.baseUrl,
+                        resolved.backend,
+                        resolved.apiKey.isNotBlank(),
+                    )?.let { err ->
                         errorMessage = err
                         return@launch
                     }
@@ -214,11 +223,15 @@ internal class ImageGenSettingsStore(
                     settingsOverride = draftSettings,
                     credentialsOverride = draftCredentials,
                 )
-                if (resolved.apiKey.isBlank()) {
+                if (resolved.backend != ImageGenBackend.CUSTOM && resolved.apiKey.isBlank()) {
                     errorMessage = context.getString(R.string.imagegen_error_test_requires_api_key)
                     return@launch
                 }
-                ImageGenSettingsRepository.validateEndpointUrl(resolved.baseUrl)?.let { err ->
+                ImageGenSettingsRepository.validateEndpointUrl(
+                    resolved.baseUrl,
+                    resolved.backend,
+                    resolved.apiKey.isNotBlank(),
+                )?.let { err ->
                     errorMessage = err
                     return@launch
                 }
@@ -270,28 +283,26 @@ internal class ImageGenSettingsStore(
 }
 
 @Composable
-internal fun ImageGenBackend.displayName(): String = stringResource(
-    when (this) {
-        ImageGenBackend.GEMINI -> R.string.imagegen_backend_gemini
-        ImageGenBackend.OPENAI_COMPATIBLE -> R.string.imagegen_backend_openai
-        ImageGenBackend.XAI -> R.string.imagegen_backend_xai
-        ImageGenBackend.DOUBAO -> R.string.imagegen_backend_doubao
-        ImageGenBackend.QWEN -> R.string.imagegen_backend_qwen
-        ImageGenBackend.SILICONFLOW -> R.string.imagegen_backend_siliconflow
-    },
-)
+internal fun ImageGenBackend.displayName(): String = when (this) {
+    ImageGenBackend.GEMINI -> stringResource(R.string.imagegen_backend_gemini)
+    ImageGenBackend.OPENAI_COMPATIBLE -> stringResource(R.string.imagegen_backend_openai)
+    ImageGenBackend.XAI -> stringResource(R.string.imagegen_backend_xai)
+    ImageGenBackend.DOUBAO -> stringResource(R.string.imagegen_backend_doubao)
+    ImageGenBackend.QWEN -> stringResource(R.string.imagegen_backend_qwen)
+    ImageGenBackend.SILICONFLOW -> stringResource(R.string.imagegen_backend_siliconflow)
+    ImageGenBackend.CUSTOM -> "自定义接口"
+}
 
 @Composable
-internal fun ImageGenBackend.shortName(): String = stringResource(
-    when (this) {
-        ImageGenBackend.GEMINI -> R.string.imagegen_backend_short_gemini
-        ImageGenBackend.OPENAI_COMPATIBLE -> R.string.imagegen_backend_short_openai
-        ImageGenBackend.XAI -> R.string.imagegen_backend_short_xai
-        ImageGenBackend.DOUBAO -> R.string.imagegen_backend_short_doubao
-        ImageGenBackend.QWEN -> R.string.imagegen_backend_short_qwen
-        ImageGenBackend.SILICONFLOW -> R.string.imagegen_backend_short_siliconflow
-    },
-)
+internal fun ImageGenBackend.shortName(): String = when (this) {
+    ImageGenBackend.GEMINI -> stringResource(R.string.imagegen_backend_short_gemini)
+    ImageGenBackend.OPENAI_COMPATIBLE -> stringResource(R.string.imagegen_backend_short_openai)
+    ImageGenBackend.XAI -> stringResource(R.string.imagegen_backend_short_xai)
+    ImageGenBackend.DOUBAO -> stringResource(R.string.imagegen_backend_short_doubao)
+    ImageGenBackend.QWEN -> stringResource(R.string.imagegen_backend_short_qwen)
+    ImageGenBackend.SILICONFLOW -> stringResource(R.string.imagegen_backend_short_siliconflow)
+    ImageGenBackend.CUSTOM -> "自定义"
+}
 
 internal fun formatImageStorageSize(bytes: Long): String = when {
     bytes <= 0L -> "0 B"

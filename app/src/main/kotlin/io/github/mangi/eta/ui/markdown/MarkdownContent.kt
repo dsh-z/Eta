@@ -1,9 +1,13 @@
 package io.github.mangi.eta.ui.markdown
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.OverscrollEffect
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -11,6 +15,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -37,12 +42,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -59,10 +70,23 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
+import io.github.mangi.eta.agent.model.provider.AgentHttpClient
 import io.github.mangi.eta.ui.components.EtaMonospace
+import io.github.mangi.eta.ui.components.LocalChatImagePreviewer
 import io.github.mangi.eta.ui.components.StatusSuccess
 import io.github.mangi.eta.ui.components.StatusWarning
+import io.github.mangi.eta.ui.components.chat.chatImageBitmapCache
+import io.github.mangi.eta.ui.components.chat.decodeDataUrlBitmap
+import io.github.mangi.eta.ui.components.chat.decodeLocalFileBitmap
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import okio.ByteString.Companion.decodeBase64
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Text
@@ -229,6 +253,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, scope: MarkdownRenderScope) 
         is MarkdownAlert -> MarkdownAlertBlock(block, scope)
         is MarkdownList -> MarkdownListBlock(block, scope)
         is MarkdownTable -> MarkdownTableBlock(block, scope)
+        is MarkdownImageBlock -> MarkdownImageCard(block, scope)
         is MarkdownTableCell -> MarkdownText(
             block = block,
             style = scope.style.table,
@@ -811,3 +836,302 @@ private val MarkdownColumnAlign.textAlign: TextAlign
 
 private val TableMinColumnWidth = 72.dp
 private val TableMaxColumnWidth = 260.dp
+
+// ── 图片 ────────────────────────────────────────────────────────────────
+
+/** 正文图片的采样上限：卡片最高 280dp，1600px 在高密度屏上仍清晰，同时远离 OOM。 */
+private const val MarkdownImageMaxDimensionPx = 1600
+
+/** 查看器按 2560px 取图；点击时把已解码位图写进它的缓存键，点开即见大图且不必重下。 */
+private const val MarkdownImagePreviewDimensionPx = 2560
+
+private const val MarkdownImageMaxBytes = 24L * 1024 * 1024
+
+/** `data:image/` 源字符串上限：超过 12M 字符（约 9MB 原始字节）直接判失败，避免分配超大数组与位图。 */
+private const val MarkdownDataUrlMaxChars = 12 * 1024 * 1024
+
+private val MarkdownImageMaxWidth = 420.dp
+private val MarkdownImageMaxHeight = 280.dp
+private val MarkdownImageCornerRadius = 14.dp
+
+/** 插图下载单独收紧调用超时：正文里的一张图不值得长期占用连接。 */
+private val markdownImageClient by lazy {
+    AgentHttpClient.client.newBuilder()
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+}
+
+/**
+ * 正文图片卡片。
+ *
+ * 来源分三类：`data:image/` 内联图、本地文件（含 `file://`）与 http(s) 远程图。远程图只在
+ * IO 线程下载，限制原始字节数并按 [MarkdownImageMaxDimensionPx] 采样解码；内联 base64 图同样在
+ * IO 线程按 [MarkdownImageMaxDimensionPx] 采样解码，组合期只读缓存、不做同步解码；解码结果与聊天图片
+ * 共用 LRU 缓存，同一 URL 重复出现不会二次请求。加载失败时退回简洁提示与原地址，内容不丢。
+ */
+@Composable
+private fun MarkdownImageCard(block: MarkdownImageBlock, scope: MarkdownRenderScope) {
+    val source = block.url
+    val cacheKey = remember(source) { markdownImageCacheKey(source, MarkdownImageMaxDimensionPx) }
+    var bitmap by remember(cacheKey) {
+        // 组合期只查已解码缓存，不做任何解码：内联 base64 与本地/远程来源统一走下面的 IO 协程。
+        mutableStateOf(chatImageBitmapCache.get(cacheKey))
+    }
+    var loading by remember(cacheKey) { mutableStateOf(bitmap == null) }
+    var failed by remember(cacheKey) { mutableStateOf(false) }
+    LaunchedEffect(cacheKey) {
+        if (bitmap != null) {
+            loading = false
+            return@LaunchedEffect
+        }
+        // 同一图片在正文里出现多次时，后来的卡片直接复用先解码好的结果。
+        val cached = chatImageBitmapCache.get(cacheKey)
+        if (cached != null) {
+            bitmap = cached
+            loading = false
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) { decodeMarkdownImageSource(source) }
+        if (decoded != null) {
+            chatImageBitmapCache.put(cacheKey, decoded)
+            bitmap = decoded
+        } else {
+            failed = true
+        }
+        loading = false
+    }
+    val loaded = bitmap
+    if (loaded == null) {
+        MarkdownImagePlaceholder(block = block, scope = scope, loading = loading, failed = failed)
+        return
+    }
+    MarkdownImageFrame(block = block, bitmap = loaded, scope = scope)
+}
+
+/** 图片按自身比例占位：宽图撑满可用宽度，高图收进 [MarkdownImageMaxHeight]，点击开大图。 */
+@Composable
+private fun MarkdownImageFrame(
+    block: MarkdownImageBlock,
+    bitmap: ImageBitmap,
+    scope: MarkdownRenderScope,
+) {
+    val previewer = LocalChatImagePreviewer.current
+    val groupKey = remember(block.url) { "markdown-image:${block.url}" }
+    var bounds by remember(block.url) { mutableStateOf(Rect.Zero) }
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val aspect = bitmap.width.toFloat() / bitmap.height.toFloat()
+        val maxWidthPx = with(density) { MarkdownImageMaxWidth.toPx() }
+        val maxHeightPx = with(density) { MarkdownImageMaxHeight.toPx() }
+        val widthPx = minOf(constraints.maxWidth.toFloat(), maxWidthPx, maxHeightPx * aspect)
+        val heightPx = widthPx / aspect
+        Box(
+            modifier = Modifier
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) bounds = coords.boundsInWindow()
+                }
+                // 打开大图时原位隐藏，避免共享边界过渡出现重影。
+                .graphicsLayer { alpha = if (previewer?.isPresenting(groupKey, 0) == true) 0f else 1f }
+                .width(with(density) { widthPx.toDp() })
+                .height(with(density) { heightPx.toDp() })
+                .squircleSurface(color = scope.style.codeBackground, cornerRadius = MarkdownImageCornerRadius)
+                .squircleClip(cornerRadius = MarkdownImageCornerRadius)
+                .squircleBorder(
+                    width = 0.5.dp,
+                    color = scope.style.subtleBorderColor,
+                    cornerRadius = MarkdownImageCornerRadius,
+                )
+                .clickable(enabled = previewer != null) {
+                    // 复用现有 ChatImageViewer：把它按 2560px 取图的缓存键指向这张已解码位图。
+                    chatImageBitmapCache.put(
+                        markdownImageCacheKey(block.url, MarkdownImagePreviewDimensionPx),
+                        bitmap,
+                    )
+                    previewer?.open(
+                        images = listOf(block.url),
+                        initialIndex = 0,
+                        groupKey = groupKey,
+                        sourceBoundsProvider = { bounds },
+                        sourceCornerRadius = MarkdownImageCornerRadius,
+                    )
+                },
+        ) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = block.alt.ifBlank { null },
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+/**
+ * 加载中与失败态的占位卡片。
+ *
+ * 提示文字直接内联：新增字符串资源不在本次改动的文件白名单内，这里不引入新的资源键。
+ */
+@Composable
+private fun MarkdownImagePlaceholder(
+    block: MarkdownImageBlock,
+    scope: MarkdownRenderScope,
+    loading: Boolean,
+    failed: Boolean,
+) {
+    val labelStyle = MiuixTheme.textStyles.footnote2.copy(fontSize = 12.sp, lineHeight = 16.sp)
+    Column(
+        modifier = Modifier
+            .widthIn(max = MarkdownImageMaxWidth)
+            .fillMaxWidth()
+            .heightIn(min = 64.dp)
+            .squircleSurface(color = scope.style.codeBackground, cornerRadius = MarkdownImageCornerRadius)
+            .squircleBorder(
+                width = 0.5.dp,
+                color = scope.style.subtleBorderColor,
+                cornerRadius = MarkdownImageCornerRadius,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            text = if (failed) "图片加载失败" else "图片加载中…",
+            style = labelStyle,
+            color = scope.style.secondaryColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        when {
+            failed -> Text(
+                // data: URL 可能长达数 MB，失败时只给简短说明，不把整条 base64 塞进 Text 布局。
+                text = if (block.url.startsWith("data:", ignoreCase = true)) {
+                    "内嵌 Base64 图片（解码失败或过大）"
+                } else {
+                    block.url
+                },
+                style = labelStyle,
+                color = scope.style.secondaryColor.copy(alpha = 0.72f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            block.alt.isNotEmpty() && loading -> Text(
+                text = block.alt,
+                style = labelStyle,
+                color = scope.style.secondaryColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * 按来源解码正文图片。
+ *
+ * - `data:image/` 限制源长度后解码，并按 [MarkdownImageMaxDimensionPx] 采样；
+ * - 本地路径与 `file://` 复用按采样尺寸解码的文件解码器；
+ * - http(s) 下载后按字节边界解码；任何异常都收敛成 `null`，由界面提示原地址。
+ */
+private fun decodeMarkdownImageSource(source: String): ImageBitmap? = when {
+    source.startsWith("data:image/", ignoreCase = true) -> decodeDataUrlSampledBitmap(source)
+    source.isRemoteImage() -> downloadMarkdownImage(source)
+    else -> decodeLocalFileBitmap(source, MarkdownImageMaxDimensionPx)
+}
+
+/**
+ * 图片 LRU 缓存键。
+ *
+ * 超长或 `data:` 来源改用 `"<dim>|sha256:<hex>"`，避免几十 MB 的 base64 源字符串被缓存 key 强引用驻留内存。
+ */
+private fun markdownImageCacheKey(source: String, maxDimensionPx: Int): String =
+    if (source.length > 256 || source.startsWith("data:", ignoreCase = true)) {
+        "$maxDimensionPx|sha256:${sha256Hex(source)}"
+    } else {
+        "$maxDimensionPx|$source"
+    }
+
+private fun sha256Hex(value: String): String =
+    MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+/**
+ * `data:image/` 内联图解码：先校验源字符串长度上限，再 base64 解码并只解码出采样后的位图。
+ *
+ * `inJustDecodeBounds` 只读图片头，这一步会先校验图片尺寸，避免全尺寸大图撑爆内存。
+ */
+private fun decodeDataUrlSampledBitmap(source: String): ImageBitmap? {
+    if (source.length > MarkdownDataUrlMaxChars) return null
+    val base64 = source.substringAfter("base64,", "")
+    if (base64.isBlank()) return null
+    return runCatching {
+        // okio 的 base64 解码对空白与非法字符足够宽容（Android API 21+ 可用，不依赖 java.util.Base64）。
+        val bytes = base64.replace(Regex("\\s+"), "").decodeBase64()?.toByteArray() ?: return null
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) return null
+        val limit = MarkdownImageMaxDimensionPx.coerceAtLeast(256)
+        var sample = 1
+        while (width / sample > limit || height / sample > limit) sample *= 2
+        BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )?.asImageBitmap()
+    }.getOrNull()
+}
+
+private fun downloadMarkdownImage(url: String): ImageBitmap? = runCatching {
+    val request = Request.Builder()
+        .url(url)
+        .header("Accept", "image/*")
+        .build()
+    markdownImageClient.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) {
+            null
+        } else {
+            response.body.readAtMost(MarkdownImageMaxBytes)
+                ?.let { bytes -> decodeSampledBitmap(bytes, MarkdownImageMaxDimensionPx) }
+        }
+    }
+}.getOrNull()
+
+/** 先看声明的长度再逐块读：没有 Content-Length 的超大响应及时放弃，避免把主存打满。 */
+private fun ResponseBody.readAtMost(limit: Long): ByteArray? {
+    val declared = contentLength()
+    if (declared > limit) return null
+    val out = ByteArrayOutputStream(if (declared > 0) declared.toInt() else 8 * 1024)
+    byteStream().use { input ->
+        val buffer = ByteArray(16 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            out.write(buffer, 0, read)
+            if (out.size() > limit) return null
+        }
+    }
+    return out.toByteArray().takeIf { bytes -> bytes.isNotEmpty() }
+}
+
+private fun decodeSampledBitmap(bytes: ByteArray, maxDimensionPx: Int): ImageBitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val width = bounds.outWidth
+    val height = bounds.outHeight
+    if (width <= 0 || height <= 0) {
+        null
+    } else {
+        val limit = maxDimensionPx.coerceAtLeast(256)
+        var sample = 1
+        while (width / sample > limit || height / sample > limit) sample *= 2
+        BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )?.asImageBitmap()
+    }
+}.getOrNull()

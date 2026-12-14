@@ -75,8 +75,8 @@ import io.github.mangi.eta.ui.components.rememberSymbolVector
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Computer
 import top.yukonga.miuix.kmp.icon.symbol.Edit
-import top.yukonga.miuix.kmp.icon.symbol.ExpandList
 import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
+import top.yukonga.miuix.kmp.icon.symbol.GridView
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.NewMessage
 import top.yukonga.miuix.kmp.icon.symbol.Search
@@ -467,6 +467,7 @@ private fun HomeTopBar(
 }
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 private fun TopBarOverflowMenu(
     backdrop: Backdrop?,
     isCurrentRoute: Boolean,
@@ -475,6 +476,7 @@ private fun TopBarOverflowMenu(
     onOpenBrowser: () -> Unit,
     onOpenModelArena: () -> Unit,
     onOpenDeepResearch: () -> Unit = {},
+    // 以下三个入口已收敛到设置页，保留参数是为了不破坏 AgentAppRoot 的调用点。
     onOpenWorkflows: () -> Unit = {},
     onOpenSubagentDashboard: () -> Unit = {},
     onOpenLocalGateway: () -> Unit = {},
@@ -544,7 +546,7 @@ private fun TopBarOverflowMenu(
                 )
                 GlassPopupItem(
                     text = stringResource(R.string.arena_title),
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.GridView),
                     onClick = {
                         showMenu = false
                         onOpenModelArena()
@@ -558,30 +560,6 @@ private fun TopBarOverflowMenu(
                         onOpenDeepResearch()
                     },
                 )
-                GlassPopupItem(
-                    text = "可视化工作流",
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
-                    onClick = {
-                        showMenu = false
-                        onOpenWorkflows()
-                    },
-                )
-                GlassPopupItem(
-                    text = "子代理看板",
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.ExpandList),
-                    onClick = {
-                        showMenu = false
-                        onOpenSubagentDashboard()
-                    },
-                )
-                GlassPopupItem(
-                    text = "原生网关",
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.GlobalVpn),
-                    onClick = {
-                        showMenu = false
-                        onOpenLocalGateway()
-                    },
-                )
                 if (onOpenContextInspector != null) {
                     GlassPopupItem(
                         text = "上下文洞察",
@@ -592,6 +570,14 @@ private fun TopBarOverflowMenu(
                         },
                     )
                 }
+                GlassPopupItem(
+                    text = openTerminalText,
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.Computer),
+                    onClick = {
+                        showMenu = false
+                        onOpenTerminal()
+                    },
+                )
                 if (onOpenShareExport != null) {
                     GlassPopupItem(
                         text = "分享长图 / MD",
@@ -612,14 +598,6 @@ private fun TopBarOverflowMenu(
                         },
                     )
                 }
-                GlassPopupItem(
-                    text = openTerminalText,
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.Computer),
-                    onClick = {
-                        showMenu = false
-                        onOpenTerminal()
-                    },
-                )
                 GlassPopupItem(
                     text = openBrowserText,
                     icon = rememberSymbolVector(MiuixIcons.Symbol.GlobalVpn),

@@ -1,728 +1,792 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Eta Gateway · 管理后台</title>
+<title>Eta 原生网关管理后台</title>
 <style>
-*{box-sizing:border-box}
-:root{color-scheme:light dark;--bg:#f2f5fb;--bg2:#e7eefc;--card:#fff;--card2:#f8fafc;--text:#0f172a;--muted:#64748b;
-  --line:#e2e8f0;--accent:#2563eb;--accent2:#1d4ed8;--accent-weak:#e0eaff;--ok:#15803d;--ok-bg:#dcfce7;
-  --warn:#b45309;--warn-bg:#fef3c7;--err:#b91c1c;--err-bg:#fee2e2;--shadow:0 1px 2px rgba(15,23,42,.04),0 10px 30px rgba(15,23,42,.06);--radius:16px}
-@media (prefers-color-scheme:dark){:root{--bg:#070d18;--bg2:#0c1626;--card:#101a2b;--card2:#142134;--text:#e6edf7;--muted:#93a4bd;
-  --line:#23344c;--accent:#5b8cff;--accent2:#7aa2ff;--accent-weak:#1a2c4d;--ok:#4ade80;--ok-bg:#11301f;--warn:#fbbf24;
-  --warn-bg:#33260c;--err:#f87171;--err-bg:#3b1616;--shadow:0 1px 2px rgba(0,0,0,.35),0 10px 30px rgba(0,0,0,.3)}}
-html,body{margin:0;min-height:100%}
-body{font:15px/1.55 "Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--text);
-  background:radial-gradient(1200px 500px at 15% -10%,var(--bg2),transparent 65%),var(--bg)}
-[hidden]{display:none!important}
-h1,h2,h3,p,dl,dd{margin:0}
-button,input,select,textarea{font:inherit;color:inherit}
-code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.85em}
-.topbar{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:12px clamp(14px,3vw,28px);background:var(--card);border-bottom:1px solid var(--line);box-shadow:0 6px 20px rgba(15,23,42,.05)}
-.brand{display:flex;align-items:center;gap:12px;min-width:0}
-.logo{width:38px;height:38px;flex:none;border-radius:11px;display:grid;place-items:center;color:#fff;font-weight:800;
-  background:linear-gradient(135deg,#2563eb,#7c3aed);box-shadow:0 6px 16px rgba(37,99,235,.35)}
-.brand h1{font-size:16px;line-height:1.2;letter-spacing:.2px}
-.brand p{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:52vw}
-.top-actions,.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.tabs{display:flex;gap:6px;padding:10px clamp(14px,3vw,28px);overflow-x:auto;border-bottom:1px solid var(--line);
-  background:var(--card);position:sticky;top:63px;z-index:19}
-.tabs button{border:0;background:transparent;color:var(--muted);padding:9px 14px;border-radius:10px;font-weight:600;white-space:nowrap;cursor:pointer}
-.tabs button:hover{background:var(--card2);color:var(--text)}
-.tabs button.active{background:var(--accent);color:#fff;box-shadow:0 4px 12px rgba(37,99,235,.3)}
-main{padding:18px clamp(14px,3vw,28px) 40px;max-width:1280px;margin:0 auto}
-.panel{display:none;animation:fade .18s ease}
-.panel.active{display:block}
-@keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
-.panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-.panel-head h2{font-size:19px}
-.panel-head p{color:var(--muted);font-size:13px;margin-top:2px}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 14px;border-radius:10px;
-  border:1px solid var(--line);background:var(--card);cursor:pointer;font-weight:600;font-size:14px;transition:.15s ease;text-decoration:none}
-.btn:hover{border-color:var(--accent);color:var(--accent)}
-.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-.btn.primary:hover{background:var(--accent2);border-color:var(--accent2);color:#fff}
-.btn.ghost{background:transparent}
-.btn.danger{color:var(--err)}
-.btn.danger:hover{background:var(--err-bg);border-color:var(--err)}
-.btn.tiny{padding:5px 10px;font-size:12px;border-radius:8px}
-.btn:disabled{opacity:.55;cursor:not-allowed}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
-.stack{display:flex;flex-direction:column;gap:14px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
-.stat{padding:14px 16px;display:flex;flex-direction:column;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
-.stat-label{font-size:12px;color:var(--muted);font-weight:600}
-.stat-value{font-size:22px;line-height:1.3;font-variant-numeric:tabular-nums}
-.stat-hint{font-size:12px;color:var(--muted)}
-.pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700;white-space:nowrap}
-.pill.ok{background:var(--ok-bg);color:var(--ok)}
-.pill.warn{background:var(--warn-bg);color:var(--warn)}
-.pill.err{background:var(--err-bg);color:var(--err)}
-.pill.muted{background:var(--card2);color:var(--muted)}
-.alert{padding:10px 14px;border-radius:12px;font-size:13px;border:1px solid var(--line);background:var(--card2)}
-.alert.err{background:var(--err-bg);color:var(--err);border-color:transparent}
-.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0 0}
-.section-head h3{font-size:15px}
-.count{display:inline-block;margin-left:6px;padding:1px 8px;border-radius:999px;background:var(--accent-weak);color:var(--accent);font-size:12px}
-.node-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px}
-.node-card{padding:14px;display:flex;flex-direction:column;gap:10px}
-.node-head{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
-.node-head strong{display:block;font-size:15px}
-.node-head .mono{color:var(--muted);display:block;word-break:break-all}
-.node-meta{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.tag{font-size:12px;padding:3px 8px;border-radius:7px;background:var(--card2);border:1px solid var(--line);color:var(--muted)}
-.kv{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;margin:0;font-size:13px}
-.kv dt{color:var(--muted);font-size:12px;margin-bottom:1px}
-.kv dd{font-variant-numeric:tabular-nums;word-break:break-word}
-.probe{font-size:12px;padding:7px 10px;border-radius:9px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;background:var(--card2)}
-.probe.ok{background:var(--ok-bg);color:var(--ok)}
-.probe.err{background:var(--err-bg);color:var(--err)}
-.probe.muted{color:var(--muted)}
-.probe em{font-style:normal;flex-basis:100%;word-break:break-word}
-.group{border:1px solid var(--line);border-radius:var(--radius);background:var(--card);box-shadow:var(--shadow);padding:14px;margin-bottom:14px}
-.group-head{display:flex;gap:12px;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px dashed var(--line)}
-.grow{display:flex;gap:12px;flex-wrap:wrap;flex:1}
-.nodes{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-top:12px}
-.node-editor{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--card2)}
-.node-editor>header{display:flex;justify-content:space-between;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
-.node-editor .mono{color:var(--muted);margin-left:6px;word-break:break-all}
-.group>footer{margin-top:12px}
-.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.form-grid.wide{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
-.field{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:12px;color:var(--muted);font-weight:600}
-.field.wide{grid-column:1/-1}
-.field input,.field select,.field textarea{width:100%;padding:8px 10px;border-radius:9px;border:1px solid var(--line);
-  background:var(--card);color:var(--text);font-size:13px;font-weight:400;outline:none;transition:.15s}
-.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}
-.field input[type=checkbox]{width:auto;accent-color:var(--accent)}
-.switch{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;color:var(--muted);cursor:pointer;white-space:nowrap}
-.switch input{accent-color:var(--accent);width:16px;height:16px}
-.settings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;padding:16px}
-.settings-grid .full{grid-column:1/-1}
-.hint{font-size:12px;color:var(--muted);font-weight:400;margin-top:2px}
-.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--card);box-shadow:var(--shadow)}
-.table{width:100%;border-collapse:collapse;min-width:720px;font-size:13px}
-.table th,.table td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
-.table th{font-size:12px;color:var(--muted);background:var(--card2);font-weight:700;position:sticky;top:0}
-.table tbody tr:last-child td{border-bottom:0}
-.table tbody tr:hover{background:var(--card2)}
-.log-row{cursor:pointer}
-.log-detail td{white-space:normal;background:var(--card2)}
-.snippets{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
-.snippets h4{margin:0 0 4px;font-size:12px;color:var(--muted)}
-.snippets pre{margin:0;padding:10px;border-radius:8px;background:var(--card);border:1px solid var(--line);max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:12px}
-.empty{padding:34px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:var(--radius);background:var(--card)}
-.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);z-index:60;padding:10px 18px;border-radius:12px;
-  background:#0f172a;color:#fff;font-size:13px;font-weight:600;box-shadow:0 12px 30px rgba(0,0,0,.25);opacity:0;pointer-events:none;transition:.2s ease;max-width:90vw}
-.toast.show{opacity:1;transform:translate(-50%,0)}
-.toast.err{background:var(--err)}
-.toast.ok{background:var(--ok)}
-.modal{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:18px;background:rgba(2,6,23,.55);backdrop-filter:blur(3px)}
-.modal-card{width:100%;max-width:430px;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 24px 60px rgba(0,0,0,.35)}
-.modal-card h3{font-size:17px;margin-bottom:4px}
-.modal-card p{color:var(--muted);font-size:12px;margin-bottom:12px}
-.modal-card input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card2);outline:none}
-.modal-card input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}
-.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
-.io-box{padding:16px;display:flex;flex-direction:column;gap:10px}
-textarea.import{min-height:150px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12px}
-footer.page{max-width:1280px;margin:0 auto;padding:0 20px 30px;color:var(--muted);font-size:12px;text-align:center}
-@media (max-width:720px){
-  .topbar{position:static;flex-wrap:wrap}
-  .brand p{max-width:70vw}
-  .tabs{top:0;padding:8px 12px}
-  main{padding:14px 12px 30px}
-  .panel-head h2{font-size:17px}
-  .stats{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
-  .stat-value{font-size:18px}
-  .node-grid,.nodes{grid-template-columns:1fr}
-  .form-grid{grid-template-columns:1fr 1fr}
-}
-@media (max-width:420px){.form-grid{grid-template-columns:1fr}}
+:root{--bg:#f5f6f8;--card:#fff;--fg:#1a1d24;--muted:#6b7280;--bd:#e2e5ea;--ac:#2563eb;--acfg:#fff;--ok:#16a34a;--warn:#d97706;--err:#dc2626;--chip:#eef1f5;--hover:#f0f3f7}
+@media(prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1f26;--fg:#e5e9ef;--muted:#8b94a3;--bd:#2a313b;--ac:#3b82f6;--chip:#232a33;--hover:#222933}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg);font-size:14px}
+header{position:sticky;top:0;z-index:20;background:var(--card);border-bottom:1px solid var(--bd);padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+header h1{font-size:16px;margin-right:auto}
+.btn{background:var(--ac);color:var(--acfg);border:0;border-radius:8px;padding:6px 12px;cursor:pointer;font-size:13px}
+.btn.ghost{background:var(--chip);color:var(--fg);border:1px solid var(--bd)}
+.btn.sm{padding:3px 8px;font-size:12px}
+.btn.danger{background:var(--err);color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+select,input,textarea{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:8px;padding:6px 10px;font-size:13px;font-family:inherit}
+textarea{width:100%;resize:vertical;font-family:ui-monospace,Consolas,monospace}
+input[type=checkbox]{width:auto;padding:0}
+nav{display:flex;gap:4px;overflow-x:auto;background:var(--card);border-bottom:1px solid var(--bd);padding:0 8px}
+nav button{background:none;border:0;color:var(--muted);padding:12px 16px;font-size:14px;cursor:pointer;border-bottom:2px solid transparent;white-space:nowrap}
+nav button.on{color:var(--ac);border-color:var(--ac);font-weight:600}
+main{padding:16px;max-width:1200px;margin:0 auto}
+.tab{display:none}.tab.on{display:block}
+.grid{display:grid;gap:12px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px}
+.card h3{font-size:14px;margin-bottom:10px;color:var(--fg)}
+.kpi{display:flex;flex-direction:column;gap:4px}
+.kpi b{font-size:22px}
+.kpi span{color:var(--muted);font-size:12px}
+.chip{display:inline-block;background:var(--chip);border-radius:999px;padding:2px 9px;font-size:12px;margin:2px 3px 2px 0}
+.chip.ok{color:var(--ok)}.chip.warn{color:var(--warn)}.chip.err{color:var(--err)}.chip.mut{color:var(--muted)}
+.tblwrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;min-width:520px}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--bd);white-space:nowrap}
+th{color:var(--muted);font-weight:600;font-size:12px}
+tr:hover td{background:var(--hover)}
+.bar{height:10px;background:var(--chip);border-radius:5px;overflow:hidden;min-width:120px}
+.bar>i{display:block;height:100%;background:var(--ac);border-radius:5px}
+.mut{color:var(--muted)}
+.logs tr{cursor:pointer}
+.logs td{white-space:normal;max-width:340px;word-break:break-all}
+pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-size:12px;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+.modal.on{display:flex}
+.modal .box{background:var(--card);border-radius:12px;padding:20px;max-width:520px;width:100%;max-height:85vh;overflow:auto}
+.modal h3{margin-bottom:12px}
+.field{margin-bottom:10px}
+.field label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.field input,.field select,.field textarea{width:100%}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:9px 18px;border-radius:10px;font-size:13px;opacity:0;transition:.3s;z-index:99;pointer-events:none;max-width:90vw}
+.toast.on{opacity:1}
+.barwrap{margin:6px 0}
+.barwrap .lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:3px}
+@media(max-width:640px){main{padding:10px}header{padding:8px 10px}}
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand"><span class="logo">E</span><div><h1>Eta Gateway</h1><p id="brandSub">本地原生网关</p></div></div>
-  <div class="top-actions">
-    <span id="connBadge" class="pill muted">连接中…</span>
-    <button id="keyBtn" class="btn ghost">入站密钥</button>
-    <button id="refreshBtn" class="btn ghost">刷新</button>
-  </div>
+<header>
+  <h1>⚡ Eta 网关管理</h1>
+  <select id="autoRefresh"><option value="0">自动刷新: 关</option><option value="5">5s</option><option value="15">15s</option><option value="30">30s</option></select>
+  <input id="apiKeyInput" type="password" placeholder="入站密钥" style="width:180px" title="留空表示未设置">
+  <button class="btn ghost sm" id="saveKey">保存密钥</button>
+  <button class="btn ghost sm" id="btnRefresh">刷新</button>
 </header>
 
-<nav class="tabs" id="tabs" aria-label="主导航">
-  <button data-tab="overview" class="active">概览与探活</button>
-  <button data-tab="config">路由与节点</button>
-  <button data-tab="logs">用量与日志</button>
-  <button data-tab="settings">设置与导入导出</button>
+<nav id="nav">
+  <button data-tab="overview" class="on">1. 仪表盘</button>
+  <button data-tab="providers">2. 渠道与账号</button>
+  <button data-tab="routing">3. 路由与测试</button>
+  <button data-tab="usage">4. 用量与日志</button>
+  <button data-tab="settings">5. 系统设置</button>
 </nav>
 
 <main>
-<section class="panel active" id="tab-overview">
-  <div class="panel-head">
-    <div><h2>概览与探活</h2><p>服务状态、用量、节点健康与实时探活</p></div>
-    <div class="actions"><button id="probeBtn" class="btn primary">一键探活</button><button id="reloadOverview" class="btn ghost">刷新</button></div>
+<section class="tab on" id="tab-overview">
+  <div class="row" style="margin-bottom:12px">
+    <button class="btn" id="btnProbeAll">探测全部节点</button>
+    <button class="btn ghost" id="btnSyncEta">一键同步虚拟模型至 Eta</button>
+    <button class="btn ghost" id="btnClearCd">清除全部熔断冷却</button>
   </div>
-  <div id="overviewRoot" class="stack"><div class="empty">正在加载…</div></div>
+  <div class="grid g2" id="ovKpis"></div>
+  <div class="card" style="margin-top:12px" id="ovStatus"></div>
+  <div class="card" style="margin-top:12px"><h3>节点状态</h3><div class="tblwrap"><table id="ovNodes"></table></div></div>
+  <div class="card" style="margin-top:12px"><h3>探测结果</h3><div class="tblwrap"><table id="probeTbl"></table></div></div>
 </section>
 
-<section class="panel" id="tab-config">
-  <div class="panel-head">
-    <div><h2>路由与节点</h2><p>分组、节点与密钥编辑；保存后热应用</p></div>
-    <div class="actions">
-      <button id="reloadConfig" class="btn ghost">重新加载</button>
-      <button id="addGroup" class="btn ghost">＋ 分组</button>
-      <button id="saveConfigTop" class="btn primary">保存并热应用</button>
+<section class="tab" id="tab-providers">
+  <div class="grid g3">
+    <div class="card"><h3>➕ 添加供应商（自定义）</h3>
+      <div class="field"><label>预设模板</label><select id="presetSel"><option value="">— 选择预设一键填入 —</option></select></div>
+      <div class="field"><label>名称</label><input id="pName"></div>
+      <div class="field"><label>协议 (openai / anthropic / gemini)</label><input id="pProto" placeholder="openai"></div>
+      <div class="field"><label>Base URL</label><input id="pUrl" placeholder="https://api.example.com/v1"></div>
+      <div class="field"><label>API Key</label><input id="pKey" type="password"></div>
+      <div class="field"><label>模型（逗号分隔）</label><textarea id="pModels" rows="2"></textarea></div>
+      <div class="field"><label>策略</label><select id="pStrategy"><option value="failover">failover</option><option value="round_robin">round_robin</option><option value="weighted">weighted</option></select></div>
+      <div class="field"><label><input type="checkbox" id="pPerModel" checked> 按模型建分组</label></div>
+      <div class="field"><label><input type="checkbox" id="pJoinAuto" checked> 加入自动分组</label></div>
+      <button class="btn" id="btnAddProvider">添加供应商</button>
+    </div>
+    <div class="card"><h3>📥 导入 Eta 已有 Provider</h3>
+      <div id="etaProvList" class="mut">加载中…</div>
+      <div class="field" style="margin-top:8px"><label><input type="checkbox" id="impJoinAuto" checked> 加入自动分组</label></div>
+      <button class="btn" id="btnImportEta">导入所选</button>
+    </div>
+    <div class="card"><h3>🔐 WorkBuddy 账号登录</h3>
+      <div class="field"><label>站点</label><select id="wbSite"><option value="CN">CN</option><option value="AI">AI</option></select></div>
+      <button class="btn" id="btnWbStart">发起登录</button>
+      <div id="wbPending" style="display:none;margin-top:10px">
+        <div class="row"><a id="wbLink" target="_blank" rel="noopener" class="btn sm">打开授权页</a><button class="btn ghost sm" id="wbCopy">复制链接</button></div>
+        <div class="mut" id="wbMsg" style="margin-top:8px">等待授权…</div>
+      </div>
+      <div style="margin-top:12px"><h3 style="font-size:13px">已登录会话</h3><div class="tblwrap"><table id="wbSessions"></table></div></div>
     </div>
   </div>
-  <div id="groups"><div class="empty">正在加载配置…</div></div>
+  <div class="card" style="margin-top:12px"><h3>已有 Provider</h3><div class="tblwrap"><table id="provTbl"></table></div></div>
 </section>
 
-<section class="panel" id="tab-logs">
-  <div class="panel-head">
-    <div><h2>用量与日志</h2><p>按模型汇总用量，最近 50 条请求流水</p></div>
-    <div class="actions">
-      <button id="reloadLogs" class="btn ghost">刷新</button>
-      <button id="clearLogs" class="btn danger">清空日志</button>
-      <button id="clearUsage" class="btn danger">清空用量</button>
+<section class="tab" id="tab-routing">
+  <div class="grid g3">
+    <div class="card"><h3>分组管理</h3>
+      <div class="row"><select id="grpSel" style="flex:1"></select><button class="btn ghost sm" id="btnGrpClone">克隆</button><button class="btn ghost sm" id="btnGrpAdd">新建</button><button class="btn danger sm" id="btnGrpDel">删除</button></div>
+      <div class="field" style="margin-top:10px"><label>虚拟模型名</label><input id="grpModel"></div>
+      <div class="field"><label>策略</label><select id="grpStrategy"><option value="failover">failover</option><option value="round_robin">round_robin</option><option value="weighted">weighted</option></select></div>
+      <div class="field"><label>模型别名 (逗号分隔)</label><input id="grpAliases" placeholder="alias1, alias2"></div>
+      <div class="field"><label>overrideTemperature</label><input id="grpTemp" type="number" step="0.1" placeholder="留空不覆盖"></div>
+      <div class="field"><label>overrideMaxTokens</label><input id="grpMaxTok" type="number" placeholder="留空不覆盖"></div>
+      <div class="field"><label>overrideReasoningEffort</label><select id="grpEffort"><option value="">不覆盖</option><option>low</option><option>medium</option><option>high</option></select></div>
+      <button class="btn" id="btnGrpSave">保存分组</button>
+    </div>
+    <div class="card"><h3>节点（当前分组）</h3>
+      <div class="tblwrap"><table id="grpNodes"></table></div>
+      <h3 style="margin-top:12px;font-size:13px">添加/编辑节点</h3>
+      <div class="field"><label>节点 ID</label><input id="nId"></div>
+      <div class="field"><label>节点名称</label><input id="nName"></div>
+      <div class="field"><label>Base URL</label><input id="nUrl" placeholder="https://api.example.com/v1"></div>
+      <div class="field"><label>API Key（留空保持 *** 不变）</label><input id="nKey" type="password" placeholder="***"></div>
+      <div class="field"><label>模型 ID（该节点上的真实模型）</label><input id="nModel"></div>
+      <div class="field"><label>权重 (weighted 用)</label><input id="nWeight" type="number" value="1"></div>
+      <button class="btn" id="btnNodeSave">保存节点</button>
+    </div>
+    <div class="card"><h3>🧪 路由命中模拟 (Dry-Run)</h3>
+      <div class="row"><input id="dryModel" placeholder="虚拟模型名" style="flex:1"><button class="btn sm" id="btnDry">模拟</button></div>
+      <div id="dryOut" style="margin-top:10px" class="mut">输入模型名后点击模拟</div>
+    </div>
+    <div class="card" style="grid-column:1/-1"><h3>💬 内联测试对话 (Playground)</h3>
+      <div class="row" style="margin-bottom:8px">
+        <select id="pgModel" style="flex:1;min-width:200px"></select>
+        <label class="mut" style="font-size:12px"><input type="checkbox" id="pgStream" checked> 流式</label>
+        <button class="btn sm" id="btnPgSend">发送</button>
+        <button class="btn ghost sm" id="btnPgStop">停止</button>
+      </div>
+      <textarea id="pgPrompt" rows="2" placeholder="输入 Prompt…"></textarea>
+      <div id="pgOut" class="card" style="margin-top:8px;background:var(--chip);border:0;min-height:60px"><span class="mut">结果将显示在此</span></div>
+      <div class="mut" id="pgMeta" style="margin-top:6px;font-size:12px"></div>
     </div>
   </div>
-  <div class="stack">
-    <div id="usageRoot"><div class="empty">正在加载用量…</div></div>
-    <div class="section-head"><h3>请求日志</h3><span class="hint" id="logsHint">点击行查看请求/响应片段</span></div>
-    <div id="logsRoot"><div class="empty">正在加载日志…</div></div>
+</section>
+
+<section class="tab" id="tab-usage">
+  <div class="grid g2" id="uKpis"></div>
+  <div class="card" style="margin-top:12px"><h3>各模型占比（请求 / Token / 费用）</h3><div id="uBars"></div></div>
+  <div class="card" style="margin-top:12px">
+    <div class="row">
+      <h3 style="margin-right:auto">请求日志（最近 50 条）</h3>
+      <select id="logStatus"><option value="">全部</option><option value="ok">成功 2xx</option><option value="fail">失败</option><option value="failover">Failover</option></select>
+      <select id="logModel"><option value="">全部模型</option></select>
+      <input id="logQ" placeholder="关键字过滤" style="width:140px">
+      <button class="btn ghost sm" id="btnLogExport">导出 JSON</button>
+      <button class="btn danger sm" id="btnLogClear">清空日志</button>
+    </div>
+    <div class="tblwrap" style="margin-top:8px"><table id="logTbl" class="logs"></table></div>
+  </div>
+  <div class="card" style="margin-top:12px">
+    <div class="row"><h3 style="margin-right:auto">用量管理</h3><button class="btn danger sm" id="btnUsageClear">清空用量</button></div>
+    <div class="tblwrap"><table id="usageTbl"></table></div>
   </div>
 </section>
 
-<section class="panel" id="tab-settings">
-  <div class="panel-head">
-    <div><h2>设置与导入导出</h2><p>基础运行参数、密钥与配置迁移</p></div>
-    <div class="actions"><button id="saveSettings" class="btn primary" type="button">保存设置</button></div>
-  </div>
-  <div class="stack">
-    <form id="settingsForm" class="card settings-grid" autocomplete="off">
-      <label class="field">监听端口
-        <input id="cfgPort" data-cfg="preferredPort" type="number" min="1024" max="65535" step="1" inputmode="numeric">
-        <span class="hint">重启网关后生效</span></label>
-      <label class="field">冷却时间（秒）
-        <input id="cfgCooldown" data-cfg="cooldownSeconds" type="number" min="0" step="1" inputmode="numeric">
-        <span class="hint">节点失败后的熔断冷却</span></label>
-      <label class="field">入站 API 密钥
-        <input id="cfgInboundKey" data-cfg="inboundApiKey" type="password" placeholder="留空清除，*** 保留原密钥" autocomplete="new-password">
-        <span class="hint" id="keyState">—</span></label>
-      <label class="field">&nbsp;
-        <span class="switch"><input id="cfgAutoStart" data-cfg="autoStart" type="checkbox"> 随应用自动启动</span>
-        <span class="switch"><input id="cfgBindLan" data-cfg="bindLan" type="checkbox"> 绑定局域网地址</span>
-        <span class="switch"><input id="cfgCaptureAuditBody" data-cfg="captureAuditBody" type="checkbox"> 记录审计请求体</span></label>
-      <div class="full hint">密钥仅保存在本机浏览器 localStorage 中；配置中的密钥以 *** 脱敏回显。</div>
-    </form>
-    <div class="card">
-      <div class="panel-head" style="padding:16px 16px 0;margin-bottom:0">
-        <div><h3>配置导入 / 导出</h3><p>导出为脱敏 JSON；导入后立即热应用</p></div>
-        <div class="actions"><button id="exportBtn" class="btn ghost" type="button">导出下载</button></div>
-      </div>
-      <div class="io-box">
-        <label class="field">粘贴配置 JSON
-          <textarea id="importText" class="import" placeholder='{"autoStart":true,"groups":[...]}' spellcheck="false"></textarea></label>
-        <div class="actions"><button id="importBtn" class="btn primary" type="button">导入并应用</button></div>
-      </div>
+<section class="tab" id="tab-settings">
+  <div class="card"><h3>网关设置</h3>
+    <div class="grid g2">
+      <div class="field"><label><input type="checkbox" id="setAutoStart"> 开机自启</label></div>
+      <div class="field"><label><input type="checkbox" id="setBindLan"> 绑定局域网 (0.0.0.0)</label></div>
+      <div class="field"><label><input type="checkbox" id="setAudit"> 记录审计请求体</label></div>
+      <div class="field"><label>首选端口</label><input id="setPort" type="number"></div>
+      <div class="field"><label>熔断冷却秒数</label><input id="setCooldown" type="number"></div>
+      <div class="field"><label>入站密钥（留空保持 *** 不覆盖）</label><input id="setKey" type="password" placeholder="***"></div>
+    </div>
+    <button class="btn" id="btnSetSave">保存设置</button>
+    <div class="row" style="margin-top:12px">
+      <button class="btn ghost" id="btnCfgExport">导出配置 JSON</button>
+      <button class="btn ghost" id="btnCfgImport">导入配置 JSON</button>
+      <input type="file" id="cfgFile" accept=".json" style="display:none">
     </div>
   </div>
 </section>
 </main>
 
-<footer class="page">Eta Native Gateway · 纯离线管理台 · 请求仅在本机浏览器与网关之间传输</footer>
+<div class="modal" id="keyModal"><div class="box">
+  <h3>需要入站密钥</h3>
+  <div class="field"><label>API Key</label><input id="kmKey" type="password"></div>
+  <div class="row"><button class="btn" id="kmSave">保存并重试</button><button class="btn ghost" id="kmCancel">取消</button></div>
+</div></div>
 
-<div class="modal" id="keyModal" hidden>
-  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="keyTitle">
-    <h3 id="keyTitle">入站 API 密钥</h3>
-    <p>网关要求鉴权时填写。密钥保存在本机 localStorage，不会发送到其他地址。</p>
-    <input id="keyInput" type="password" placeholder="粘贴入站密钥" autocomplete="off" spellcheck="false">
-    <div class="modal-actions">
-      <button id="keyClear" class="btn danger" type="button">清除</button>
-      <button id="keyCancel" class="btn ghost" type="button">取消</button>
-      <button id="keySave" class="btn primary" type="button">保存并重试</button>
-    </div>
-  </div>
-</div>
-<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-<noscript><div class="empty">此管理后台需要启用 JavaScript。</div></noscript>
+<div class="toast" id="toast"></div>
 
 <script>
-(function () {
-  'use strict';
-  const $ = (sel, root) => (root || document).querySelector(sel);
-  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
-  const KEY = 'eta_gateway_api_key';
-  const state = { tab: 'overview', overview: null, config: null, usage: null, logs: [], probe: {} };
-  const escapeHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) =>
-    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const esc = escapeHtml;
-  const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : (d == null ? 0 : d); };
-  const fmtInt = (v) => num(v).toLocaleString('zh-CN');
-  const fmtUsd = (v) => '$' + num(v).toFixed(4);
-  const fmtMs = (v) => (num(v) >= 1000 ? (num(v) / 1000).toFixed(1) + 's' : fmtInt(v) + 'ms');
-  const fmtTime = (ms) => (num(ms) > 0 ? new Date(num(ms)).toLocaleString('zh-CN', { hour12: false }) : '—');
-  const uid = (p) => p + '-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-  const fmtAny = (v) => (v == null || v === '' ? '—' : esc(v));
+"use strict";
+/* ===================== 基础 ===================== */
+var $ = function(id){ return document.getElementById(id); };
+var API = "/v1/gateway";
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+var toastTimer=null;
+function toast(m){ var t=$("toast"); t.textContent=m; t.classList.add("on"); clearTimeout(toastTimer); toastTimer=setTimeout(function(){t.classList.remove("on");},2600); }
+function getKey(){ try{ return localStorage.getItem("eta_gateway_api_key")||""; }catch(e){ return ""; } }
+function setKeyLocal(k){ try{ localStorage.setItem("eta_gateway_api_key",k); }catch(e){} }
+var retryAfterAuth=null;
+function keyModal(retry){ retryAfterAuth=retry||null; $("kmKey").value=getKey(); $("keyModal").classList.add("on"); $("kmKey").focus(); }
+$("kmSave").addEventListener("click", function(){
+  var k=$("kmKey").value.trim(); setKeyLocal(k); $("apiKeyInput").value=k; $("keyModal").classList.remove("on");
+  toast("密钥已保存"); if(retryAfterAuth){ var r=retryAfterAuth; retryAfterAuth=null; r(); }
+});
+$("kmCancel").addEventListener("click", function(){ $("keyModal").classList.remove("on"); });
+$("saveKey").addEventListener("click", function(){ var k=$("apiKeyInput").value.trim(); setKeyLocal(k); toast(k?"密钥已保存":"密钥已清空"); loadAll(); });
 
-  /* ---------- 提示与连接状态 ---------- */
-  let toastTimer = null;
-  function toast(msg, type) {
-    const el = $('#toast');
-    el.textContent = String(msg || '');
-    el.className = 'toast show ' + (type || 'ok');
-    el.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = 'toast ' + (type || 'ok'); el.hidden = true; }, 3200);
-  }
-  function setConn(text, kind) { const el = $('#connBadge'); el.textContent = text; el.className = 'pill ' + (kind || 'muted'); }
+function apiFetch(path, opts){
+  opts = opts || {};
+  var headers = Object.assign({}, opts.headers||{});
+  var k = getKey();
+  if(k) headers["Authorization"] = "Bearer "+k;
+  if(opts.body!=null && !headers["Content-Type"]) headers["Content-Type"]="application/json";
+  var url = API + path + (opts.qs ? (path.indexOf("?")>=0?"&":"?")+opts.qs : "");
+  return fetch(url, { method: opts.method||"GET", headers: headers, body: opts.body!=null? (typeof opts.body==="string"?opts.body:JSON.stringify(opts.body)) : undefined })
+    .then(function(res){
+      if(res.status===401){ keyModal(function(){ return apiFetch(path, opts); }); throw new Error("401 未授权"); }
+      var ct=res.headers.get("content-type")||"";
+      if(ct.indexOf("json")>=0) return res.json().then(function(j){ if(res.status>=400) throw new Error(j.message||j.error||("HTTP "+res.status)); return j; });
+      return res.text().then(function(t){ if(res.status>=400) throw new Error(t||("HTTP "+res.status)); return t; });
+    });
+}
+function dl(name, text){
+  var b=new Blob([text],{type:"application/json"}), u=URL.createObjectURL(b), a=document.createElement("a");
+  a.href=u; a.download=name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function(){URL.revokeObjectURL(u);},1000);
+}
+function statusChip(s){
+  var cls="mut", label=s;
+  if(s==="open"||s==="success"||s==="ok"){cls="ok";label="正常";}
+  else if(s==="half_open"||s==="pending"){cls="warn";label="半开/待定";}
+  else if(s==="cooldown"||s==="error"||s==="expired"){cls="err";label="异常";}
+  return '<span class="chip '+cls+'">'+esc(label)+'</span>';
+}
 
-  /* ---------- 鉴权与请求 ---------- */
-  let keyResolve = null;
-  function openKey() {
-    $('#keyInput').value = localStorage.getItem(KEY) || '';
-    $('#keyModal').hidden = false;
-    setTimeout(() => { try { $('#keyInput').focus(); } catch (e) {} }, 30);
+/* ===================== Tab 导航 ===================== */
+var curTab="overview";
+$("nav").addEventListener("click", function(e){
+  var b=e.target.closest("button[data-tab]"); if(!b) return;
+  curTab=b.dataset.tab;
+  document.querySelectorAll("#nav button").forEach(function(x){x.classList.toggle("on",x===b);});
+  document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("on",x.id==="tab-"+curTab);});
+  refreshTab(curTab);
+});
+function refreshTab(t){
+  if(t==="overview") loadOverview();
+  else if(t==="providers") loadProviders();
+  else if(t==="routing") loadRouting();
+  else if(t==="usage") loadUsage();
+  else if(t==="settings") loadSettings();
+}
+function loadAll(){ refreshTab(curTab); }
+
+/* 自动刷新 */
+var arTimer=null;
+$("autoRefresh").addEventListener("change", function(){
+  clearInterval(arTimer); arTimer=null;
+  var v=parseInt(this.value,10);
+  if(v>0) arTimer=setInterval(function(){ refreshTab(curTab); }, v*1000);
+});
+$("btnRefresh").addEventListener("click", loadAll);
+
+/* ===================== 1 仪表盘 ===================== */
+var lastOverview=null;
+function loadOverview(){
+  return apiFetch("/admin/overview").then(function(d){
+    lastOverview=d;
+    var s=d.status||{}, u=d.usage||{};
+    $("ovKpis").innerHTML =
+      '<div class="card kpi"><b>'+esc(s.totalRequests||0)+'</b><span>总请求数</span></div>'+
+      '<div class="card kpi"><b>'+esc(s.failoverCount||0)+'</b><span>Failover 次数</span></div>'+
+      '<div class="card kpi"><b>'+esc(u.totalPromptTokens||0)+'</b><span>输入 Token</span></div>'+
+      '<div class="card kpi"><b>'+esc(u.totalCompletionTokens||0)+'</b><span>输出 Token</span></div>'+
+      '<div class="card kpi"><b>$'+esc(Number(u.totalEstimatedUsd||0).toFixed(4))+'</b><span>预估费用</span></div>'+
+      '<div class="card kpi"><b>'+(u.byModel?u.byModel.length:0)+'</b><span>模型数</span></div>';
+    var st='<h3>网关状态</h3><div class="row">'+
+      '<span class="chip '+(s.running?'ok':'err')+'">'+(s.running?'运行中':'已停止')+'</span>'+
+      '<span class="chip">端口: '+esc(s.port||"-")+'</span>'+
+      '<span class="chip">BaseURL: '+esc(s.baseUrl||"-")+'</span>'+
+      '<span class="chip '+(d.authRequired?'warn':'ok')+'">'+(d.authRequired?'需要鉴权':'无鉴权')+'</span></div>';
+    if(s.lastError) st+='<div class="mut" style="margin-top:8px">最近错误: <code>'+esc(s.lastError)+'</code></div>';
+    $("ovStatus").innerHTML=st;
+    var nodes=d.nodes||[];
+    var rows='<tr><th>节点</th><th>协议</th><th>优先级</th><th>启用</th><th>熔断</th><th>配额</th><th>限流</th><th>操作</th></tr>';
+    nodes.forEach(function(n){
+      var c=n.circuit||{}, q=n.quota||{}, r=n.rateLimiter||{};
+      var quotaTxt = q.depleted ? '<span class="chip err">已耗尽'+(q.cooldownRemainingMs>0?' 冷却'+Math.ceil(q.cooldownRemainingMs/1000)+'s':'')+'</span>'
+        : '<span class="chip ok">'+esc(q.remainingRequests==null?"∞":q.remainingRequests)+'/'+esc(q.limitRequests==null?"∞":q.limitRequests)+' 次 · '+esc(q.remainingTokens==null?"∞":q.remainingTokens)+' tok</span>';
+      rows+='<tr><td>'+esc(n.name||n.id)+'</td><td>'+esc(n.protocol||"")+'</td><td>'+esc(n.priority==null?"-":n.priority)+'</td>'+
+        '<td>'+(n.enabled?'<span class="chip ok">开</span>':'<span class="chip mut">关</span>')+'</td>'+
+        '<td>'+statusChip(c.state)+'<span class="chip mut">失败 '+esc(c.consecutiveFailures||0)+'</span>'+(c.cooldownRemainingMs>0?'<span class="chip warn">冷却'+Math.ceil(c.cooldownRemainingMs/1000)+'s</span>':'')+'</td>'+
+        '<td>'+quotaTxt+'</td>'+
+        '<td><span class="chip mut">QPS '+esc(r.currentQps||0)+'/'+esc(r.maxQps||"-")+'</span><span class="chip mut">并发 '+esc(r.currentConcurrent||0)+'/'+esc(r.maxConcurrent||"-")+'</span></td>'+
+        '<td><button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="probe">探测</button> <button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="clearcd">清冷却</button></td></tr>';
+    });
+    $("ovNodes").innerHTML=rows;
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("加载概览失败: "+e.message); });
+}
+$("ovNodes").addEventListener("click", function(e){
+  var b=e.target.closest("button[data-act]"); if(!b) return;
+  var id=b.dataset.nodeid, act=b.dataset.act;
+  if(act==="probe") doProbe(id);
+  else if(act==="clearcd") clearCooldown(id);
+});
+$("btnClearCd").addEventListener("click", function(){ clearCooldown(""); });
+function clearCooldown(nodeId){
+  apiFetch("/admin/nodes/clear-cooldown",{method:"POST",body: nodeId?{nodeId:nodeId}:{}}).then(function(){
+    toast("已清除熔断冷却"); loadOverview();
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("失败: "+e.message); });
+}
+$("btnSyncEta").addEventListener("click", function(){
+  this.disabled=true;
+  apiFetch("/admin/sync-to-eta",{method:"POST",body:{}}).then(function(d){
+    toast("同步完成，已同步 "+((d&&d.syncedModels)||0)+" 个虚拟模型"); 
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("同步失败: "+e.message); }).finally(function(){ $("btnSyncEta").disabled=false; });
+});
+function doProbe(nodeId){
+  $("probeTbl").innerHTML='<tr><td class="mut">探测中…</td></tr>';
+  apiFetch("/gateway/probe",{method:"POST",body: nodeId?{nodeId:nodeId}:{}}).then(function(d){
+    var rows='<tr><th>节点</th><th>协议</th><th>结果</th><th>状态码</th><th>延迟</th><th>消息</th></tr>';
+    var list=Array.isArray(d)?d:(d.results||[]);
+    list.forEach(function(r){
+      rows+='<tr><td>'+esc(r.nodeName||r.nodeId)+'</td><td>'+esc(r.protocol||"")+'</td>'+
+        '<td>'+(r.ok?'<span class="chip ok">OK</span>':'<span class="chip err">失败</span>')+'</td>'+
+        '<td>'+esc(r.statusCode==null?"-":r.statusCode)+'</td><td>'+esc(r.latencyMs==null?"-":r.latencyMs+'ms')+'</td><td>'+esc(r.message||r.error||"")+'</td></tr>';
+    });
+    $("probeTbl").innerHTML=rows;
+  }).catch(function(e){ $("probeTbl").innerHTML='<tr><td class="mut">探测失败: '+esc(e.message)+'</td></tr>'; });
+}
+$("btnProbeAll").addEventListener("click", function(){ doProbe(""); });
+
+/* ===================== 2 渠道与账号 ===================== */
+var presets=[], existingProviders=[];
+function loadProviders(){
+  return apiFetch("/admin/providers/presets").then(function(d){
+    presets=d.presets||[]; existingProviders=d.existingProviders||[];
+    var sel='<option value="">— 选择预设一键填入 —</option>';
+    presets.forEach(function(p,i){ sel+='<option value="'+i+'">'+esc(p.name)+' ('+esc(p.protocol)+')</option>'; });
+    $("presetSel").innerHTML=sel;
+    var rows='<tr><th>ID</th><th>名称</th><th>协议</th><th>BaseURL</th><th>鉴权</th><th>模型数</th></tr>';
+    existingProviders.forEach(function(p){
+      rows+='<tr><td>'+esc(p.id)+'</td><td>'+esc(p.name)+'</td><td>'+esc(p.protocol)+'</td><td>'+esc(p.baseUrl)+'</td>'+
+        '<td>'+(p.isOAuth?'<span class="chip warn">OAuth</span>':esc(p.authMode||"api_key"))+'</td><td>'+esc((p.models||[]).length)+'</td></tr>';
+    });
+    $("provTbl").innerHTML=rows;
+    var imp='<tr><th></th><th>名称</th><th>协议</th><th>模型数</th></tr>';
+    existingProviders.forEach(function(p){
+      imp+='<tr><td><input type="checkbox" class="impChk" value="'+esc(p.id)+'"></td><td>'+esc(p.name)+'</td><td>'+esc(p.protocol)+'</td><td>'+esc((p.models||[]).length)+'</td></tr>';
+    });
+    $("etaProvList").innerHTML='<div class="tblwrap"><table>'+imp+'</table></div>';
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("加载供应商失败: "+e.message); });
+}
+$("presetSel").addEventListener("change", function(){
+  var p=presets[parseInt(this.value,10)]; if(!p) return;
+  $("pName").value=p.name||""; $("pProto").value=p.protocol||"openai"; $("pUrl").value=p.baseUrl||"";
+  $("pModels").value=(p.models||[]).join(", ");
+});
+$("btnAddProvider").addEventListener("click", function(){
+  var body={ mode:"custom", name:$("pName").value.trim(), protocol:$("pProto").value.trim()||"openai",
+    baseUrl:$("pUrl").value.trim(), apiKey:$("pKey").value,
+    models:$("pModels").value.split(/[,\n]/).map(function(s){return s.trim();}).filter(Boolean),
+    strategy:$("pStrategy").value, createPerModelGroup:$("pPerModel").checked, joinAutoGroup:$("pJoinAuto").checked };
+  if(!body.name||!body.baseUrl){ toast("请填写名称与 Base URL"); return; }
+  this.disabled=true;
+  apiFetch("/admin/providers/add",{method:"POST",body:body}).then(function(){
+    toast("供应商已添加"); $("pKey").value=""; loadProviders();
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("添加失败: "+e.message); })
+  .finally(function(){ $("btnAddProvider").disabled=false; });
+});
+$("btnImportEta").addEventListener("click", function(){
+  var ids=[].map.call(document.querySelectorAll(".impChk:checked"), function(c){ return c.value; });
+  if(!ids.length){ toast("请勾选要导入的 Provider"); return; }
+  this.disabled=true;
+  apiFetch("/admin/providers/add",{method:"POST",body:{mode:"import_eta",providerIds:ids,joinAutoGroup:$("impJoinAuto").checked}})
+    .then(function(){ toast("已导入 "+ids.length+" 个 Provider"); loadProviders(); })
+    .catch(function(e){ if(e.message!=="401 未授权") toast("导入失败: "+e.message); })
+    .finally(function(){ $("btnImportEta").disabled=false; });
+});
+
+/* WorkBuddy */
+var wbTimer=null, wbPendingId=null;
+$("btnWbStart").addEventListener("click", function(){
+  this.disabled=true;
+  apiFetch("/admin/workbuddy/auth/start",{method:"POST",body:{site:$("wbSite").value}}).then(function(d){
+    wbPendingId=d.pendingId;
+    $("wbPending").style.display="block";
+    $("wbLink").href=d.authUrl||"#";
+    $("wbMsg").textContent="等待授权… 请在新标签页完成登录";
+    clearInterval(wbTimer);
+    wbTimer=setInterval(pollWb, 1500);
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("发起登录失败: "+e.message); })
+  .finally(function(){ $("btnWbStart").disabled=false; });
+});
+$("wbCopy").addEventListener("click", function(){
+  var url=$("wbLink").href;
+  if(navigator.clipboard) navigator.clipboard.writeText(url).then(function(){toast("已复制");});
+  else toast(url);
+});
+function pollWb(){
+  apiFetch("/admin/workbuddy/auth/status",{qs:"pendingId="+encodeURIComponent(wbPendingId)}).then(function(d){
+    if(d.status==="pending") return;
+    clearInterval(wbTimer); wbTimer=null;
+    if(d.status==="success"){ $("wbMsg").textContent="登录成功！模型数: "+(d.modelCount||0); loadWbSessions(); }
+    else { $("wbMsg").textContent="登录失败: "+(d.message||d.status); }
+  }).catch(function(e){ clearInterval(wbTimer); wbTimer=null; $("wbMsg").textContent="轮询失败: "+e.message; });
+}
+function loadWbSessions(){
+  apiFetch("/admin/workbuddy/sessions").then(function(d){
+    var rows='<tr><th>站点</th><th>账号</th><th>备注</th><th>过期</th><th>模型数</th><th>操作</th></tr>';
+    (d.sessions||[]).forEach(function(s){
+      rows+='<tr><td>'+esc(s.site)+'</td><td>'+esc(s.uid||"-")+'</td><td>'+esc(s.label||"-")+'</td>'+
+        '<td>'+(s.expired?'<span class="chip err">已过期</span>':statusChip("open")+' '+esc(s.expiresAtMs?new Date(s.expiresAtMs).toLocaleString():"-"))+'</td>'+
+        '<td>'+esc(s.modelCount||0)+'</td>'+
+        '<td><button class="btn ghost sm" data-sid="'+esc(s.id)+'" data-wb="refresh">刷新</button> <button class="btn ghost sm" data-sid="'+esc(s.id)+'" data-wb="sync">同步</button> <button class="btn danger sm" data-sid="'+esc(s.id)+'" data-wb="delete">删除</button></td></tr>';
+    });
+    $("wbSessions").innerHTML=rows||( '<tr><td class="mut">暂无会话</td></tr>');
+  }).catch(function(e){ if(e.message!=="401 未授权") $("wbSessions").innerHTML='<tr><td class="mut">加载失败: '+esc(e.message)+'</td></tr>'; });
+}
+$("wbSessions").addEventListener("click", function(e){
+  var b=e.target.closest("button[data-wb]"); if(!b) return;
+  var sid=b.dataset.sid, act=b.dataset.wb;
+  if(act==="delete" && !confirm("确认删除该会话？")) return;
+  apiFetch("/admin/workbuddy/sessions/"+act,{method:"POST",body:{sessionId:sid}}).then(function(){
+    toast("操作成功"); loadWbSessions();
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("操作失败: "+e.message); });
+});
+
+/* ===================== 3 路由与测试 ===================== */
+var cfg=null, curGroup=null, editingNodeIdx=-1;
+var stateConfig=null;
+function loadRouting(){
+  return apiFetch("/admin/config").then(function(d){
+    cfg=d;
+    stateConfig=d;
+    var groups=(d.groups||[]);
+    if(!curGroup && groups.length) curGroup=groups[0].virtualModel;
+    if(curGroup && !groups.some(function(g){return g.virtualModel===curGroup;})) curGroup=groups.length?groups[0].virtualModel:null;
+    var sel="";
+    groups.forEach(function(g){ sel+='<option value="'+esc(g.virtualModel)+'"'+(g.virtualModel===curGroup?" selected":"")+'>'+esc(g.virtualModel)+'</option>'; });
+    $("grpSel").innerHTML=sel||'<option value="">（无分组）</option>';
+    fillGroupForm();
+    var opts='<option value="">— 选择虚拟模型 —</option>';
+    groups.forEach(function(g){ opts+='<option>'+esc(g.virtualModel)+'</option>'; });
+    $("pgModel").innerHTML=opts;
+    $("dryModel").value="";
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("加载配置失败: "+e.message); });
+}
+function curGroupObj(){ return (cfg&&cfg.groups||[]).find(function(g){return g.virtualModel===curGroup;})||null; }
+function fillGroupForm(){
+  var g=curGroupObj();
+  if(!g){ $("grpModel").value=""; $("grpStrategy").value="failover"; $("grpAliases").value=""; $("grpTemp").value=""; $("grpMaxTok").value=""; $("grpEffort").value=""; $("grpNodes").innerHTML='<tr><td class="mut">无分组</td></tr>'; return; }
+  $("grpModel").value=g.virtualModel||"";
+  $("grpStrategy").value=g.strategy||"failover";
+  $("grpAliases").value=Array.isArray(g.modelAliases)?g.modelAliases.join(', '):'';
+  $("grpTemp").value=g.overrideTemperature==null?"":g.overrideTemperature;
+  $("grpMaxTok").value=g.overrideMaxTokens==null?"":g.overrideMaxTokens;
+  $("grpEffort").value=g.overrideReasoningEffort||"";
+  renderGroupNodes();
+}
+function renderGroupNodes(){
+  var g=curGroupObj(); if(!g) return;
+  var rows='<tr><th>节点ID</th><th>模型</th><th>Key</th><th>权重</th><th>操作</th></tr>';
+  (g.nodes||[]).forEach(function(n,i){
+    rows+='<tr><td>'+esc(n.id||("-"+i))+'</td><td>'+esc(n.modelId||"")+'</td><td>'+esc(n.apiKey||"***")+'</td><td>'+esc(n.weight==null?1:n.weight)+'</td>'+
+      '<td><button class="btn ghost sm" data-ni="'+i+'" data-na="edit">编辑</button> <button class="btn danger sm" data-ni="'+i+'" data-na="del">删除</button></td></tr>';
+  });
+  $("grpNodes").innerHTML=rows||( '<tr><td class="mut">暂无节点</td></tr>');
+}
+$("grpNodes").addEventListener("click", function(e){
+  var b=e.target.closest("button[data-na]"); if(!b) return;
+  var i=parseInt(b.dataset.ni,10), g=curGroupObj(); if(!g||!g.nodes) return;
+  if(b.dataset.na==="edit"){
+    var n=g.nodes[i];
+    $("nId").value=n.id||""; $("nName").value=n.name||""; $("nUrl").value=n.baseUrl||"";
+    $("nModel").value=n.modelId||""; $("nWeight").value=n.weight==null?1:n.weight;
+    $("nKey").value=n.apiKey==="***"?"":n.apiKey;
+    editingNodeIdx=i;
+  } else if(b.dataset.na==="del"){
+    g.nodes.splice(i,1); saveConfig("节点已删除");
   }
-  function closeKey(result) {
-    $('#keyModal').hidden = true;
-    $('#keyInput').value = '';
-    if (keyResolve) { const fn = keyResolve; keyResolve = null; fn(result); }
+});
+$("btnNodeSave").addEventListener("click", function(){
+  var g=curGroupObj(); if(!g){ toast("请先创建/选择分组"); return; }
+  var old = (editingNodeIdx>=0 && g.nodes && g.nodes[editingNodeIdx]) ? g.nodes[editingNodeIdx] : null;
+  var id=$("nId").value.trim() || (old && old.id) || ('node_' + Date.now() + '_' + Math.random().toString(36).slice(2,6));
+  var n={
+    id: id,
+    name: $("nName").value.trim() || (old && old.name) || id,
+    baseUrl: $("nUrl").value.trim() || (old && old.baseUrl) || "",
+    apiKey: old && old.apiKey ? old.apiKey : "***",
+    modelId: $("nModel").value.trim(),
+    protocol: (old && old.protocol) || "openai",
+    enabled: old ? (old.enabled!==false) : true,
+    priority: old && old.priority!=null ? old.priority : 0,
+    authMode: (old && old.authMode) || "api_key",
+    weight: Number($("nWeight").value) || (old && old.weight!=null ? old.weight : 1)
+  };
+  if(old){
+    if(old.maxQps!=null) n.maxQps=old.maxQps;
+    if(old.maxConcurrent!=null) n.maxConcurrent=old.maxConcurrent;
   }
-  function promptKey() { return new Promise((resolve) => { keyResolve = resolve; openKey(); }); }
-  async function apiFetch(path, opts, retried) {
-    const headers = new Headers((opts && opts.headers) || {});
-    const key = localStorage.getItem(KEY) || '';
-    if (key) headers.set('Authorization', 'Bearer ' + key);
-    if (opts && opts.body != null && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    headers.set('Accept', 'application/json');
-    let res;
-    try { res = await fetch(path, Object.assign({}, opts || {}, { headers })); }
-    catch (e) { throw new Error('无法连接网关：' + e.message); }
-    if (res.status === 401 && !retried) {
-      const ok = await promptKey();
-      if (!ok) throw new Error('未授权：缺少或无效的入站密钥');
-      return apiFetch(path, opts, true);
+  if(!n.baseUrl){ toast("请填写 Base URL"); return; }
+  var k=$("nKey").value;
+  if(old){
+    if(k!=="") n.apiKey=k;
+    g.nodes[editingNodeIdx]=n;
+  } else {
+    g.nodes.push(n);
+  }
+  editingNodeIdx=-1; $("nKey").value=""; $("nName").value=""; $("nUrl").value=""; $("nModel").value=""; $("nId").value="";
+  saveConfig("节点已保存");
+});
+function parseGroupForm(){
+  var g=curGroupObj(); if(!g) return null;
+  var model=$("grpModel").value.trim();
+  if(!model){ toast("虚拟模型名不能为空"); return null; }
+  var old=g.virtualModel;
+  g.virtualModel=model;
+  g.strategy=$("grpStrategy").value;
+  g.modelAliases=$("grpAliases").value.split(',').map(function(s){return s.trim();}).filter(Boolean);
+  var t=$("grpTemp").value; g.overrideTemperature = t===""?null:Number(t);
+  var m=$("grpMaxTok").value; g.overrideMaxTokens = m===""?null:Number(m);
+  g.overrideReasoningEffort=$("grpEffort").value||null;
+  if(curGroup!==model){ var groups=(cfg.groups||[]).filter(function(x){return x!==g;}); groups.push(g); cfg.groups=groups; }
+  curGroup=model;
+  return g;
+}
+$("btnGrpSave").addEventListener("click", function(){
+  if(!cfg) return;
+  if(!parseGroupForm()) return;
+  saveConfig("分组已保存");
+});
+$("btnGrpAdd").addEventListener("click", function(){
+  var name=prompt("新分组虚拟模型名："); if(!name) return;
+  cfg.groups=cfg.groups||[];
+  cfg.groups.push({virtualModel:name.trim(),strategy:"failover",nodes:[],modelAliases:[]});
+  curGroup=name.trim(); saveConfig("分组已创建");
+});
+$("btnGrpClone").addEventListener("click", function(){
+  var g=curGroupObj(); if(!g){ toast("无分组可克隆"); return; }
+  var name=prompt("克隆为虚拟模型名：", g.virtualModel+"-copy"); if(!name) return;
+  var cp=JSON.parse(JSON.stringify(g));
+  cp.virtualModel=name.trim();
+  cfg.groups.push(cp); curGroup=cp.virtualModel; saveConfig("已克隆分组");
+});
+$("btnGrpDel").addEventListener("click", function(){
+  var g=curGroupObj(); if(!g) return;
+  if(!confirm("确认删除分组 "+g.virtualModel+" ？")) return;
+  cfg.groups=cfg.groups.filter(function(x){return x!==g;});
+  curGroup=cfg.groups.length?cfg.groups[0].virtualModel:null;
+  saveConfig("分组已删除");
+});
+function saveConfig(msg){
+  apiFetch("/admin/config",{method:"POST",body:cfg}).then(function(){ toast(msg); loadRouting(); })
+  .catch(function(e){ if(e.message!=="401 未授权") toast("保存失败: "+e.message); });
+}
+$("grpSel").addEventListener("change", function(){ curGroup=this.value; editingNodeIdx=-1; $("nKey").value=""; fillGroupForm(); });
+
+/* Dry-Run */
+$("btnDry").addEventListener("click", function(){
+  var m=$("dryModel").value.trim(); if(!m){ toast("请输入虚拟模型名"); return; }
+  $("dryOut").innerHTML='<span class="mut">模拟中…</span>';
+  apiFetch("/admin/routing/resolve",{method:"POST",body:{virtualModel:m}}).then(function(d){
+    if(!d.matched){ $("dryOut").innerHTML='<span class="chip err">未命中</span>'; return; }
+    var g=d.group||{};
+    var html='<div class="row" style="margin-bottom:8px"><span class="chip">命中: '+esc(d.matchType||"")+'</span><span class="chip">策略: '+esc(g.strategy||"")+'</span></div>';
+    html+='<div class="tblwrap"><table><tr><th>节点</th><th>协议</th><th>真实模型</th><th>可用</th><th>状态</th><th>原因</th></tr>';
+    (d.candidates||[]).forEach(function(c){
+      html+='<tr><td>'+esc(c.name||c.nodeId)+'</td><td>'+esc(c.protocol||"")+'</td><td>'+esc(c.modelId||"")+'</td>'+
+        '<td>'+(c.available?'<span class="chip ok">可路由</span>':'<span class="chip err">不可用</span>')+'</td>'+
+        '<td>'+statusChip(c.circuitState||c.status||"")+(c.cooldownRemainingMs>0?' <span class="chip warn">'+Math.ceil(c.cooldownRemainingMs/1000)+'s</span>':'')+'</td>'+
+        '<td class="mut">'+esc(c.reason||"")+'</td></tr>';
+    });
+    $("dryOut").innerHTML=html+'</table></div>';
+  }).catch(function(e){ $("dryOut").innerHTML='<span class="mut">失败: '+esc(e.message)+'</span>'; });
+});
+$("dryModel").addEventListener("keydown", function(e){ if(e.key==="Enter") $("btnDry").click(); });
+
+/* Playground */
+var pgAbort=null;
+$("btnPgStop").addEventListener("click", function(){ if(pgAbort) pgAbort.abort(); });
+$("btnPgSend").addEventListener("click", function(){
+  var model=$("pgModel").value, prompt=$("pgPrompt").value.trim();
+  if(!model||!prompt){ toast("请选择模型并输入 Prompt"); return; }
+  var stream=$("pgStream").checked, t0=performance.now(), ttft=0;
+  var out=$("pgOut"); out.textContent="";
+  $("pgMeta").textContent="请求中…";
+  var headers={"Content-Type":"application/json"};
+  var k=getKey(); if(k) headers["Authorization"]="Bearer "+k;
+  pgAbort=new AbortController();
+  fetch("/v1/chat/completions",{method:"POST",headers:headers,signal:pgAbort.signal,
+    body:JSON.stringify({model:model,messages:[{role:"user",content:prompt}],stream:stream})})
+  .then(function(res){
+    var code=res.status;
+    if(!stream){
+      return res.json().then(function(j){
+        var dur=Math.round(performance.now()-t0);
+        var msg=(j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||JSON.stringify(j);
+        out.textContent=msg;
+        $("pgMeta").textContent="HTTP "+code+" · 总耗时 "+dur+"ms"+(j.usage?" · tokens "+JSON.stringify(j.usage):"");
+      });
     }
-    return res;
-  }
-  async function request(path, opts) {
-    const res = await apiFetch(path, opts);
-    const text = await res.text();
-    let data = null;
-    if (text) { try { data = JSON.parse(text); } catch (e) { data = text; } }
-    if (!res.ok) {
-      const msg = (data && (data.error || data.message)) || ('HTTP ' + res.status);
-      throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    }
-    return data;
-  }
-  const sendJSON = (path, method, body) => request(path, { method, body: body == null ? undefined : JSON.stringify(body) });
-
-  /* ---------- 标签页 ---------- */
-  function switchTab(name) {
-    state.tab = name;
-    $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
-    $$('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
-    if (name === 'overview' && !state.overview) loadOverview();
-    if ((name === 'config' || name === 'settings') && !state.config) loadConfig();
-    if (name === 'logs') loadUsageLogs();
-  }
-
-  /* ---------- 概览与探活 ---------- */
-  async function loadOverview(silent) {
-    if (!silent) setConn('连接中…', 'muted');
-    try {
-      state.overview = await request('/v1/gateway/admin/overview');
-      renderOverview(); setConn('在线', 'ok');
-    } catch (e) {
-      setConn('离线', 'err');
-      if (!silent) toast(e.message, 'err');
-    }
-  }
-  function nodeCard(n) {
-    const c = n.circuit || {}, q = n.quota || {}, r = n.rateLimiter || {};
-    const p = state.probe[n.id] || state.probe[n.name];
-    const circuit = String(c.state || 'CLOSED');
-    const cc = circuit === 'OPEN' ? 'err' : circuit === 'HALF_OPEN' ? 'warn' : 'ok';
-    const bits = [];
-    if (q.depleted) bits.push('已耗尽');
-    if (q.limitRequests != null) bits.push('请求 ' + fmtInt(q.remainingRequests) + '/' + fmtInt(q.limitRequests));
-    if (q.limitTokens != null) bits.push('Token ' + fmtInt(q.remainingTokens) + '/' + fmtInt(q.limitTokens));
-    if (num(q.cooldownRemainingMs) > 0) bits.push('冷却 ' + fmtMs(q.cooldownRemainingMs));
-    const probe = p
-      ? '<div class="probe ' + (p.ok ? 'ok' : 'err') + '"><b>' + (p.ok ? '探活通过' : '探活失败') + '</b><span>' +
-        fmtInt(p.statusCode) + ' · ' + fmtMs(p.latencyMs) + '</span>' + (p.message ? '<em>' + esc(p.message) + '</em>' : '') + '</div>'
-      : '<div class="probe muted">未探活</div>';
-    return '<article class="card node-card">' +
-      '<div class="node-head"><div><strong>' + esc(n.name || n.id) + '</strong><span class="mono">' + esc(n.id) + '</span></div>' +
-      '<span class="pill ' + (n.enabled ? 'ok' : 'muted') + '">' + (n.enabled ? '启用' : '停用') + '</span></div>' +
-      '<div class="node-meta"><span class="tag">' + esc(n.protocol || 'openai') + '</span><span class="tag">优先级 ' + fmtInt(n.priority) + '</span>' +
-      '<span class="pill ' + cc + '">' + esc(circuit) + '</span></div>' +
-      '<dl class="kv"><div><dt>连续失败</dt><dd>' + fmtInt(c.consecutiveFailures) + '</dd></div>' +
-      '<div><dt>熔断冷却</dt><dd>' + (num(c.cooldownRemainingMs) > 0 ? fmtMs(c.cooldownRemainingMs) : '—') + '</dd></div>' +
-      '<div><dt>配额</dt><dd>' + (q.depleted ? '<span class="pill err">已耗尽</span>' : esc(bits.join(' · ') || '正常')) + '</dd></div>' +
-      '<div><dt>限流 QPS</dt><dd>' + fmtInt(r.currentQps) + '/' + (num(r.maxQps) ? fmtInt(r.maxQps) : '∞') + '</dd></div>' +
-      '<div><dt>并发</dt><dd>' + fmtInt(r.currentConcurrent) + '/' + (num(r.maxConcurrent) ? fmtInt(r.maxConcurrent) : '∞') + '</dd></div></dl>' +
-      probe + '<div><button class="btn tiny ghost" data-act="probe-node" data-id="' + esc(n.id) + '">单节点探活</button></div></article>';
-  }
-  function renderOverview() {
-    const root = $('#overviewRoot'), d = state.overview;
-    if (!d) { root.innerHTML = '<div class="empty">暂无数据</div>'; return; }
-    const s = d.status || {}, u = d.usage || {}, nodes = Array.isArray(d.nodes) ? d.nodes : [];
-    if (s.baseUrl) $('#brandSub').textContent = s.baseUrl;
-    const tokens = num(u.totalPromptTokens) + num(u.totalCompletionTokens);
-    root.innerHTML = '<div class="stats">' +
-      '<div class="stat"><span class="stat-label">网关状态</span><strong class="stat-value">' +
-        (s.running ? '<span class="pill ok">运行中</span>' : '<span class="pill err">已停止</span>') +
-        '</strong><span class="stat-hint">端口 ' + fmtAny(s.port) + '</span></div>' +
-      '<div class="stat"><span class="stat-label">累计请求</span><strong class="stat-value">' + fmtInt(s.totalRequests) +
-        '</strong><span class="stat-hint">失败切换 ' + fmtInt(s.failoverCount) + ' 次</span></div>' +
-      '<div class="stat"><span class="stat-label">Token 总量</span><strong class="stat-value">' + fmtInt(tokens) +
-        '</strong><span class="stat-hint">估算 ' + fmtUsd(u.totalEstimatedUsd) + '</span></div>' +
-      '<div class="stat"><span class="stat-label">入站鉴权</span><strong class="stat-value">' +
-        (d.authRequired ? '<span class="pill warn">已开启</span>' : '<span class="pill muted">未开启</span>') +
-        '</strong><span class="stat-hint">Authorization: Bearer</span></div></div>' +
-      (s.lastError ? '<div class="alert err">最近错误：' + esc(s.lastError) + '</div>' : '') +
-      '<div class="section-head"><h3>节点健康<span class="count">' + nodes.length + '</span></h3><span class="hint">熔断 · 配额 · 限流</span></div>' +
-      '<div class="node-grid">' + (nodes.map(nodeCard).join('') || '<div class="empty">尚未配置节点</div>') + '</div>';
-  }
-  async function runProbe(nodeId) {
-    const btn = nodeId ? null : $('#probeBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '探活中…'; }
-    try {
-      const data = await sendJSON('/v1/gateway/probe', 'POST', nodeId ? { nodeId } : {});
-      const list = Array.isArray(data) ? data : (data && data.results) || [];
-      list.forEach((r) => { state.probe[r.nodeId || r.nodeName] = r; });
-      renderOverview();
-      const ok = list.filter((r) => r.ok).length;
-      toast('探活完成：' + ok + '/' + list.length + ' 通过', ok === list.length ? 'ok' : 'err');
-    } catch (e) { toast(e.message, 'err'); }
-    finally { if (btn) { btn.disabled = false; btn.textContent = '一键探活'; } }
-  }
-
-  /* ---------- 配置编辑 ---------- */
-  function ensureConfig(c) {
-    c = c || {};
-    return {
-      autoStart: !!c.autoStart, preferredPort: num(c.preferredPort, 3425), cooldownSeconds: num(c.cooldownSeconds, 60),
-      bindLan: !!c.bindLan, captureAuditBody: !!c.captureAuditBody,
-      inboundApiKey: c.inboundApiKey == null ? '' : c.inboundApiKey, hasInboundApiKey: !!c.hasInboundApiKey,
-      groups: (Array.isArray(c.groups) ? c.groups : []).map((g) => ({
-        id: g.id || uid('group'), virtualModel: g.virtualModel || '', strategy: g.strategy || 'failover',
-        enabled: g.enabled !== false, modelAliases: Array.isArray(g.modelAliases) ? g.modelAliases.slice() : [],
-        overrideTemperature: g.overrideTemperature == null ? null : num(g.overrideTemperature),
-        overrideMaxTokens: g.overrideMaxTokens == null ? null : num(g.overrideMaxTokens),
-        nodes: (Array.isArray(g.nodes) ? g.nodes : []).map((n) => ({
-          id: n.id || uid('node'), name: n.name || '', baseUrl: n.baseUrl || '', apiKey: n.apiKey == null ? '' : n.apiKey,
-          modelId: n.modelId || '', protocol: n.protocol || 'openai', enabled: n.enabled !== false, priority: num(n.priority),
-          authMode: n.authMode || 'bearer', weight: num(n.weight, 1), maxQps: num(n.maxQps), maxConcurrent: num(n.maxConcurrent)
-        }))
-      }))
-    };
-  }
-  async function loadConfig() {
-    try {
-      state.config = ensureConfig(await request('/v1/gateway/admin/config'));
-      renderGroups(); renderSettings();
-    } catch (e) { toast(e.message, 'err'); }
-  }
-  const attrs = (gi, ni) => (ni == null ? 'data-g="' + gi + '"' : 'data-g="' + gi + '" data-n="' + ni + '"');
-  const fld = (label, field, value, gi, ni, type, extra, cls) => '<label class="field ' + (cls || '') + '"><span>' + esc(label) +
-    '</span><input type="' + (type || 'text') + '" ' + attrs(gi, ni) + ' data-field="' + field + '" value="' +
-    esc(value == null ? '' : value) + '" ' + (extra || '') + '></label>';
-  const sel = (label, field, value, gi, ni, options) => '<label class="field"><span>' + esc(label) + '</span><select ' + attrs(gi, ni) +
-    ' data-field="' + field + '">' + options.map((o) => '<option value="' + o[0] + '"' + (o[0] === value ? ' selected' : '') + '>' +
-    esc(o[1]) + '</option>').join('') + '</select></label>';
-  const PROTOCOLS = [['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['gemini', 'Gemini'], ['workbuddy', 'WorkBuddy']];
-  const STRATEGIES = [['failover', '故障转移'], ['round_robin', '轮询'], ['weighted', '加权']];
-  function nodeEditor(n, gi, ni) {
-    return '<article class="node-editor"><header><div><strong>' + esc(n.name || n.id) + '</strong><code class="mono">' + esc(n.id) +
-      '</code></div><div class="actions"><label class="switch"><input type="checkbox" ' + attrs(gi, ni) + ' data-field="enabled"' +
-      (n.enabled ? ' checked' : '') + '> 启用</label><button class="btn tiny danger" data-act="del-node" data-g="' + gi +
-      '" data-n="' + ni + '">删除</button></div></header><div class="form-grid">' +
-      fld('节点名称', 'name', n.name, gi, ni) + fld('模型 ID', 'modelId', n.modelId, gi, ni) +
-      fld('Base URL', 'baseUrl', n.baseUrl, gi, ni, 'url', 'spellcheck="false"', 'wide') +
-      fld('API Key', 'apiKey', n.apiKey, gi, ni, 'password', 'placeholder="*** 保留 / 留空清除" autocomplete="new-password" spellcheck="false"') +
-      sel('协议', 'protocol', n.protocol, gi, ni, PROTOCOLS) + fld('认证方式', 'authMode', n.authMode, gi, ni) +
-      fld('优先级', 'priority', n.priority, gi, ni, 'number', 'min="0" step="1" inputmode="numeric"') +
-      fld('权重', 'weight', n.weight, gi, ni, 'number', 'min="0" step="1" inputmode="numeric"') +
-      fld('最大 QPS', 'maxQps', n.maxQps, gi, ni, 'number', 'min="0" step="1" inputmode="numeric"') +
-      fld('最大并发', 'maxConcurrent', n.maxConcurrent, gi, ni, 'number', 'min="0" step="1" inputmode="numeric"') +
-      '</div></article>';
-  }
-  function groupCard(g, gi) {
-    return '<article class="group"><header class="group-head"><div class="grow">' +
-      fld('虚拟模型', 'virtualModel', g.virtualModel, gi, null, 'text', 'spellcheck="false"') +
-      sel('策略', 'strategy', g.strategy, gi, null, STRATEGIES) + '</div>' +
-      '<div class="actions"><code class="mono">' + esc(g.id) + '</code><label class="switch"><input type="checkbox" ' +
-      attrs(gi, null) + ' data-field="enabled"' + (g.enabled ? ' checked' : '') + '> 启用</label>' +
-      '<button class="btn tiny danger" data-act="del-group" data-g="' + gi + '">删除分组</button></div></header>' +
-      '<div class="form-grid wide" style="margin-top:12px">' +
-      fld('模型别名（逗号分隔）', 'modelAliases', g.modelAliases.join(', '), gi, null, 'text', 'spellcheck="false"', 'wide') +
-      fld('覆盖 temperature（空=不覆盖）', 'overrideTemperature', g.overrideTemperature, gi, null, 'number', 'min="0" max="2" step="0.1"') +
-      fld('覆盖 maxTokens（空=不覆盖）', 'overrideMaxTokens', g.overrideMaxTokens, gi, null, 'number', 'min="1" step="1" inputmode="numeric"') +
-      '</div><div class="nodes">' + (g.nodes.map((n, ni) => nodeEditor(n, gi, ni)).join('') || '<div class="empty">该分组暂无节点</div>') +
-      '</div><footer><button class="btn tiny ghost" data-act="add-node" data-g="' + gi + '">＋ 添加节点</button></footer></article>';
-  }
-  function renderGroups() {
-    const root = $('#groups');
-    if (!state.config) { root.innerHTML = '<div class="empty">正在加载配置…</div>'; return; }
-    root.innerHTML = state.config.groups.length ? state.config.groups.map(groupCard).join('')
-      : '<div class="empty">还没有分组，点击右上角「＋ 分组」开始。</div>';
-  }
-  function renderSettings() {
-    const c = state.config;
-    if (!c) return;
-    $('#cfgPort').value = c.preferredPort;
-    $('#cfgCooldown').value = c.cooldownSeconds;
-    $('#cfgAutoStart').checked = !!c.autoStart;
-    $('#cfgBindLan').checked = !!c.bindLan;
-    $('#cfgCaptureAuditBody').checked = !!c.captureAuditBody;
-    $('#cfgInboundKey').value = c.inboundApiKey || (c.hasInboundApiKey ? '***' : '');
-    $('#keyState').textContent = c.hasInboundApiKey ? '已配置，回显为 ***（保留原密钥）' : '未配置，留空表示不鉴权';
-  }
-  function setField(obj, field, el) {
-    if (field === 'modelAliases') obj.modelAliases = el.value.split(',').map((s) => s.trim()).filter(Boolean);
-    else if (field === 'overrideTemperature' || field === 'overrideMaxTokens') obj[field] = el.value.trim() === '' ? null : num(el.value);
-    else if (el.type === 'checkbox') obj[field] = el.checked;
-    else if (['priority', 'weight', 'maxQps', 'maxConcurrent', 'preferredPort', 'cooldownSeconds'].indexOf(field) >= 0) obj[field] = num(el.value);
-    else obj[field] = el.value;
-  }
-  function readSettings() {
-    const c = state.config;
-    if (!c) return;
-    c.preferredPort = num($('#cfgPort').value, 3425);
-    c.cooldownSeconds = num($('#cfgCooldown').value, 60);
-    c.autoStart = $('#cfgAutoStart').checked;
-    c.bindLan = $('#cfgBindLan').checked;
-    c.captureAuditBody = $('#cfgCaptureAuditBody').checked;
-    c.inboundApiKey = $('#cfgInboundKey').value;
-  }
-  function serializeConfig() {
-    readSettings();
-    const c = state.config || ensureConfig({});
-    return {
-      autoStart: !!c.autoStart, preferredPort: num(c.preferredPort, 3425), cooldownSeconds: num(c.cooldownSeconds, 60),
-      bindLan: !!c.bindLan, captureAuditBody: !!c.captureAuditBody, inboundApiKey: c.inboundApiKey == null ? '' : c.inboundApiKey,
-      groups: (c.groups || []).map((g) => ({
-        id: g.id, virtualModel: g.virtualModel, strategy: g.strategy, enabled: !!g.enabled,
-        modelAliases: (g.modelAliases || []).filter(Boolean),
-        overrideTemperature: g.overrideTemperature == null ? null : num(g.overrideTemperature),
-        overrideMaxTokens: g.overrideMaxTokens == null ? null : num(g.overrideMaxTokens),
-        nodes: (g.nodes || []).map((n) => ({
-          id: n.id, name: n.name, baseUrl: n.baseUrl, apiKey: n.apiKey == null ? '' : n.apiKey, modelId: n.modelId,
-          protocol: n.protocol, enabled: !!n.enabled, priority: num(n.priority), authMode: n.authMode,
-          weight: num(n.weight, 1), maxQps: num(n.maxQps), maxConcurrent: num(n.maxConcurrent)
-        }))
-      }))
-    };
-  }
-  async function saveConfig() {
-    if (!state.config) { toast('配置尚未加载', 'err'); return; }
-    const btns = [$('#saveConfigTop'), $('#saveSettings')];
-    btns.forEach((b) => { if (b) b.disabled = true; });
-    try {
-      await sendJSON('/v1/gateway/admin/config', 'POST', serializeConfig());
-      toast('配置已保存并热应用');
-      await loadConfig(); loadOverview(true);
-    } catch (e) { toast(e.message, 'err'); }
-    finally { btns.forEach((b) => { if (b) b.disabled = false; }); }
-  }
-  function addGroup() {
-    if (!state.config) return;
-    state.config.groups.push({ id: uid('group'), virtualModel: 'new-model', strategy: 'failover', enabled: true,
-      modelAliases: [], overrideTemperature: null, overrideMaxTokens: null, nodes: [] });
-    renderGroups();
-  }
-  function addNode(gi) {
-    const g = state.config && state.config.groups[gi];
-    if (!g) return;
-    g.nodes.push({ id: uid('node'), name: '新节点', baseUrl: 'https://', apiKey: '', modelId: '', protocol: 'openai',
-      enabled: true, priority: 0, authMode: 'bearer', weight: 1, maxQps: 0, maxConcurrent: 0 });
-    renderGroups();
-    const cards = $$('.group');
-    if (cards[gi]) cards[gi].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }
-  function onGroupInput(e) {
-    const el = e.target;
-    if (!el.dataset.field || !state.config) return;
-    const g = state.config.groups[num(el.dataset.g, -1)];
-    if (!g) return;
-    if (el.dataset.n !== undefined && el.dataset.n !== '') {
-      const n = g.nodes[num(el.dataset.n, -1)];
-      if (n) setField(n, el.dataset.field, el);
-    } else setField(g, el.dataset.field, el);
-  }
-
-  /* ---------- 用量与日志 ---------- */
-  function statusPill(code) {
-    const c = num(code), cls = c >= 500 ? 'err' : c >= 400 ? 'warn' : c > 0 ? 'ok' : 'muted';
-    return '<span class="pill ' + cls + '">' + (c || '—') + '</span>';
-  }
-  function renderUsage() {
-    const root = $('#usageRoot');
-    if (!state.usage) { root.innerHTML = '<div class="empty">暂无用量数据</div>'; return; }
-    const u = state.usage || {}, models = Array.isArray(u.byModel) ? u.byModel : [];
-    root.innerHTML = '<div class="stats">' +
-      '<div class="stat"><span class="stat-label">总请求</span><strong class="stat-value">' + fmtInt(u.totalRequests) + '</strong></div>' +
-      '<div class="stat"><span class="stat-label">提示 Token</span><strong class="stat-value">' + fmtInt(u.totalPromptTokens) + '</strong></div>' +
-      '<div class="stat"><span class="stat-label">补全 Token</span><strong class="stat-value">' + fmtInt(u.totalCompletionTokens) + '</strong></div>' +
-      '<div class="stat"><span class="stat-label">估算费用</span><strong class="stat-value">' + fmtUsd(u.totalEstimatedUsd) + '</strong></div></div>' +
-      '<div class="table-wrap" style="margin-top:12px"><table class="table"><thead><tr><th>模型</th><th>请求</th><th>提示 Token</th>' +
-      '<th>补全 Token</th><th>估算费用</th></tr></thead><tbody>' +
-      (models.length ? models.map((m) => '<tr><td class="mono">' + esc(m.model || '—') + '</td><td>' + fmtInt(m.requests) +
-        '</td><td>' + fmtInt(m.promptTokens) + '</td><td>' + fmtInt(m.completionTokens) + '</td><td>' + fmtUsd(m.estimatedUsd) +
-        '</td></tr>').join('') : '<tr><td colspan="5" class="hint">暂无按模型统计</td></tr>') +
-      '</tbody></table></div>';
-  }
-  function renderLogs() {
-    const root = $('#logsRoot'), logs = state.logs.slice(0, 50);
-    $('#logsHint').textContent = '显示 ' + logs.length + ' 条 · 点击行查看请求/响应片段';
-    if (!logs.length) { root.innerHTML = '<div class="empty">暂无请求日志</div>'; return; }
-    root.innerHTML = '<div class="table-wrap"><table class="table"><thead><tr><th>时间</th><th>请求</th><th>虚拟模型</th>' +
-      '<th>目标节点</th><th>状态</th><th>耗时</th><th>Token</th><th>费用</th><th>标记</th></tr></thead><tbody>' +
-      logs.map((l, i) => {
-        const tokens = num(l.promptTokens) + num(l.completionTokens);
-        return '<tr class="log-row" data-log="' + i + '"><td>' + esc(fmtTime(l.timestampMs)) + '</td>' +
-          '<td><span class="mono">' + esc(l.method || '—') + ' ' + esc(l.path || '') + '</span></td><td>' + esc(l.virtualModel || '—') +
-          '</td><td>' + esc(l.targetNodeName || '—') + '</td><td>' + statusPill(l.statusCode) + '</td><td>' + fmtMs(l.elapsedMs) +
-          '</td><td>' + fmtInt(tokens) + '</td><td>' + fmtUsd(l.estimatedUsd) + '</td><td>' +
-          (l.isFailover ? '<span class="pill warn">故障切换</span>' : '') + (l.errorMessage ? ' <span class="pill err">错误</span>' : '') +
-          '</td></tr><tr class="log-detail" id="log-detail-' + i + '" hidden><td colspan="9">' +
-          (l.errorMessage ? '<p class="alert err" style="margin-bottom:10px">' + esc(l.errorMessage) + '</p>' : '') +
-          '<div class="snippets"><div><h4>请求片段</h4><pre>' + esc(l.requestSnippet || '—') + '</pre></div>' +
-          '<div><h4>响应片段</h4><pre>' + esc(l.responseSnippet || '—') + '</pre></div></div></td></tr>';
-      }).join('') + '</tbody></table></div>';
-  }
-  async function loadUsageLogs() {
-    try { state.usage = await request('/v1/gateway/admin/usage'); renderUsage(); }
-    catch (e) { toast('用量加载失败：' + e.message, 'err'); }
-    try {
-      const data = await request('/v1/gateway/admin/logs');
-      state.logs = Array.isArray(data) ? data : (data && data.logs) || [];
-      renderLogs();
-    } catch (e) { toast('日志加载失败：' + e.message, 'err'); }
-  }
-  async function clearLogs() {
-    if (!window.confirm('确定清空全部请求日志？此操作不可撤销。')) return;
-    try {
-      await request('/v1/gateway/admin/logs', { method: 'DELETE' });
-      state.logs = []; renderLogs(); toast('日志已清空');
-    } catch (e) { toast(e.message, 'err'); }
-  }
-  async function clearUsage() {
-    if (!window.confirm('确定清空全部用量统计？此操作不可撤销。')) return;
-    try {
-      await request('/v1/gateway/admin/usage', { method: 'DELETE' });
-      state.usage = { totalRequests: 0, totalPromptTokens: 0, totalCompletionTokens: 0, totalEstimatedUsd: 0, byModel: [] };
-      renderUsage(); toast('用量已清空');
-    } catch (e) { toast(e.message, 'err'); }
-  }
-
-  /* ---------- 导入导出 ---------- */
-  async function exportConfig() {
-    const btn = $('#exportBtn');
-    btn.disabled = true;
-    try {
-      const data = await request('/v1/gateway/admin/config/export');
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'eta-gateway-config-' + new Date().toISOString().slice(0, 10) + '.json';
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-      toast('配置已导出');
-    } catch (e) { toast(e.message, 'err'); }
-    finally { btn.disabled = false; }
-  }
-  async function importConfig() {
-    const btn = $('#importBtn'), raw = $('#importText').value.trim();
-    if (!raw) { toast('请先粘贴配置 JSON', 'err'); return; }
-    let parsed;
-    try { parsed = JSON.parse(raw.replace(/^\uFEFF/, '')); }
-    catch (e) { toast('JSON 解析失败：' + e.message, 'err'); return; }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) { toast('配置必须是 JSON 对象', 'err'); return; }
-    if (!window.confirm('导入将覆盖当前配置并热应用，确定继续？')) return;
-    btn.disabled = true;
-    try {
-      await sendJSON('/v1/gateway/admin/config/import', 'POST', parsed);
-      toast('配置已导入并应用');
-      $('#importText').value = '';
-      await loadConfig(); loadOverview(true);
-    } catch (e) { toast(e.message, 'err'); }
-    finally { btn.disabled = false; }
-  }
-
-  /* ---------- 事件绑定与初始化 ---------- */
-  function refreshCurrent() {
-    if (state.tab === 'overview') loadOverview();
-    else if (state.tab === 'config' || state.tab === 'settings') loadConfig();
-    else if (state.tab === 'logs') loadUsageLogs();
-  }
-  function bindEvents() {
-    $('#tabs').addEventListener('click', (e) => {
-      const b = e.target.closest('button[data-tab]');
-      if (b) switchTab(b.dataset.tab);
+    var reader=res.body.getReader(), dec=new TextDecoder(), buf="";
+    return reader.read().then(function pump(r){
+      if(r.done){
+        var dur=Math.round(performance.now()-t0);
+        $("pgMeta").textContent="HTTP "+code+" · 首字 "+ttft+"ms · 总耗时 "+dur+"ms";
+        return;
+      }
+      buf+=dec.decode(r.value,{stream:true});
+      var lines=buf.split("\n"); buf=lines.pop();
+      lines.forEach(function(line){
+        line=line.trim();
+        if(line.indexOf("data:")!==0) return;
+        var payload=line.slice(5).trim();
+        if(payload==="[DONE]") return;
+        try{
+          var j=JSON.parse(payload);
+          var d=(j.choices&&j.choices[0]&&(j.choices[0].delta||j.choices[0].message))||{};
+          var piece=d.content||(j.choices&&j.choices[0]&&j.choices[0].text)||"";
+          if(piece){
+            if(!ttft) ttft=Math.round(performance.now()-t0);
+            out.textContent+=piece;
+          }
+        }catch(e){}
+      });
+      return reader.read().then(pump);
     });
-    $('#keyBtn').addEventListener('click', openKey);
-    $('#keySave').addEventListener('click', () => {
-      const v = $('#keyInput').value.trim();
-      if (v) localStorage.setItem(KEY, v); else localStorage.removeItem(KEY);
-      closeKey(true); toast('入站密钥已保存');
+  })
+  .catch(function(e){
+    if(e.name==="AbortError") $("pgMeta").textContent="已停止";
+    else { out.textContent="错误: "+e.message; $("pgMeta").textContent="请求失败"; }
+  });
+});
+
+/* ===================== 4 用量与日志 ===================== */
+var lastLogs=[];
+function loadUsage(){
+  return apiFetch("/admin/usage").then(function(d){
+    var u=d.usage||d;
+    $("uKpis").innerHTML =
+      '<div class="card kpi"><b>'+esc(u.totalRequests||0)+'</b><span>总请求</span></div>'+
+      '<div class="card kpi"><b>'+esc((u.totalPromptTokens||0)+(u.totalCompletionTokens||0))+'</b><span>总 Token</span></div>'+
+      '<div class="card kpi"><b>'+esc(u.totalPromptTokens||0)+'</b><span>输入 Token</span></div>'+
+      '<div class="card kpi"><b>'+esc(u.totalCompletionTokens||0)+'</b><span>输出 Token</span></div>'+
+      '<div class="card kpi"><b>$'+esc(Number(u.totalEstimatedUsd||0).toFixed(4))+'</b><span>预估费用</span></div>';
+    var by=u.byModel||[];
+    var maxR=1,maxT=1,maxC=0;
+    by.forEach(function(m){ maxR=Math.max(maxR,m.requests||0); maxT=Math.max(maxT,(m.promptTokens||0)+(m.completionTokens||0)); maxC=Math.max(maxC,m.estimatedUsd||0); });
+    var html="";
+    by.forEach(function(m){
+      var r=m.requests||0, pt=m.promptTokens||0, ct=m.completionTokens||0, usd=m.estimatedUsd||0, tot=pt+ct;
+      html+='<div class="card"><h3>'+esc(m.model||m.name||"-")+'</h3>'+
+        '<div class="barwrap"><div class="lbl"><span>请求 '+esc(r)+'</span><span>'+esc(maxR?Math.round(r/maxR*100):0)+'%</span></div><div class="bar"><i style="width:'+(maxR?Math.round(r/maxR*100):0)+'%"></i></div></div>'+
+        '<div class="barwrap"><div class="lbl"><span>Token '+esc(tot)+'（入'+esc(pt)+' / 出'+esc(ct)+'）</span><span>'+esc(maxT?Math.round(tot/maxT*100):0)+'%</span></div><div class="bar"><i style="width:'+(maxT?Math.round(tot/maxT*100):0)+'%"></i></div></div>'+
+        '<div class="barwrap"><div class="lbl"><span>费用 $'+esc(Number(usd).toFixed(4))+'</span><span>'+esc(maxC?Math.round(usd/maxC*100):0)+'%</span></div><div class="bar"><i style="width:'+(maxC?Math.max(2,Math.round(usd/maxC*100)):0)+'%"></i></div></div></div>';
     });
-    $('#keyClear').addEventListener('click', () => { localStorage.removeItem(KEY); closeKey(false); toast('入站密钥已清除'); });
-    $('#keyCancel').addEventListener('click', () => closeKey(false));
-    $('#keyModal').addEventListener('click', (e) => { if (e.target === $('#keyModal')) closeKey(false); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#keyModal').hidden) closeKey(false); });
-    $('#refreshBtn').addEventListener('click', refreshCurrent);
-    $('#reloadOverview').addEventListener('click', () => loadOverview());
-    $('#probeBtn').addEventListener('click', () => runProbe());
-    $('#overviewRoot').addEventListener('click', (e) => {
-      const b = e.target.closest('[data-act="probe-node"]');
-      if (b) runProbe(b.dataset.id);
-    });
-    $('#reloadConfig').addEventListener('click', loadConfig);
-    $('#addGroup').addEventListener('click', addGroup);
-    $('#saveConfigTop').addEventListener('click', saveConfig);
-    $('#groups').addEventListener('input', onGroupInput);
-    $('#groups').addEventListener('change', onGroupInput);
-    $('#groups').addEventListener('click', (e) => {
-      const b = e.target.closest('[data-act]');
-      if (!b || !state.config) return;
-      const act = b.dataset.act, gi = num(b.dataset.g, -1), ni = num(b.dataset.n, -1);
-      if (act === 'add-node') addNode(gi);
-      else if (act === 'del-group' && window.confirm('删除该分组及其全部节点？')) { state.config.groups.splice(gi, 1); renderGroups(); }
-      else if (act === 'del-node') { const g = state.config.groups[gi]; if (g) { g.nodes.splice(ni, 1); renderGroups(); } }
-    });
-    $('#reloadLogs').addEventListener('click', loadUsageLogs);
-    $('#clearLogs').addEventListener('click', clearLogs);
-    $('#clearUsage').addEventListener('click', clearUsage);
-    $('#logsRoot').addEventListener('click', (e) => {
-      const tr = e.target.closest('tr.log-row');
-      if (!tr) return;
-      const d = $('#log-detail-' + tr.dataset.log);
-      if (d) d.hidden = !d.hidden;
-    });
-    $('#settingsForm').addEventListener('input', (e) => {
-      const f = e.target.dataset.cfg;
-      if (f && state.config) setField(state.config, f, e.target);
-    });
-    $('#saveSettings').addEventListener('click', saveConfig);
-    $('#exportBtn').addEventListener('click', exportConfig);
-    $('#importBtn').addEventListener('click', importConfig);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden && state.tab === 'overview') loadOverview(true); });
-    setInterval(() => { if (!document.hidden && state.tab === 'overview') loadOverview(true); }, 20000);
-  }
-  bindEvents();
-  loadOverview();
-})();
+    $("uBars").innerHTML=html||'<span class="mut">暂无数据</span>';
+    var rows='<tr><th>模型</th><th>请求</th><th>输入Tok</th><th>输出Tok</th><th>费用($)</th></tr>';
+    by.forEach(function(m){ rows+='<tr><td>'+esc(m.model||m.name)+'</td><td>'+esc(m.requests||0)+'</td><td>'+esc(m.promptTokens||0)+'</td><td>'+esc(m.completionTokens||0)+'</td><td>'+esc(Number(m.estimatedUsd||0).toFixed(4))+'</td></tr>'; });
+    $("usageTbl").innerHTML=rows;
+    var opts='<option value="">全部模型</option>';
+    by.forEach(function(m){ opts+='<option>'+esc(m.model||m.name)+'</option>'; });
+    $("logModel").innerHTML=opts;
+    loadLogs();
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("加载用量失败: "+e.message); });
+}
+$("btnUsageClear").addEventListener("click", function(){
+  if(!confirm("确认清空全部用量统计？")) return;
+  apiFetch("/admin/usage",{method:"DELETE"}).then(function(){ toast("用量已清空"); loadUsage(); })
+  .catch(function(e){ if(e.message!=="401 未授权") toast("清空失败: "+e.message); });
+});
+function loadLogs(){
+  return apiFetch("/admin/logs",{qs:"limit=50"}).then(function(d){
+    lastLogs=Array.isArray(d)?d:(d.logs||[]);
+    renderLogs();
+  }).catch(function(e){ if(e.message!=="401 未授权") $("logTbl").innerHTML='<tr><td class="mut">加载失败: '+esc(e.message)+'</td></tr>'; });
+}
+function renderLogs(){
+  var st=$("logStatus").value, model=$("logModel").value, q=$("logQ").value.toLowerCase();
+  var list=lastLogs.filter(function(l){
+    var code=l.statusCode||0, f=!!l.isFailover;
+    if(st==="ok"&&!(code>=200&&code<300)) return false;
+    if(st==="fail"&&(code>=200&&code<300)) return false;
+    if(st==="failover"&&!f) return false;
+    if(model&&(l.virtualModel||"")!==model) return false;
+    if(q){ var s=JSON.stringify(l).toLowerCase(); if(s.indexOf(q)<0) return false; }
+    return true;
+  });
+  var rows='<tr><th>时间</th><th>模型</th><th>节点</th><th>请求</th><th>状态</th><th>耗时</th><th>Failover</th><th>Tokens</th></tr>';
+  list.forEach(function(l,i){
+    var code=l.statusCode||0;
+    var chip=(code>=200&&code<300)?'<span class="chip ok">'+esc(code)+'</span>':'<span class="chip err">'+esc(code||"ERR")+'</span>';
+    rows+='<tr data-li="'+i+'"><td>'+esc(l.timestampMs?new Date(l.timestampMs).toLocaleString():"")+'</td><td>'+esc(l.virtualModel||"")+'</td><td>'+esc(l.targetNodeName||"")+'</td><td>'+esc(l.method||"")+' '+esc(l.path||"")+'</td><td>'+chip+'</td><td>'+esc(l.elapsedMs==null?"-":l.elapsedMs+'ms')+'</td><td>'+(l.isFailover?'<span class="chip warn">是</span>':'<span class="chip mut">否</span>')+'</td><td>'+esc((l.promptTokens||0)+"+"+(l.completionTokens||0))+'</td></tr>';
+  });
+  $("logTbl").innerHTML=rows||( '<tr><td class="mut">无匹配日志</td></tr>');
+}
+["logStatus","logModel","logQ"].forEach(function(id){ $(id).addEventListener("change",renderLogs); $(id).addEventListener("input",renderLogs); });
+$("logTbl").addEventListener("click", function(e){
+  var tr=e.target.closest("tr[data-li]"); if(!tr) return;
+  var l=lastLogs[parseInt(tr.dataset.li,10)];
+  var ex=tr.nextElementSibling;
+  if(ex && ex.classList.contains("logdetail")){ ex.remove(); return; }
+  document.querySelectorAll("#logTbl tr.logdetail").forEach(function(x){x.remove();});
+  var d=document.createElement("tr"); d.className="logdetail";
+  var td=document.createElement("td"); td.colSpan=8;
+  var pre=document.createElement("pre"); pre.textContent=JSON.stringify(l,null,2);
+  td.appendChild(pre); d.appendChild(td); tr.after(d);
+});
+$("btnLogExport").addEventListener("click", function(){ dl("gateway-logs.json", JSON.stringify(lastLogs,null,2)); });
+$("btnLogClear").addEventListener("click", function(){
+  if(!confirm("确认清空全部日志？")) return;
+  apiFetch("/admin/logs",{method:"DELETE"}).then(function(){ toast("日志已清空"); loadLogs(); })
+  .catch(function(e){ if(e.message!=="401 未授权") toast("清空失败: "+e.message); });
+});
+
+/* ===================== 5 系统设置 ===================== */
+function loadSettings(){
+  return apiFetch("/admin/config").then(function(d){
+    stateConfig=d;
+    var s=d.settings||d;
+    $("setAutoStart").checked=!!s.autoStart;
+    $("setBindLan").checked=!!s.bindLan;
+    $("setAudit").checked=!!s.captureAuditBody;
+    $("setPort").value=s.preferredPort==null?"":s.preferredPort;
+    $("setCooldown").value=s.cooldownSeconds==null?"":s.cooldownSeconds;
+    $("setKey").value="";
+    $("setKey").placeholder = s.inboundApiKey==="***"||s.inboundApiKey ? "***（已设置）" : "***";
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("加载设置失败: "+e.message); });
+}
+$("btnSetSave").addEventListener("click", function(){
+  var doSave=function(base){
+    var body=JSON.parse(JSON.stringify(base||{}));
+    body.autoStart=$("setAutoStart").checked;
+    body.bindLan=$("setBindLan").checked;
+    body.captureAuditBody=$("setAudit").checked;
+    if($("setPort").value) body.preferredPort=Number($("setPort").value);
+    if($("setCooldown").value) body.cooldownSeconds=Number($("setCooldown").value);
+    var k=$("setKey").value;
+    if(k) body.inboundApiKey=k;
+    return apiFetch("/admin/config",{method:"POST",body:body}).then(function(){ stateConfig=body; toast("设置已保存"); });
+  };
+  var p = stateConfig ? Promise.resolve() : apiFetch("/admin/config").then(function(d){ stateConfig=d; });
+  p.then(function(){ return doSave(stateConfig); })
+  .catch(function(e){ if(e.message!=="401 未授权") toast("保存失败: "+e.message); });
+});
+$("btnCfgExport").addEventListener("click", function(){
+  apiFetch("/admin/config/export").then(function(d){
+    dl("gateway-config.json", typeof d==="string"?d:JSON.stringify(d,null,2));
+  }).catch(function(e){ if(e.message!=="401 未授权") toast("导出失败: "+e.message); });
+});
+$("btnCfgImport").addEventListener("click", function(){ $("cfgFile").click(); });
+$("cfgFile").addEventListener("change", function(){
+  var f=this.files[0]; if(!f) return;
+  var rd=new FileReader();
+  rd.onload=function(){
+    apiFetch("/admin/config/import",{method:"POST",body:rd.result}).then(function(){ toast("配置已导入"); loadAll(); })
+    .catch(function(e){ if(e.message!=="401 未授权") toast("导入失败: "+e.message); });
+  };
+  rd.readAsText(f);
+});
+
+/* ===================== 启动 ===================== */
+$("apiKeyInput").value=getKey();
+loadOverview();
+loadWbSessions();
 </script>
 </body>
 </html>

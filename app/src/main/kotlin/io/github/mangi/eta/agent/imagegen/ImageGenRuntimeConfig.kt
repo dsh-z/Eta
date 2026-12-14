@@ -2,6 +2,7 @@ package io.github.mangi.eta.agent.imagegen
 
 import io.github.mangi.eta.R
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.data.model.CustomImageConfig
 import io.github.mangi.eta.data.model.CustomHeader
 import io.github.mangi.eta.data.model.GeminiEndpointMode
 import io.github.mangi.eta.data.model.GeminiProviderSetting
@@ -146,6 +147,18 @@ internal data class ImageGenModelCapability(
                         supportsEdit = supportsEdit,
                     )
                 }
+
+                // 自定义接口的尺寸语义完全由用户的请求体模板决定，不额外注入尺寸参数，也不承诺图生图能力。
+                ImageGenBackend.CUSTOM -> ImageGenModelCapability(
+                    supportedResolutions = listOf(
+                        ImageGenResolution.R_1K,
+                        ImageGenResolution.R_2K,
+                        ImageGenResolution.R_4K,
+                    ),
+                    sendsResolutionParam = false,
+                    maxReferenceImages = 0,
+                    supportsEdit = false,
+                )
             }
         }
     }
@@ -171,6 +184,10 @@ internal data class ImageGenRuntimeConfig(
     val openAiQuality: String = "auto",
     val watermark: Boolean = false,
     val promptExtend: Boolean = true,
+    val customAuthHeaderName: String = "Authorization",
+    val customAuthValuePrefix: String = "Bearer ",
+    val customRequestBodyTemplate: String = CustomImageConfig.DEFAULT_REQUEST_TEMPLATE,
+    val customResponseImagePath: String = "",
 ) {
     val capability: ImageGenModelCapability
         get() = ImageGenModelCapability.resolve(backend, model, baseUrl)
@@ -178,8 +195,20 @@ internal data class ImageGenRuntimeConfig(
     val effectiveDefaultResolution: ImageGenResolution
         get() = capability.clampResolution(defaultResolution)
 
+    val effectiveCustomRequestBodyTemplate: String
+        get() = customRequestBodyTemplate.trim().ifEmpty { CustomImageConfig.DEFAULT_REQUEST_TEMPLATE }
+
+    /** 自定义模板留空时会回落默认模板，因此模型名是否必填也按回落后的模板判断。 */
+    val customTemplateRequiresModel: Boolean
+        get() = backend == ImageGenBackend.CUSTOM && effectiveCustomRequestBodyTemplate.contains("{{model}}")
+
     val isReady: Boolean
-        get() = enabled && apiKey.isNotBlank() && model.isNotBlank() && baseUrl.isNotBlank()
+        get() = when {
+            !enabled || baseUrl.isBlank() -> false
+            // 本地 SD / ComfyUI 等接口允许无鉴权，模型名仅在模板实际引用 {{model}} 时才必填。
+            backend == ImageGenBackend.CUSTOM -> model.isNotBlank() || !customTemplateRequiresModel
+            else -> apiKey.isNotBlank() && model.isNotBlank()
+        }
 
     override fun toString(): String =
         "ImageGenRuntimeConfig(enabled=$enabled, backend=${backend.wireValue}, model=$model, ready=$isReady)"
@@ -189,6 +218,33 @@ internal data class ImageGenRuntimeConfig(
  * 各生图渠道的尺寸与比例映射规则（依据 2026 官方接口规范）。
  */
 internal object ImageGenSizeMapper {
+    /**
+     * 自定义接口模板中的 `{{width}}` / `{{height}}` / `{{size}}`：
+     * 以 1K 的常见 SD 友好尺寸为基准，按 2K / 4K 等比放大并对齐到 16 的倍数。
+     */
+    fun customPixelSize(
+        aspectRatio: ImageGenAspectRatio,
+        resolution: ImageGenResolution,
+    ): Pair<Int, Int> {
+        val base = when (aspectRatio) {
+            ImageGenAspectRatio.AUTO, ImageGenAspectRatio.RATIO_1_1 -> 1024 to 1024
+            ImageGenAspectRatio.RATIO_16_9 -> 1344 to 768
+            ImageGenAspectRatio.RATIO_9_16 -> 768 to 1344
+            ImageGenAspectRatio.RATIO_4_3 -> 1152 to 864
+            ImageGenAspectRatio.RATIO_3_4 -> 864 to 1152
+            ImageGenAspectRatio.RATIO_3_2 -> 1216 to 832
+            ImageGenAspectRatio.RATIO_2_3 -> 832 to 1216
+        }
+        val scale = when (resolution) {
+            ImageGenResolution.R_1K -> 1.0
+            ImageGenResolution.R_2K -> 1.5
+            ImageGenResolution.R_4K -> 2.0
+        }
+        if (scale == 1.0) return base
+        fun scaled(value: Int): Int = ((value * scale / 16.0).roundToInt() * 16).coerceAtLeast(256)
+        return scaled(base.first) to scaled(base.second)
+    }
+
     fun openAiSize(aspectRatio: ImageGenAspectRatio, model: String): String {
         val lower = model.trim().lowercase()
         val isGptImage = lower.startsWith("gpt-image")

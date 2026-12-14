@@ -27,6 +27,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 internal data class ImageGenInputImage(
     val bytes: ByteArray,
@@ -64,13 +65,14 @@ internal class ImageGenException(
 /**
  * 统一 AI 生图协议分发层。
  *
- * 支持 6 条独立清晰的官方协议通道：
+ * 支持 7 条相互独立的协议通道：
  * - Google Gemini (Nano Banana): AI Studio Interactions API（steps[].model_output.content[]）与 Vertex AI generateContent
  * - OpenAI 及兼容生态: /images/generations 与 /images/edits
  * - xAI (Grok Imagine): /images/generations 与 JSON /images/edits（含 aspect_ratio 与 resolution）
  * - 豆包（火山方舟 Seedream）: /images/generations（文生图与多图参考同接口）
  * - 千问（阿里云百炼 Qwen-Image 2.0）: DashScope 同步 multimodal-generation 接口
  * - 硅基流动（SiliconFlow）: /images/generations（image_size + images[].url）
+ * - 通用自定义接口（CUSTOM）: 用户自填完整 URL、鉴权头、JSON 模板与响应字段路径
  */
 internal object ImageGenClient {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -84,6 +86,9 @@ internal object ImageGenClient {
     private const val MAX_REF_IMAGE_BYTES = 4 * 1024 * 1024
     private val EXTRA_BLOCKED_HEADERS = setOf("api-revision", "content-type")
     private val SAFE_TOKEN_REGEX = Regex("[A-Za-z0-9._:-]{1,48}")
+    private val AUTH_HEADER_NAME_REGEX = Regex("[A-Za-z0-9-]{1,64}")
+    private val JSON_PATH_TOKEN_REGEX = Regex("[^.\\[\\]]+|\\[\\d+]")
+    private val BASE64_ONLY_REGEX = Regex("[A-Za-z0-9+/=\\s]+")
 
     /** 认证生图请求禁止任何重定向，防止跨源或降级转发 x-goog-api-key、自定义 Header 与 POST 正文。 */
     internal val authHttpClient: OkHttpClient by lazy {
@@ -114,7 +119,8 @@ internal object ImageGenClient {
         imageDownloadClient: OkHttpClient = if (httpClient === authHttpClient) downloadHttpClient else httpClient,
     ): List<ImageGenOutputImage> {
         runController?.throwIfCancelled()
-        if (config.apiKey.isBlank()) {
+        // 自定义接口允许无鉴权（本地 SD / ComfyUI），其余渠道必须有 Key。
+        if (config.apiKey.isBlank() && config.backend != ImageGenBackend.CUSTOM) {
             throw ImageGenException(
                 "IMAGE_GEN_MISSING_API_KEY",
                 AppStrings.get(
@@ -123,7 +129,8 @@ internal object ImageGenClient {
                 ),
             )
         }
-        if (config.model.isBlank()) {
+        val modelRequired = config.backend != ImageGenBackend.CUSTOM || config.customTemplateRequiresModel
+        if (config.model.isBlank() && modelRequired) {
             throw ImageGenException(
                 "IMAGE_GEN_MISSING_MODEL",
                 AppStrings.get(
@@ -132,7 +139,11 @@ internal object ImageGenClient {
                 ),
             )
         }
-        ImageGenSettingsRepository.validateEndpointUrl(config.baseUrl)?.let { err ->
+        ImageGenSettingsRepository.validateEndpointUrl(
+            config.baseUrl,
+            config.backend,
+            config.apiKey.isNotBlank(),
+        )?.let { err ->
             throw ImageGenException("IMAGE_GEN_INVALID_URL", err)
         }
         val normalizedPrompt = request.prompt.trim()
@@ -180,6 +191,7 @@ internal object ImageGenClient {
             ImageGenBackend.DOUBAO -> generateDoubao(config, normalizedRequest, runController, httpClient, imageDownloadClient)
             ImageGenBackend.QWEN -> generateQwen(config, normalizedRequest, runController, httpClient, imageDownloadClient)
             ImageGenBackend.SILICONFLOW -> generateSiliconFlow(config, normalizedRequest, runController, httpClient, imageDownloadClient)
+            ImageGenBackend.CUSTOM -> generateCustom(config, normalizedRequest, runController, httpClient, imageDownloadClient)
         }
     }
 
@@ -674,7 +686,16 @@ internal object ImageGenClient {
         val results = mutableListOf<ImageGenOutputImage>()
         for (i in 0 until array.length()) {
             runController?.throwIfCancelled()
-            val item = array.optJSONObject(i) ?: continue
+            val raw = array.opt(i)
+            val item = raw as? JSONObject
+            if (item == null) {
+                // `images[]` 也允许直接是 URL / base64 字符串。
+                val value = (raw as? String)?.trim().orEmpty()
+                if (value.isNotEmpty()) {
+                    decodeCustomImageValue(value, runController, httpClient)?.let { results += it }
+                }
+                continue
+            }
             val revised = item.optString("revised_prompt").trim().takeIf { it.isNotEmpty() }
             val b64 = item.optString("b64_json").trim()
             if (b64.isNotEmpty()) {
@@ -865,6 +886,142 @@ internal object ImageGenClient {
             )
         }
         return results
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. 通用自定义接口（CUSTOM）
+    // -------------------------------------------------------------------------
+
+    private fun generateCustom(
+        config: ImageGenRuntimeConfig,
+        request: ImageGenRequest,
+        runController: AgentRunController?,
+        httpClient: OkHttpClient,
+        imageDownloadClient: OkHttpClient,
+    ): List<ImageGenOutputImage> {
+        val builder = Request.Builder()
+            .url(config.baseUrl.trim())
+            .applyCustomHeaders(config)
+        val authHeaderName = config.customAuthHeaderName.trim()
+        if (config.apiKey.isNotBlank() && authHeaderName.isNotEmpty()) {
+            if (!AUTH_HEADER_NAME_REGEX.matches(authHeaderName)) {
+                throw ImageGenException(
+                    "IMAGE_GEN_INVALID_AUTH_HEADER",
+                    "鉴权 Header 名称「$authHeaderName」无效，仅支持字母、数字与连字符",
+                )
+            }
+            val authValue = config.customAuthValuePrefix + config.apiKey
+            if (authValue.contains('\n') || authValue.contains('\r')) {
+                throw ImageGenException("IMAGE_GEN_INVALID_AUTH_HEADER", "API Key 或鉴权前缀包含非法换行符，已拒绝发送")
+            }
+            builder.header(authHeaderName, authValue)
+        }
+        val httpReq = builder
+            .header("Content-Type", "application/json")
+            .post(buildCustomRequestBody(config, request).toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val responseText = executeForJsonBody(httpReq, "自定义生图接口", runController, httpClient)
+        return parseCustomImageResponse(responseText, config.customResponseImagePath, runController, imageDownloadClient)
+    }
+
+    /** 按模板替换变量；字符串变量做 JSON 转义，避免提示词中的引号或换行破坏正文结构。 */
+    internal fun buildCustomRequestBody(
+        config: ImageGenRuntimeConfig,
+        request: ImageGenRequest,
+    ): String {
+        val template = config.effectiveCustomRequestBodyTemplate
+        val (width, height) = ImageGenSizeMapper.customPixelSize(request.aspectRatio, request.resolution)
+        val aspectRatio = if (request.aspectRatio == ImageGenAspectRatio.AUTO) {
+            "1:1"
+        } else {
+            request.aspectRatio.wireValue
+        }
+        val body = template
+            .replace("{{prompt}}", jsonEscape(request.prompt))
+            .replace("{{model}}", jsonEscape(config.model))
+            .replace("{{size}}", "${width}x$height")
+            .replace("{{width}}", width.toString())
+            .replace("{{height}}", height.toString())
+            .replace("{{aspect_ratio}}", jsonEscape(aspectRatio))
+            .replace("{{n}}", request.count.toString())
+        if (runCatching { JSONTokener(body).nextValue() }.isFailure) {
+            throw ImageGenException(
+                "IMAGE_GEN_INVALID_BODY_TEMPLATE",
+                "请求体模板不是合法的 JSON，请检查引号、逗号与变量占位符",
+            )
+        }
+        return body
+    }
+
+    internal fun parseCustomImageResponse(
+        rawJson: String,
+        responseImagePath: String,
+        runController: AgentRunController?,
+        httpClient: OkHttpClient,
+    ): List<ImageGenOutputImage> {
+        val extracted = if (responseImagePath.isBlank()) {
+            null
+        } else {
+            runCatching { extractJsonPath(rawJson, responseImagePath) }.getOrNull()
+        }
+        if (!extracted.isNullOrBlank()) {
+            decodeCustomImageValue(extracted, runController, httpClient)?.let { return listOf(it) }
+        }
+        return parseOpenAiImageResponse(rawJson, runController, httpClient)
+    }
+
+    /** 支持 `data[0].url` / `images[0]` 这类简单点号 + 数组下标路径。 */
+    internal fun extractJsonPath(rawJson: String, path: String): String? {
+        val tokens = JSON_PATH_TOKEN_REGEX.findAll(path.trim()).map { it.value }.toList()
+        if (tokens.isEmpty()) return null
+        var current: Any? = JSONTokener(rawJson).nextValue()
+        for (token in tokens) {
+            current = if (token.startsWith("[")) {
+                val index = token.removePrefix("[").removeSuffix("]").toIntOrNull() ?: return null
+                (current as? JSONArray)?.opt(index) ?: return null
+            } else {
+                val obj = current as? JSONObject ?: return null
+                if (!obj.has(token)) return null
+                obj.opt(token)
+            }
+            if (current == null || current == JSONObject.NULL) return null
+        }
+        return when (current) {
+            is String -> current
+            is Number, is Boolean -> current.toString()
+            else -> null
+        }
+    }
+
+    /** URL 直接下载，base64 / data URL 本地解码；不是图片载荷时返回 null 以便回退统一解析。 */
+    private fun decodeCustomImageValue(
+        value: String,
+        runController: AgentRunController?,
+        httpClient: OkHttpClient,
+    ): ImageGenOutputImage? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            val (bytes, mime) = downloadImageBytes(trimmed, runController, httpClient)
+            return ImageGenOutputImage(bytes = bytes, mimeType = mime)
+        }
+        val declaredMime = if (trimmed.startsWith("data:", ignoreCase = true)) {
+            trimmed.substringAfter(':').substringBefore(';').trim().lowercase().takeIf { it.startsWith("image/") }
+        } else {
+            null
+        }
+        // 纯 base64 至少几十字节；过短或含非 base64 字符的字符串更可能是字段路径选错了。
+        if (declaredMime == null && (trimmed.length < 64 || !trimmed.matches(BASE64_ONLY_REGEX))) return null
+        val bytes = decodeBase64Safely(trimmed) ?: return null
+        return ImageGenOutputImage(
+            bytes = bytes,
+            mimeType = GeneratedImageStore.normalizeMimeType(declaredMime ?: "image/png", bytes),
+        )
+    }
+
+    private fun jsonEscape(text: String): String {
+        val quoted = JSONObject.quote(text)
+        return quoted.substring(1, quoted.length - 1)
     }
 
     // -------------------------------------------------------------------------

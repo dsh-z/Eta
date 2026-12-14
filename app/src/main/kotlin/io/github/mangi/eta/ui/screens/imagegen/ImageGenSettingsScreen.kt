@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.imagegen.ImageGenModelCapability
+import io.github.mangi.eta.data.model.CustomImageConfig
 import io.github.mangi.eta.data.model.GeminiEndpointMode
 import io.github.mangi.eta.data.model.ImageGenAspectRatio
 import io.github.mangi.eta.data.model.ImageGenBackend
@@ -134,6 +135,7 @@ internal fun ImageGenSettingsScreen(
                     ImageGenBackend.DOUBAO -> c.copy(doubaoApiKey = "")
                     ImageGenBackend.QWEN -> c.copy(qwenApiKey = "")
                     ImageGenBackend.SILICONFLOW -> c.copy(siliconFlowApiKey = "")
+                    ImageGenBackend.CUSTOM -> c.copy(customApiKey = "")
                 },
             )
         }
@@ -144,6 +146,8 @@ internal fun ImageGenSettingsScreen(
             ImageGenBackend.DOUBAO -> store.edit(settings.copy(doubao = settings.doubao.copy(linkedProviderId = id)))
             ImageGenBackend.QWEN -> store.edit(settings.copy(qwen = settings.qwen.copy(linkedProviderId = id)))
             ImageGenBackend.SILICONFLOW -> store.edit(settings.copy(siliconFlow = settings.siliconFlow.copy(linkedProviderId = id)))
+            // 自定义接口没有可关联的服务商，凭据来源切换对其无效。
+            ImageGenBackend.CUSTOM -> store.edit(settings)
         }
     }
 
@@ -154,10 +158,12 @@ internal fun ImageGenSettingsScreen(
         ImageGenBackend.DOUBAO -> settings.doubao.model
         ImageGenBackend.QWEN -> settings.qwen.model
         ImageGenBackend.SILICONFLOW -> settings.siliconFlow.model
+        ImageGenBackend.CUSTOM -> settings.custom.model
     }
     val effectiveBaseUrlForCapability = when {
         usingLinkedProvider -> resolvedLink.baseUrl
         backend == ImageGenBackend.OPENAI_COMPATIBLE -> settings.openAi.baseUrl
+        backend == ImageGenBackend.CUSTOM -> settings.custom.endpointUrl
         else -> ""
     }
     val capability = remember(backend, currentModel, effectiveBaseUrlForCapability) {
@@ -188,6 +194,7 @@ internal fun ImageGenSettingsScreen(
             ImageGenBackend.DOUBAO -> settings.copy(doubao = settings.doubao.copy(model = value))
             ImageGenBackend.QWEN -> settings.copy(qwen = settings.qwen.copy(model = value))
             ImageGenBackend.SILICONFLOW -> settings.copy(siliconFlow = settings.siliconFlow.copy(model = value))
+            ImageGenBackend.CUSTOM -> settings.copy(custom = settings.custom.copy(model = value))
         }.copy(defaultResolution = clampedRes)
         store.edit(updated)
     }
@@ -202,6 +209,7 @@ internal fun ImageGenSettingsScreen(
                 ImageGenBackend.DOUBAO -> c.copy(doubaoApiKey = value)
                 ImageGenBackend.QWEN -> c.copy(qwenApiKey = value)
                 ImageGenBackend.SILICONFLOW -> c.copy(siliconFlowApiKey = value)
+                ImageGenBackend.CUSTOM -> c.copy(customApiKey = value)
             },
         )
     }
@@ -286,6 +294,7 @@ internal fun ImageGenSettingsScreen(
                             ImageGenBackend.DOUBAO -> settings.doubao.model
                             ImageGenBackend.QWEN -> settings.qwen.model
                             ImageGenBackend.SILICONFLOW -> settings.siliconFlow.model
+                            ImageGenBackend.CUSTOM -> settings.custom.model
                         }
                         val nextCap = ImageGenModelCapability.resolve(nextBackend, nextModel)
                         store.edit(
@@ -297,20 +306,23 @@ internal fun ImageGenSettingsScreen(
                     },
                     backdrop = currentGlassOverlayBackdrop(),
                 )
-                GlassDropdownPreference(
-                    title = stringResource(R.string.imagegen_credential_source),
-                    items = linkChoiceLabels,
-                    selectedIndex = selectedLinkIndex,
-                    onSelectedIndexChange = onSelectLink,
-                    backdrop = currentGlassOverlayBackdrop(),
-                )
-                GlassDropdownPreference(
-                    title = stringResource(R.string.imagegen_model_presets),
-                    items = presetLabels,
-                    selectedIndex = selectedPresetIndex,
-                    onSelectedIndexChange = onSelectPreset,
-                    backdrop = currentGlassOverlayBackdrop(),
-                )
+                // 自定义接口使用独立地址与独立凭据，不参与服务商关联与固定模型预设。
+                if (backend != ImageGenBackend.CUSTOM) {
+                    GlassDropdownPreference(
+                        title = stringResource(R.string.imagegen_credential_source),
+                        items = linkChoiceLabels,
+                        selectedIndex = selectedLinkIndex,
+                        onSelectedIndexChange = onSelectLink,
+                        backdrop = currentGlassOverlayBackdrop(),
+                    )
+                    GlassDropdownPreference(
+                        title = stringResource(R.string.imagegen_model_presets),
+                        items = presetLabels,
+                        selectedIndex = selectedPresetIndex,
+                        onSelectedIndexChange = onSelectPreset,
+                        backdrop = currentGlassOverlayBackdrop(),
+                    )
+                }
             }
             if (usingLinkedProvider) {
                 Text(
@@ -348,17 +360,19 @@ internal fun ImageGenSettingsScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    TextField(
-                        state = modelField,
-                        lineLimits = TextFieldLineLimits.SingleLine,
-                        label = stringResource(
-                            if (backend == ImageGenBackend.DOUBAO) {
-                                R.string.imagegen_field_model_or_endpoint_id
-                            } else {
-                                R.string.imagegen_field_model_id
-                            },
-                        ),
-                    )
+                    if (backend != ImageGenBackend.CUSTOM) {
+                        TextField(
+                            state = modelField,
+                            lineLimits = TextFieldLineLimits.SingleLine,
+                            label = stringResource(
+                                if (backend == ImageGenBackend.DOUBAO) {
+                                    R.string.imagegen_field_model_or_endpoint_id
+                                } else {
+                                    R.string.imagegen_field_model_id
+                                },
+                            ),
+                        )
+                    }
 
                     if (!usingLinkedProvider) {
                         when (backend) {
@@ -467,6 +481,86 @@ internal fun ImageGenSettingsScreen(
                                     label = stringResource(R.string.imagegen_field_siliconflow_base_url),
                                 )
                             }
+
+                            ImageGenBackend.CUSTOM -> {
+                                TextField(
+                                    state = rememberDraftTextFieldState(settings.custom.endpointUrl) {
+                                        store.edit(settings.copy(custom = settings.custom.copy(endpointUrl = it)))
+                                    },
+                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                    label = "完整接口地址（如 https://example.com/v1/images/generations）",
+                                )
+                                TextField(
+                                    state = modelField,
+                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                    label = "模型名（模板包含 {{model}} 时必填）",
+                                )
+                                TextField(
+                                    state = rememberDraftTextFieldState(settings.custom.authHeaderName) {
+                                        store.edit(settings.copy(custom = settings.custom.copy(authHeaderName = it)))
+                                    },
+                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                    label = "鉴权 Header 名（如 Authorization，留空则不注入）",
+                                )
+                                TextField(
+                                    state = rememberDraftTextFieldState(settings.custom.authValuePrefix) {
+                                        store.edit(settings.copy(custom = settings.custom.copy(authValuePrefix = it)))
+                                    },
+                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                    label = "鉴权值前缀（如 “Bearer ”，留空则直接使用 Key）",
+                                )
+                                TextField(
+                                    state = rememberDraftTextFieldState(settings.custom.requestBodyTemplate) {
+                                        store.edit(settings.copy(custom = settings.custom.copy(requestBodyTemplate = it)))
+                                    },
+                                    lineLimits = TextFieldLineLimits.MultiLine(
+                                        minHeightInLines = 4,
+                                        maxHeightInLines = 10,
+                                    ),
+                                    label = "请求体 JSON 模板（变量：{{prompt}} {{model}} {{size}} {{width}} {{height}} {{aspect_ratio}} {{n}}）",
+                                )
+                                TextField(
+                                    state = rememberDraftTextFieldState(settings.custom.responseImagePath) {
+                                        store.edit(settings.copy(custom = settings.custom.copy(responseImagePath = it)))
+                                    },
+                                    lineLimits = TextFieldLineLimits.SingleLine,
+                                    label = "响应图片字段路径（如 data[0].url / images[0]，留空自动识别）",
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(
+                                        text = "填入 OpenAI 模板",
+                                        onClick = {
+                                            store.edit(
+                                                settings.copy(
+                                                    custom = settings.custom.copy(
+                                                        requestBodyTemplate = CustomImageConfig.DEFAULT_REQUEST_TEMPLATE,
+                                                        responseImagePath = CustomImageConfig.OPENAI_RESPONSE_PATH,
+                                                        authHeaderName = "Authorization",
+                                                        authValuePrefix = "Bearer ",
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        text = "填入 SD WebUI 模板",
+                                        onClick = {
+                                            store.edit(
+                                                settings.copy(
+                                                    custom = settings.custom.copy(
+                                                        requestBodyTemplate = CustomImageConfig.SD_WEBUI_REQUEST_TEMPLATE,
+                                                        responseImagePath = CustomImageConfig.SD_WEBUI_RESPONSE_PATH,
+                                                        authHeaderName = "",
+                                                        authValuePrefix = "",
+                                                    ),
+                                                ),
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
                         }
 
                         SecureTextField(
@@ -484,6 +578,13 @@ internal fun ImageGenSettingsScreen(
                                 }
                             },
                         )
+                        if (backend == ImageGenBackend.CUSTOM) {
+                            Text(
+                                text = "本地 SD / ComfyUI 等无需鉴权的接口可将 API Key 留空；公网地址建议使用 HTTPS。",
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
                     }
                 }
             }

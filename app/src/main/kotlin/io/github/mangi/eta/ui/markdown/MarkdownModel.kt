@@ -86,6 +86,19 @@ internal data class MarkdownQuote(
     val blocks: List<MarkdownBlock>,
 ) : MarkdownBlock
 
+/**
+ * 独立成行的图片（`![alt](url)`）。
+ *
+ * 正文里的图片不再退化成纯文本链接：整段只有一张图片时，构建器把它升级为本块，
+ * 界面按 [url] 的来源（base64 内联、本地文件或网络）加载并渲染图片卡片，点击可看大图。
+ */
+@Immutable
+internal data class MarkdownImageBlock(
+    val url: String,
+    val alt: String,
+    override val offset: Int,
+) : MarkdownBlock
+
 internal data class MarkdownAlert(
     override val offset: Int,
     val kind: MarkdownAlertKind,

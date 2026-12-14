@@ -106,18 +106,36 @@ private class BlockConverter(
 
     private fun paragraph(node: ASTNode): MarkdownBlock? {
         val meaningful = node.children.filterNot { it.isWhitespaceLike() }
-        val math = meaningful.singleOrNull()?.takeIf {
+        val only = meaningful.singleOrNull()
+        val math = only?.takeIf {
             it.type == GFMElementTypes.BLOCK_MATH && !isInlineParenthesisMath(it)
         }
         if (math != null) {
             return blockMath(math, blockOffset = node.startOffset)
         }
+        // 整段只有一张图片时升级为图片块，交给界面渲染卡片；混在文字里的图片仍是行内标签。
+        val image = only?.takeIf { it.type == MarkdownElementTypes.IMAGE }
+            ?.let { standaloneImage(it, blockOffset = node.startOffset) }
+        if (image != null) return image
         val content = inline(node.children)
         return if (content.text.isEmpty()) {
             null
         } else {
             MarkdownParagraph(node.startOffset, content.text, content.inlineMath)
         }
+    }
+
+    /**
+     * 独立成行的图片：`![alt](url)`、`![alt][id]` 与 `![alt]` 都会在 [MarkdownElementTypes.IMAGE] 内层
+     * 包一个链接节点，地址与替代文字从那里取。
+     *
+     * 只有界面真能加载的来源才升级为图片块；`javascript:` 之类不可渲染的地址仍按行内标签显示，
+     * 避免正文里出现一张必然失败的图片卡片。
+     */
+    private fun standaloneImage(node: ASTNode, blockOffset: Int): MarkdownImageBlock? {
+        val raw = node.imageSource(source, links) ?: return null
+        val url = safeImageSource(raw) ?: return null
+        return MarkdownImageBlock(url = url, alt = node.imageAltText(source), offset = blockOffset)
     }
 
     private fun blockMath(node: ASTNode, blockOffset: Int = node.startOffset): MarkdownBlock? {
@@ -336,6 +354,7 @@ internal fun List<MarkdownBlock>.revealKeys(): Set<RevealBlockKey> = buildSet {
         when (block) {
             is MarkdownTextBlock -> if (block.text.isNotEmpty()) add(block.revealKey)
             is MarkdownMath -> if (block.rawSource.isNotEmpty()) add(block.revealKey)
+            is MarkdownImageBlock -> Unit
             is MarkdownQuote -> block.blocks.forEach(::collect)
             is MarkdownAlert -> block.blocks.forEach(::collect)
             is MarkdownList -> block.items.forEach { item -> item.blocks.forEach(::collect) }
@@ -352,6 +371,7 @@ private fun List<MarkdownBlock>.firstRevealKey(): RevealBlockKey? = asSequence()
         when (block) {
             is MarkdownTextBlock -> block.revealKey.takeIf { block.text.isNotEmpty() }
             is MarkdownMath -> block.revealKey.takeIf { block.rawSource.isNotEmpty() }
+            is MarkdownImageBlock -> null
             is MarkdownQuote -> block.blocks.firstRevealKey()
             is MarkdownAlert -> block.blocks.firstRevealKey()
             is MarkdownList -> block.items.firstOrNull()?.markerRevealKey

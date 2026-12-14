@@ -122,6 +122,8 @@ internal object ImageGenSettingsRepository {
                             ImageGenBackend.SILICONFLOW ->
                                 ProviderSourceRegistry.resolve(provider) == ProviderSourceTypes.SILICONFLOW ||
                                     provider.baseUrl.contains("siliconflow", ignoreCase = true)
+                            // 自定义接口使用用户填写的完整地址与独立凭据，不复用任何模型服务商。
+                            ImageGenBackend.CUSTOM -> false
                         }
                     }
                     .map { provider ->
@@ -162,6 +164,7 @@ internal object ImageGenSettingsRepository {
         ImageGenBackend.DOUBAO -> resolveDoubao(settings, credentials, allProviders)
         ImageGenBackend.QWEN -> resolveQwen(settings, credentials, allProviders)
         ImageGenBackend.SILICONFLOW -> resolveSiliconFlow(settings, credentials, allProviders)
+        ImageGenBackend.CUSTOM -> resolveCustom(settings, credentials)
     }
 
     private fun resolveGemini(
@@ -389,6 +392,26 @@ internal object ImageGenSettingsRepository {
         )
     }
 
+    private fun resolveCustom(
+        settings: ImageGenSettings,
+        credentials: ImageGenCredentials,
+    ): ImageGenRuntimeConfig {
+        val cfg = settings.custom
+        return ImageGenRuntimeConfig(
+            enabled = settings.enabled,
+            backend = ImageGenBackend.CUSTOM,
+            model = cfg.model.trim(),
+            baseUrl = cfg.endpointUrl.trim(),
+            apiKey = credentials.customApiKey.trim(),
+            defaultAspectRatio = settings.defaultAspectRatio,
+            defaultResolution = settings.defaultResolution,
+            customAuthHeaderName = cfg.authHeaderName.trim(),
+            customAuthValuePrefix = cfg.authValuePrefix,
+            customRequestBodyTemplate = cfg.requestBodyTemplate,
+            customResponseImagePath = cfg.responseImagePath.trim(),
+        )
+    }
+
     private fun findLinkedProvider(
         linkedProviderId: String,
         allProviders: List<ProviderSetting>,
@@ -404,8 +427,15 @@ internal object ImageGenSettingsRepository {
         return autoMatch(allProviders)
     }
 
-    /** 校验带凭据的接口地址：公网必须使用 HTTPS，仅本机与局域网私网允许 HTTP。 */
-    internal fun validateEndpointUrl(baseUrl: String): String? {
+    /**
+     * 校验带凭据的接口地址：公网必须使用 HTTPS，仅本机与局域网私网允许 HTTP。
+     * 自定义接口地址由用户完整指定，无 API Key 时额外放行公网 HTTP（本地 SD / ComfyUI 等常见部署）。
+     */
+    internal fun validateEndpointUrl(
+        baseUrl: String,
+        backend: ImageGenBackend = ImageGenBackend.GEMINI,
+        hasApiKey: Boolean = true,
+    ): String? {
         val trimmed = baseUrl.trim()
         if (trimmed.isEmpty()) {
             return AppStrings.get(R.string.imagegen_error_url_empty, "接口地址不能为空")
@@ -418,6 +448,7 @@ internal object ImageGenSettingsRepository {
             ?: return AppStrings.get(R.string.imagegen_error_url_missing_host, "接口地址缺少有效主机名")
         if (scheme == "https") return null
         if (scheme == "http" && isLocalOrPrivateHost(host)) return null
+        if (scheme == "http" && backend == ImageGenBackend.CUSTOM && !hasApiKey) return null
         return AppStrings.get(
             R.string.imagegen_error_url_https_required,
             "携带 API Key 的公网接口必须使用 HTTPS 协议",

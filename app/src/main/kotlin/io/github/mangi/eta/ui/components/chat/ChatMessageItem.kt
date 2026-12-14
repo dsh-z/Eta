@@ -138,7 +138,7 @@ import io.github.mangi.eta.ui.components.label
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
-private val chatImageBitmapCache = object : LruCache<String, ImageBitmap>(48 * 1024 * 1024) {
+internal val chatImageBitmapCache = object : LruCache<String, ImageBitmap>(48 * 1024 * 1024) {
     override fun sizeOf(key: String, value: ImageBitmap): Int =
         (value.width * value.height * 4).coerceAtLeast(1)
 }
@@ -189,7 +189,7 @@ internal fun decodeDataUrlBitmap(dataUrl: String): ImageBitmap? {
     }.getOrNull()
 }
 
-private fun decodeLocalFileBitmap(source: String, maxDimensionPx: Int): ImageBitmap? {
+internal fun decodeLocalFileBitmap(source: String, maxDimensionPx: Int): ImageBitmap? {
     val file = File(source.removePrefix("file://").trim())
     if (!file.isFile) return null
     return runCatching {

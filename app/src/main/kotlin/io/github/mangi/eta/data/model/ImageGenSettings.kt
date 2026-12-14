@@ -12,7 +12,8 @@ internal enum class ImageGenBackend(val wireValue: String) {
     XAI("xai"),
     DOUBAO("doubao"),
     QWEN("qwen"),
-    SILICONFLOW("siliconflow");
+    SILICONFLOW("siliconflow"),
+    CUSTOM("custom");
 
     companion object {
         fun fromWireValue(value: String?): ImageGenBackend =
@@ -245,6 +246,8 @@ internal object ImageGenModelPresets {
         ImageGenBackend.DOUBAO -> DOUBAO
         ImageGenBackend.QWEN -> QWEN
         ImageGenBackend.SILICONFLOW -> SILICONFLOW
+        // 自定义接口的模型 ID 由用户手填，不提供固定预设。
+        ImageGenBackend.CUSTOM -> emptyList()
     }
 }
 
@@ -332,6 +335,27 @@ internal data class SiliconFlowImageConfig(
 }
 
 @Serializable
+internal data class CustomImageConfig(
+    /** 完整接口地址，例如 `https://example.com/v1/images/generations`。 */
+    val endpointUrl: String = "",
+    val model: String = "",
+    val authHeaderName: String = "Authorization",
+    val authValuePrefix: String = "Bearer ",
+    val requestBodyTemplate: String = DEFAULT_REQUEST_TEMPLATE,
+    /** 如 `data[0].url`、`data[0].b64_json`、`images[0]`；留空时自动兜底常见字段。 */
+    val responseImagePath: String = "",
+) {
+    companion object {
+        const val DEFAULT_REQUEST_TEMPLATE =
+            """{"model":"{{model}}","prompt":"{{prompt}}","size":"{{size}}","n":1}"""
+        const val SD_WEBUI_REQUEST_TEMPLATE =
+            """{"prompt":"{{prompt}}","width":{{width}},"height":{{height}},"steps":20,"batch_size":{{n}}}"""
+        const val OPENAI_RESPONSE_PATH = "data[0].url"
+        const val SD_WEBUI_RESPONSE_PATH = "images[0]"
+    }
+}
+
+@Serializable
 internal data class ImageGenSettings(
     val enabled: Boolean = false,
     val backend: ImageGenBackend = ImageGenBackend.GEMINI,
@@ -343,6 +367,7 @@ internal data class ImageGenSettings(
     val doubao: DoubaoImageConfig = DoubaoImageConfig(),
     val qwen: QwenImageConfig = QwenImageConfig(),
     val siliconFlow: SiliconFlowImageConfig = SiliconFlowImageConfig(),
+    val custom: CustomImageConfig = CustomImageConfig(),
 ) {
     companion object {
         const val STANDALONE_LINK_ID = "__standalone__"
@@ -358,6 +383,7 @@ internal data class ImageGenCredentials(
     val doubaoApiKey: String = "",
     val qwenApiKey: String = "",
     val siliconFlowApiKey: String = "",
+    val customApiKey: String = "",
 ) {
     override fun toString(): String = "ImageGenCredentials(redacted)"
 }

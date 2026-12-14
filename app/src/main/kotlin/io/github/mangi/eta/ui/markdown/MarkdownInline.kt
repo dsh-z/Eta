@@ -21,6 +21,7 @@ import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.LinkMap
+import java.io.File
 
 /**
  * 行内样式里随主题变化的部分。它在后台构建 AnnotatedString 时就要确定，
@@ -387,14 +388,21 @@ internal class MarkdownInlineBuilder(
         if (safeUrl == null) appendTracked(raw) else withLink(linkAnnotation(safeUrl)) { appendTracked(raw) }
     }
 
-    /** 聊天不加载远程图片：以替代文字作为可点开的链接，内容不丢失也不产生网络请求。 */
+    /**
+     * 混在文字行里的图片：独立成行的图片已由 [MarkdownImageBlock] 渲染成卡片，这里只需要
+     * 一枚可读的标签，不能把整条 base64 地址铺进正文。
+     *
+     * http/https 图片仍可点开原图；base64 与本地路径只保留文字，避免误导性的跳转。
+     */
     private fun AnnotatedString.Builder.appendImage(node: ASTNode, state: LineState) {
-        val link = node.child(MarkdownElementTypes.INLINE_LINK)
-        val alt = link?.child(MarkdownElementTypes.LINK_TEXT)?.text()?.removeSurrounding("[", "]").orEmpty()
-        val destination = link?.child(MarkdownElementTypes.LINK_DESTINATION)?.text()?.removeSurrounding("<", ">")
-        val label = alt.ifBlank { destination.orEmpty() }
-        val safeUrl = destination?.let(::safeLinkUrl)
-        if (safeUrl == null) appendTracked(label) else withLink(linkAnnotation(safeUrl)) { appendTracked(label) }
+        val alt = node.imageAltText(source)
+        val label = if (alt.isEmpty()) "[图片]" else "[图片: $alt]"
+        val imageUrl = node.imageSource(source, links)?.let(::safeImageSource)
+        if (imageUrl != null && imageUrl.isRemoteImage()) {
+            withLink(linkAnnotation(imageUrl)) { appendTracked(label) }
+        } else {
+            appendTracked(label)
+        }
         state.atLineStart = false
     }
 
@@ -507,12 +515,78 @@ private fun Char.needsCjkMathKerning(): Boolean {
 
 internal fun ASTNode.child(type: IElementType): ASTNode? = children.firstOrNull { it.type == type }
 
+/**
+ * 图片节点内层承载地址的链接节点：`![alt](url)` 是 INLINE_LINK，`![alt][id]` 与 `![alt]`
+ * 分别是完整引用与简短引用。
+ */
+private fun ASTNode.imageLinkNode(): ASTNode? =
+    child(MarkdownElementTypes.INLINE_LINK)
+        ?: child(MarkdownElementTypes.FULL_REFERENCE_LINK)
+        ?: child(MarkdownElementTypes.SHORT_REFERENCE_LINK)
+
+/** 图片的原始地址（未做协议过滤）：行内链接取目的地，引用式图片按链接表解析。 */
+internal fun ASTNode.imageSource(source: String, links: LinkMap?): String? {
+    val link = imageLinkNode() ?: return null
+    link.child(MarkdownElementTypes.LINK_DESTINATION)?.let { destination ->
+        return decodeMarkdownText(destination.nodeText(source).removeSurrounding("<", ">"))
+    }
+    val label = link.child(MarkdownElementTypes.LINK_LABEL)
+        ?: link.child(MarkdownElementTypes.LINK_TEXT)
+        ?: return null
+    return links?.getLinkInfo(label.nodeText(source))?.destination?.toString()
+}
+
+/** 图片替代文字：`![...]` 内层文本，已还原转义与实体，供无障碍读取与标签回退。 */
+internal fun ASTNode.imageAltText(source: String): String {
+    val link = imageLinkNode() ?: return ""
+    val textNode = link.child(MarkdownElementTypes.LINK_TEXT)
+        ?: link.child(MarkdownElementTypes.LINK_LABEL)
+        ?: return ""
+    return decodeMarkdownText(textNode.nodeText(source).removeSurrounding("[", "]")).trim()
+}
+
+/** 顶层工具函数拿不到构建器的私有 `text()`，这里按源码切片取节点文本并做越界兜底。 */
+private fun ASTNode.nodeText(source: String): String {
+    val start = startOffset.coerceIn(0, source.length)
+    val end = endOffset.coerceIn(start, source.length)
+    return source.substring(start, end)
+}
+
+/** 可直接发起网络请求的图片源；base64 与本地文件只在本地解码。 */
+internal fun String.isRemoteImage(): Boolean =
+    startsWith("http://", ignoreCase = true) || startsWith("https://", ignoreCase = true)
+
 /** 只放行明确安全的协议；其他 scheme 作为普通文字显示，不交给系统打开。 */
 internal fun safeLinkUrl(url: String): String? {
     val trimmed = url.trim()
     val scheme = trimmed.substringBefore(':', missingDelimiterValue = "").lowercase()
     return trimmed.takeIf { scheme in SAFE_LINK_SCHEMES }
 }
+
+/**
+ * 图片源放行规则：比 [safeLinkUrl] 宽松，额外允许 `data:image/...` 内联图、`file://` 与
+ * 确实存在的本地绝对路径；其余协议（`javascript:`、`content:` 等）一律拒绝。
+ *
+ * 本地路径在解析阶段做一次存在性判断，文件已被清理时正文退回可读标签，不会渲染一张空卡片。
+ */
+internal fun safeImageSource(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    return when {
+        trimmed.isRemoteImage() -> trimmed
+        trimmed.startsWith("data:image/", ignoreCase = true) -> trimmed
+        trimmed.startsWith("file://", ignoreCase = true) -> trimmed.takeIf(::localImageExists)
+        trimmed.startsWith("/") -> trimmed.takeIf(::localImageExists)
+        WINDOWS_ABSOLUTE_PATH.matches(trimmed) -> trimmed.takeIf(::localImageExists)
+        else -> null
+    }
+}
+
+private fun localImageExists(source: String): Boolean = runCatching {
+    File(source.removePrefix("file://").trim()).isFile
+}.getOrDefault(false)
+
+private val WINDOWS_ABSOLUTE_PATH = Regex("""^[A-Za-z]:[\\/].*""")
 
 private val SAFE_LINK_SCHEMES = setOf("http", "https", "mailto")
 

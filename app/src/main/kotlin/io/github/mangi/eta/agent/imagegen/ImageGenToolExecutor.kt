@@ -7,6 +7,7 @@ import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.safeLogType
 import io.github.mangi.eta.data.db.EtaDatabase
 import io.github.mangi.eta.data.model.ImageGenAspectRatio
+import io.github.mangi.eta.data.model.ImageGenBackend
 import io.github.mangi.eta.data.model.ImageGenResolution
 import io.github.mangi.eta.data.repository.ImageGenSettingsRepository
 import java.io.File
@@ -46,7 +47,7 @@ internal class ImageGenToolExecutor(
         if (!config.enabled) {
             return failure("IMAGE_GEN_DISABLED", "AI 生图功能尚未启用，请前往「设置 → AI 生图」开启")
         }
-        if (config.apiKey.isBlank()) {
+        if (config.apiKey.isBlank() && config.backend != ImageGenBackend.CUSTOM) {
             return failure("IMAGE_GEN_MISSING_API_KEY", "AI 生图尚未配置 API Key，请前往「设置 → AI 生图」填写或关联已有服务商")
         }
 

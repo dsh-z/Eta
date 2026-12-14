@@ -21,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,6 +73,20 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
     ) {
         content()
     }
+}
+
+/**
+ * 一级分组内的二级小标题。字号与颜色都比 [SmallTitle] 更弱，
+ * 用来说明「扩展能力」「权限与增强」这类子区块的分组边界。
+ */
+@Composable
+private fun SettingsSubsectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
+        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+        modifier = Modifier.padding(start = 24.dp, top = 2.dp, bottom = 6.dp),
+    )
 }
 
 private data class SettingsSystemStatus(
@@ -174,6 +189,10 @@ private fun SettingsPageContent(
         stringResource(R.string.ui_update_feed_default)
     } else {
         updateFeedUrl
+    }
+    // 自定义更新源常是完整 GitHub API 地址，直接塞进首选项会被折成两行、破坏卡片左右对称。
+    val updateFeedDisplaySummary = remember(updateFeedSummary) {
+        compactUpdateFeedSummary(updateFeedSummary)
     }
     var autoUpdateCheckEnabled by remember(updateFeedPrefs) {
         mutableStateOf(
@@ -455,10 +474,11 @@ private fun SettingsPageContent(
             }
         },
     ) {
-        item(key = "section_agent_title") {
-            SmallTitle(stringResource(R.string.settings_llm_providers))
+        // ① 模型与网关：模型选择、思考强度与本地网关同屏，避免「网关」散落在扩展组里。
+        item(key = "section_model_gateway_title") {
+            SmallTitle("模型与网关")
         }
-        item(key = "section_agent") {
+        item(key = "section_model_gateway") {
             SettingsGroupCard {
                 ArrowPreference(
                     title = stringResource(R.string.ui_model_provider_e8c7f5),
@@ -482,13 +502,19 @@ private fun SettingsPageContent(
                         enabled = false,
                     )
                 }
+                ArrowPreference(
+                    title = "原生网关",
+                    summary = "本地 OpenAI/Anthropic 兼容网关（127.0.0.1:3425）",
+                    onClick = { onNavigate(AppRoute.LocalGateway) },
+                )
             }
         }
 
-        item(key = "section_conversation_memory_title") {
-            SmallTitle(stringResource(R.string.settings_conversation_memory))
+        // ② 对话与扩展：对话行为主卡 + 「扩展能力」「自动化与密钥」两张小卡，避免单卡塞满八项。
+        item(key = "section_conversation_title") {
+            SmallTitle("对话与扩展")
         }
-        item(key = "section_conversation_memory") {
+        item(key = "section_conversation") {
             SettingsGroupCard {
                 SwitchPref(
                     context = context,
@@ -502,7 +528,7 @@ private fun SettingsPageContent(
                     context = context,
                     prefs = agentPrefs,
                     title = "对话内交互式组件（Inline UI）",
-                    summary = "允许助手在对话中输出可交互的按钮与表单",
+                    summary = "允许助手输出可交互按钮与表单",
                     key = Prefs.Keys.AGENT_INLINE_UI_ENABLED,
                     history = enhancementHistory,
                 )
@@ -524,11 +550,16 @@ private fun SettingsPageContent(
             }
         }
 
-        item(key = "section_extensions_title") {
-            SmallTitle(stringResource(R.string.settings_extensions))
+        item(key = "section_extensions_personalize_label") {
+            SettingsSubsectionLabel("扩展能力")
         }
-        item(key = "section_extensions") {
+        item(key = "section_extensions_personalize") {
             SettingsGroupCard {
+                ArrowPreference(
+                    title = stringResource(R.string.conversation_dock_characters),
+                    summary = stringResource(R.string.settings_characters_summary),
+                    onClick = { onNavigate(AppRoute.Characters) },
+                )
                 ArrowPreference(
                     title = stringResource(R.string.route_skills),
                     summary = stringResource(R.string.settings_skills_summary),
@@ -545,10 +576,18 @@ private fun SettingsPageContent(
                     onClick = { onNavigate(AppRoute.Subagents) },
                 )
                 ArrowPreference(
-                    title = stringResource(R.string.conversation_dock_characters),
-                    summary = stringResource(R.string.settings_characters_summary),
-                    onClick = { onNavigate(AppRoute.Characters) },
+                    title = "子代理看板",
+                    summary = "查看活跃子代理、运行历史与快捷派发",
+                    onClick = { onNavigate(AppRoute.SubagentDashboard) },
                 )
+            }
+        }
+
+        item(key = "section_extensions_automation_label") {
+            SettingsSubsectionLabel("自动化与密钥")
+        }
+        item(key = "section_extensions_automation") {
+            SettingsGroupCard {
                 ArrowPreference(
                     title = stringResource(R.string.route_scheduled_tasks),
                     summary = stringResource(R.string.settings_scheduled_tasks_summary),
@@ -561,19 +600,15 @@ private fun SettingsPageContent(
                 )
                 ArrowPreference(
                     title = "密钥保险箱",
-                    summary = "管理本地 AES-GCM 加密秘钥（仅工作流 HTTP/SHELL 使用）",
+                    summary = "工作流 HTTP/SHELL 使用的本地加密密钥",
                     onClick = { onNavigate(AppRoute.SecretVault) },
-                )
-                ArrowPreference(
-                    title = "原生网关",
-                    summary = "内置本地 OpenAI/Anthropic 网关（127.0.0.1:3425）",
-                    onClick = { onNavigate(AppRoute.LocalGateway) },
                 )
             }
         }
 
+        // ③ 工具与系统：工具入口 + 系统接管 / 圈选手势 + 权限与增强，去掉各自独立的大标题。
         item(key = "section_tools_title") {
-            SmallTitle(stringResource(R.string.ui_tool_a72ef1))
+            SmallTitle("工具与系统")
         }
         item(key = "section_tools") {
             SettingsGroupCard {
@@ -608,42 +643,8 @@ private fun SettingsPageContent(
             }
         }
 
-        item(key = "section_general_title") {
-            SmallTitle(stringResource(R.string.settings_general))
-        }
-        item(key = "section_general") {
-            SettingsGroupCard {
-                ArrowPreference(
-                    title = stringResource(R.string.appearance_title),
-                    summary = stringResource(R.string.settings_appearance_summary),
-                    onClick = { onNavigate(AppRoute.AppearanceSettings) },
-                )
-                ArrowPreference(
-                    title = stringResource(R.string.speech_settings_title),
-                    summary = stringResource(R.string.settings_speech_summary),
-                    onClick = { onNavigate(AppRoute.SpeechSettings) },
-                )
-                LanguagePreference(
-                    summary = stringResource(R.string.settings_language_summary),
-                )
-                SwitchPref(
-                    context = context,
-                    prefs = agentPrefs,
-                    title = stringResource(R.string.settings_keep_screen_on),
-                    summary = stringResource(R.string.settings_keep_screen_on_summary),
-                    key = Prefs.Keys.AGENT_KEEP_SCREEN_ON_ENABLED,
-                    history = enhancementHistory,
-                )
-                ArrowPreference(
-                    title = stringResource(R.string.data_backup_title),
-                    summary = stringResource(R.string.settings_data_backup_summary),
-                    onClick = { onNavigate(AppRoute.DataBackup) },
-                )
-            }
-        }
-
-        item(key = "section_assistant_takeover_title") {
-            SmallTitle(stringResource(R.string.ui_system_assistant_takes_over_f46043))
+        item(key = "section_assistant_takeover_label") {
+            SettingsSubsectionLabel("系统接管与手势")
         }
         item(key = "section_assistant_takeover") {
             SettingsGroupCard {
@@ -674,16 +675,7 @@ private fun SettingsPageContent(
                         summary = stringResource(R.string.settings_auto_default_assistant_summary),
                         key = Prefs.Keys.ASSISTANT_AUTO_CONFIG,
                     )
-                }
-            }
-        }
-
-        if (prefs != null || hasConnectedFramework) {
-            item(key = "section_circle_to_search_title") {
-                SmallTitle(stringResource(R.string.ui_search_in_one_turn_179584))
-            }
-            item(key = "section_circle_to_search") {
-                SettingsGroupCard {
+                    // 「一圈即搜」两个手势开关并入系统接管卡，避免独立的过短分组。
                     SwitchPref(
                         context = context,
                         prefs = prefs,
@@ -702,8 +694,8 @@ private fun SettingsPageContent(
             }
         }
 
-        item(key = "section_permissions_title") {
-            SmallTitle(stringResource(R.string.settings_permissions_enhancements))
+        item(key = "section_permissions_label") {
+            SettingsSubsectionLabel("权限与增强")
         }
         item(key = "section_permissions") {
             SettingsGroupCard {
@@ -754,8 +746,43 @@ private fun SettingsPageContent(
             }
         }
 
-        item(key = "section_about_title") {
-            SmallTitle(stringResource(R.string.ui_about_bed172))
+        // ④ 通用与关于：外观/语音/语言/常亮/备份 + 版本与更新合并到同一组。
+        item(key = "section_general_title") {
+            SmallTitle("通用与关于")
+        }
+        item(key = "section_general") {
+            SettingsGroupCard {
+                ArrowPreference(
+                    title = stringResource(R.string.appearance_title),
+                    summary = stringResource(R.string.settings_appearance_summary),
+                    onClick = { onNavigate(AppRoute.AppearanceSettings) },
+                )
+                ArrowPreference(
+                    title = stringResource(R.string.speech_settings_title),
+                    summary = stringResource(R.string.settings_speech_summary),
+                    onClick = { onNavigate(AppRoute.SpeechSettings) },
+                )
+                LanguagePreference(
+                    summary = stringResource(R.string.settings_language_summary),
+                )
+                SwitchPref(
+                    context = context,
+                    prefs = agentPrefs,
+                    title = stringResource(R.string.settings_keep_screen_on),
+                    summary = stringResource(R.string.settings_keep_screen_on_summary),
+                    key = Prefs.Keys.AGENT_KEEP_SCREEN_ON_ENABLED,
+                    history = enhancementHistory,
+                )
+                ArrowPreference(
+                    title = stringResource(R.string.data_backup_title),
+                    summary = stringResource(R.string.settings_data_backup_summary),
+                    onClick = { onNavigate(AppRoute.DataBackup) },
+                )
+            }
+        }
+
+        item(key = "section_about_label") {
+            SettingsSubsectionLabel("更新与支持")
         }
         item(key = "section_about") {
             SettingsGroupCard {
@@ -775,7 +802,7 @@ private fun SettingsPageContent(
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_update_feed_title),
-                    summary = updateFeedSummary,
+                    summary = updateFeedDisplaySummary,
                     onClick = {
                         updateFeedDraft = updateFeedUrl
                         showUpdateFeedDialog = true
@@ -795,7 +822,7 @@ private fun SettingsPageContent(
                 )
                 SwitchPreference(
                     title = "GitHub 下载加速",
-                    summary = "国内优先走镜像并发回落，失败自动切换直连",
+                    summary = "优先镜像下载，失败自动回退直连",
                     checked = githubMirrorEnabled,
                     enabled = updateFeedPrefs != null,
                     onCheckedChange = { enabled ->
@@ -887,6 +914,26 @@ private fun putStringSync(
     value: String,
 ): Boolean =
     runCatching { prefs.edit().putString(key, value).commit() }.getOrDefault(false)
+
+/** 首选项行内可单行放下的长 URL 上限，超过后收敛为「域名 + 末段路径」。 */
+private const val UPDATE_FEED_SUMMARY_MAX_CHARS = 38
+
+/**
+ * 精简更新源展示文本：
+ * `https://api.github.com/repos/Mangi-11/Eta/releases/latest` → `https://api.github.com/…/latest`。
+ * 无法解析成 URL 时退化为定长截断，保证首选项永远单行。
+ */
+private fun compactUpdateFeedSummary(text: String): String {
+    val trimmed = text.trim()
+    if (trimmed.length <= UPDATE_FEED_SUMMARY_MAX_CHARS) return trimmed
+    val fallback = trimmed.take(UPDATE_FEED_SUMMARY_MAX_CHARS - 1) + "…"
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return fallback
+    val host = uri.host?.takeIf { it.isNotBlank() } ?: return fallback
+    val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: "https"
+    val lastSegment = uri.pathSegments.lastOrNull { it.isNotBlank() }
+    val compact = if (lastSegment != null) "$scheme://$host/…/$lastSegment" else "$scheme://$host"
+    return if (compact.length <= UPDATE_FEED_SUMMARY_MAX_CHARS) compact else fallback
+}
 
 @Composable
 private fun PowerAssistantTarget.displayName(): String =

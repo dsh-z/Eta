@@ -1,6 +1,7 @@
 package io.github.mangi.eta.agent.gateway
 
 import android.content.Context
+import io.github.mangi.eta.data.provider.BuiltinProviders
 import java.net.Proxy
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -45,6 +46,7 @@ class LocalGatewayWebConsoleTest {
         context = RuntimeEnvironment.getApplication()
         configPrefs().edit().clear().commit()
         usagePrefs().edit().clear().commit()
+        workBuddyPrefs().edit().clear().commit()
         LocalGatewayRepository.resetForTests()
         LocalGatewayUsageStore.resetForTests()
         LocalGatewayRepository.init(context)
@@ -62,6 +64,7 @@ class LocalGatewayWebConsoleTest {
         if (::context.isInitialized) {
             configPrefs().edit().clear().commit()
             usagePrefs().edit().clear().commit()
+            workBuddyPrefs().edit().clear().commit()
         }
     }
 
@@ -175,6 +178,240 @@ class LocalGatewayWebConsoleTest {
         assertEquals(200, usage.status)
         assertEquals(OK_JSON, usage.body)
         assertEquals(listOf("clearUsage"), admin.calls.toList())
+    }
+
+    // ------------------------------------------------------------ 新增后台管理路由
+
+    @Test
+    fun newAdminEndpointsRejectMissingCredentials() {
+        val admin = FakeAdminHandler()
+        val baseUrl = startGateway(inboundApiKeyProvider = { INBOUND_KEY }, adminHandler = admin)
+
+        for (route in NEW_ADMIN_ROUTES) {
+            val response = call(baseUrl, route.method, route.path)
+            assertEquals("route=${route.method} ${route.path} must require auth", 401, response.status)
+        }
+        assertTrue("rejected requests must not reach admin handler: ${admin.calls}", admin.calls.isEmpty())
+    }
+
+    @Test
+    fun newAdminEndpointsServeHandlerPayloadWithBearerToken() {
+        val admin = FakeAdminHandler()
+        val baseUrl = startGateway(inboundApiKeyProvider = { INBOUND_KEY }, adminHandler = admin)
+        val auth = mapOf("Authorization" to "Bearer $INBOUND_KEY")
+
+        for (expectation in NEW_ADMIN_EXPECTATIONS) {
+            admin.calls.clear()
+            val response = call(baseUrl, expectation.method, expectation.path, headers = auth)
+            assertEquals(
+                "route=${expectation.method} ${expectation.path} should be served",
+                200,
+                response.status,
+            )
+            assertEquals(
+                "route=${expectation.method} ${expectation.path} body",
+                expectation.body,
+                response.body,
+            )
+            assertEquals(
+                "route=${expectation.method} ${expectation.path} should call the matching handler method",
+                listOf(expectation.handlerCall),
+                admin.calls.toList(),
+            )
+        }
+    }
+
+    // ------------------------------------------------------------ 预设供应商与添加供应商
+
+    @Test
+    fun providerPresetsExposeBuiltinPresetsWithoutLocalGateway() {
+        val handler = DefaultLocalGatewayAdminHandler(context)
+
+        val payload = JSONObject(handler.providerPresetsJson())
+        val presets = payload.getJSONArray("presets")
+        assertTrue("presets should not be empty", presets.length() > 0)
+        val ids = buildList {
+            for (index in 0 until presets.length()) {
+                val preset = presets.getJSONObject(index)
+                add(preset.getString("id"))
+                assertTrue("preset name should not be blank", preset.getString("name").isNotBlank())
+                assertTrue("preset baseUrl should not be blank", preset.getString("baseUrl").isNotBlank())
+                assertTrue("preset protocol should not be blank", preset.getString("protocol").isNotBlank())
+                // getJSONArray 校验 models 字段始终是数组形状。
+                preset.getJSONArray("models")
+            }
+        }
+        assertFalse(
+            "local gateway preset must be excluded: $ids",
+            ids.contains(BuiltinProviders.LOCAL_GATEWAY_ID),
+        )
+        payload.getJSONArray("existingProviders")
+    }
+
+    @Test
+    fun addCustomProvidersCreatesModelGroupsAndAutoGroupAndRedactsApiKey() {
+        val handler = DefaultLocalGatewayAdminHandler(context)
+        val payload = """
+            {
+              "mode": "custom",
+              "name": "测试渠道",
+              "protocol": "openai",
+              "baseUrl": "https://api.example.com/v1",
+              "apiKey": "sk-custom-secret",
+              "models": ["gpt-a", "gpt-b"],
+              "createPerModelGroup": true,
+              "joinAutoGroup": true
+            }
+        """.trimIndent()
+
+        val result = handler.addProviders(payload)
+
+        assertTrue("custom provider should be added: ${result.exceptionOrNull()?.message}", result.isSuccess)
+        val redactedRaw = result.getOrThrow()
+        assertFalse("raw apiKey must never leak: $redactedRaw", redactedRaw.contains("sk-custom-secret"))
+        val groups = JSONObject(redactedRaw).getJSONArray("groups")
+        val groupByModel = buildMap {
+            for (index in 0 until groups.length()) {
+                val group = groups.getJSONObject(index)
+                put(group.getString("virtualModel"), group)
+            }
+        }
+        assertEquals(setOf("gpt-a", "gpt-b", "magpie-auto"), groupByModel.keys)
+        assertEquals(listOf("gpt-a"), groupNodeModelIds(groupByModel.getValue("gpt-a")))
+        assertEquals(listOf("gpt-b"), groupNodeModelIds(groupByModel.getValue("gpt-b")))
+        assertEquals(
+            listOf("gpt-a", "gpt-b"),
+            groupNodeModelIds(groupByModel.getValue("magpie-auto")),
+        )
+        groupByModel.values.forEach { group ->
+            val nodes = group.getJSONArray("nodes")
+            for (index in 0 until nodes.length()) {
+                assertEquals(
+                    "redacted config should mask static apiKey",
+                    REDACTED_SECRET,
+                    nodes.getJSONObject(index).getString("apiKey"),
+                )
+            }
+        }
+
+        // 持久化配置仍保留真实 Key，供网关实际转发时使用。
+        val persisted = LocalGatewayRepository.currentConfig(context)
+        assertEquals(setOf("gpt-a", "gpt-b", "magpie-auto"), persisted.groups.map { it.virtualModel }.toSet())
+        assertTrue(persisted.groups.flatMap { it.nodes }.all { it.apiKey == "sk-custom-secret" })
+    }
+
+    // ------------------------------------------------------------ 路由模拟与清除冷却
+
+    @Test
+    fun resolveRoutingReportsCandidateStatusesAndClearCooldownResetsCircuit() {
+        saveConfig(
+            LocalGatewayConfig(
+                preferredPort = 3425,
+                groups = listOf(
+                    GatewayRouteGroup(
+                        virtualModel = "gpt-4o-mini",
+                        nodes = listOf(
+                            node("exact-ok", modelId = "gpt-4o-mini"),
+                            node("exact-open", modelId = "gpt-4o-mini"),
+                        ),
+                    ),
+                    GatewayRouteGroup(
+                        virtualModel = "claude-*",
+                        nodes = listOf(
+                            node("wild-ok", modelId = "claude-sonnet-4"),
+                            node("wild-off", modelId = "claude-sonnet-4", enabled = false),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        LocalGatewayRepository.markNodeFailed("exact-open", cooldownMs = 60_000L)
+        val handler = DefaultLocalGatewayAdminHandler(context)
+
+        val exact = JSONObject(handler.resolveRouting("""{"virtualModel":"gpt-4o-mini"}""").getOrThrow())
+        assertTrue(exact.getBoolean("ok"))
+        assertTrue(exact.getBoolean("matched"))
+        assertEquals("exact", exact.getString("matchType"))
+        assertEquals("gpt-4o-mini", exact.getJSONObject("group").getString("virtualModel"))
+        assertEquals(2, exact.getJSONObject("group").getInt("nodeCount"))
+        assertEquals("available", candidateById(exact, "exact-ok").getString("status"))
+        assertTrue(candidateById(exact, "exact-ok").getBoolean("available"))
+        val openCandidate = candidateById(exact, "exact-open")
+        assertEquals("circuit_open", openCandidate.getString("status"))
+        assertFalse(openCandidate.getBoolean("available"))
+        assertEquals("OPEN", openCandidate.getString("circuitState"))
+
+        val wildcard = JSONObject(handler.resolveRouting("""{"virtualModel":"claude-sonnet-4"}""").getOrThrow())
+        assertTrue(wildcard.getBoolean("matched"))
+        assertEquals("wildcard", wildcard.getString("matchType"))
+        assertEquals("claude-*", wildcard.getJSONObject("group").getString("virtualModel"))
+        assertEquals("available", candidateById(wildcard, "wild-ok").getString("status"))
+        assertTrue(candidateById(wildcard, "wild-ok").getBoolean("available"))
+        val disabledCandidate = candidateById(wildcard, "wild-off")
+        assertEquals("disabled", disabledCandidate.getString("status"))
+        assertFalse(disabledCandidate.getBoolean("available"))
+
+        val cleared = handler.clearNodeCooldown("""{"nodeId":"exact-open"}""")
+        assertTrue("clearNodeCooldown should succeed: ${cleared.exceptionOrNull()?.message}", cleared.isSuccess)
+        assertTrue(JSONObject(cleared.getOrThrow()).getBoolean("ok"))
+        assertEquals(GatewayCircuitState.CLOSED, LocalGatewayRepository.circuitSnapshot("exact-open").state)
+
+        val afterClear = JSONObject(handler.resolveRouting("""{"virtualModel":"gpt-4o-mini"}""").getOrThrow())
+        val recovered = candidateById(afterClear, "exact-open")
+        assertEquals("available", recovered.getString("status"))
+        assertTrue(recovered.getBoolean("available"))
+        assertEquals("CLOSED", recovered.getString("circuitState"))
+    }
+
+    // ------------------------------------------------------------ WorkBuddy 后台状态查询
+
+    @Test
+    fun workBuddyAdminQueriesReturnStableStructuresWithoutThrowing() {
+        val handler = DefaultLocalGatewayAdminHandler(context)
+
+        val emptySessions = JSONObject(handler.workBuddySessionsJson())
+        assertTrue(emptySessions.has("sessions"))
+        assertEquals(0, emptySessions.getJSONArray("sessions").length())
+
+        val nowMs = System.currentTimeMillis()
+        WorkBuddyAuthStore.upsertSession(
+            context,
+            WorkBuddySession(
+                id = "workbuddy:u1",
+                siteId = "workbuddy",
+                uid = "u1",
+                nickname = "",
+                accessToken = "secret-access-token",
+                refreshToken = "secret-refresh-token",
+                expiresAtMs = nowMs + 3_600_000L,
+                models = listOf("model-a", "model-b"),
+                updatedAtMs = nowMs,
+            ),
+        )
+
+        val sessionsRaw = handler.workBuddySessionsJson()
+        assertFalse("access token must never leak: $sessionsRaw", sessionsRaw.contains("secret-access-token"))
+        assertFalse("refresh token must never leak: $sessionsRaw", sessionsRaw.contains("secret-refresh-token"))
+        val sessions = JSONObject(sessionsRaw).getJSONArray("sessions")
+        assertEquals(1, sessions.length())
+        val session = sessions.getJSONObject(0)
+        assertEquals("workbuddy:u1", session.getString("id"))
+        assertEquals("workbuddy", session.getString("site"))
+        assertEquals("u1", session.getString("uid"))
+        assertEquals("u1", session.getString("label"))
+        assertFalse(session.getBoolean("expired"))
+        assertEquals(2, session.getInt("modelCount"))
+        assertEquals(listOf("model-a", "model-b"), session.getJSONArray("models").let { array ->
+            (0 until array.length()).map { array.getString(it) }
+        })
+
+        val missing = JSONObject(handler.workBuddyAuthStatusJson("missing"))
+        assertEquals("not_found", missing.getString("status"))
+        assertTrue("missing pendingId should explain itself", missing.getString("message").isNotBlank())
+        assertEquals("", missing.getString("sessionId"))
+        assertEquals(0, missing.getInt("modelCount"))
+        // 空白 pendingId 同样应稳定返回 not_found 而不是抛异常。
+        assertEquals("not_found", JSONObject(handler.workBuddyAuthStatusJson("  ")).getString("status"))
     }
 
     // ------------------------------------------------------------ 配置脱敏与占位符回填
@@ -304,6 +541,38 @@ class LocalGatewayWebConsoleTest {
         LocalGatewayRepository.saveConfig(context, config)
     }
 
+    private fun node(
+        id: String,
+        modelId: String,
+        enabled: Boolean = true,
+    ): GatewayUpstreamNode = GatewayUpstreamNode(
+        id = id,
+        name = "节点-$id",
+        baseUrl = "https://example.com/v1",
+        apiKey = "sk-$id",
+        modelId = modelId,
+        protocol = "openai",
+        enabled = enabled,
+    )
+
+    private fun candidateById(payload: JSONObject, nodeId: String): JSONObject {
+        val candidates = payload.getJSONArray("candidates")
+        for (index in 0 until candidates.length()) {
+            val candidate = candidates.getJSONObject(index)
+            if (candidate.getString("nodeId") == nodeId) return candidate
+        }
+        throw AssertionError("candidate $nodeId not found in $payload")
+    }
+
+    private fun groupNodeModelIds(group: JSONObject): List<String> {
+        val nodes = group.getJSONArray("nodes")
+        return buildList {
+            for (index in 0 until nodes.length()) {
+                add(nodes.getJSONObject(index).getString("modelId"))
+            }
+        }
+    }
+
     private fun fullConfig(inboundKey: String, nodeKey: String): LocalGatewayConfig = LocalGatewayConfig(
         preferredPort = 3425,
         inboundApiKey = inboundKey,
@@ -335,9 +604,21 @@ class LocalGatewayWebConsoleTest {
     private fun usagePrefs() =
         context.getSharedPreferences(LocalGatewayUsageStore.PREFERENCES_NAME, Context.MODE_PRIVATE)
 
+    private fun workBuddyPrefs() =
+        context.getSharedPreferences(WorkBuddyAuthStore.PREFERENCES_NAME, Context.MODE_PRIVATE)
+
     private data class HttpResponse(val status: Int, val contentType: String, val body: String)
 
     private data class AdminExpectation(val path: String, val handlerCall: String, val body: String)
+
+    private data class AdminRoute(val method: String, val path: String)
+
+    private data class AdminDispatchExpectation(
+        val method: String,
+        val path: String,
+        val handlerCall: String,
+        val body: String,
+    )
 
     /** 记录路由命中的轻量管理委托；只关心方法是否被调用，不碰仓库状态。 */
     private class FakeAdminHandler : LocalGatewayAdminHandler {
@@ -371,6 +652,38 @@ class LocalGatewayWebConsoleTest {
             calls += "clearUsage"
         }
 
+        override fun providerPresetsJson(): String = record("providerPresetsJson", """{"scope":"presets"}""")
+
+        override fun addProviders(rawJson: String): Result<String> {
+            calls += "addProviders"
+            return Result.success("""{"scope":"providers-add"}""")
+        }
+
+        override fun syncToEtaJson(): Result<String> {
+            calls += "syncToEtaJson"
+            return Result.success("""{"scope":"sync-to-eta"}""")
+        }
+
+        override fun clearNodeCooldown(rawJson: String): Result<String> {
+            calls += "clearNodeCooldown"
+            return Result.success("""{"scope":"clear-cooldown"}""")
+        }
+
+        override fun resolveRouting(rawJson: String): Result<String> {
+            calls += "resolveRouting"
+            return Result.success("""{"scope":"resolve"}""")
+        }
+
+        override fun workBuddySessionsJson(): String = record("workBuddySessionsJson", """{"sessions":[]}""")
+
+        override fun startWorkBuddyAuth(rawJson: String): Result<String> {
+            calls += "startWorkBuddyAuth"
+            return Result.success("""{"scope":"wb-auth-start"}""")
+        }
+
+        override fun workBuddyAuthStatusJson(pendingId: String): String =
+            record("workBuddyAuthStatusJson:$pendingId", """{"pendingId":"$pendingId"}""")
+
         private fun record(name: String, body: String): String {
             calls += name
             return body
@@ -393,6 +706,66 @@ class LocalGatewayWebConsoleTest {
             "/v1/gateway/admin/config",
             "/v1/gateway/admin/logs",
             "/v1/gateway/admin/usage",
+        )
+        val NEW_ADMIN_ROUTES = listOf(
+            AdminRoute("GET", "/v1/gateway/admin/providers/presets"),
+            AdminRoute("POST", "/v1/gateway/admin/providers/add"),
+            AdminRoute("POST", "/v1/gateway/admin/sync-to-eta"),
+            AdminRoute("POST", "/v1/gateway/admin/nodes/clear-cooldown"),
+            AdminRoute("POST", "/v1/gateway/admin/routing/resolve"),
+            AdminRoute("GET", "/v1/gateway/admin/workbuddy/sessions"),
+            AdminRoute("POST", "/v1/gateway/admin/workbuddy/auth/start"),
+            AdminRoute("GET", "/v1/gateway/admin/workbuddy/auth/status?pendingId=p1"),
+        )
+        val NEW_ADMIN_EXPECTATIONS = listOf(
+            AdminDispatchExpectation(
+                "GET",
+                "/v1/gateway/admin/providers/presets",
+                "providerPresetsJson",
+                """{"scope":"presets"}""",
+            ),
+            AdminDispatchExpectation(
+                "POST",
+                "/v1/gateway/admin/providers/add",
+                "addProviders",
+                """{"scope":"providers-add"}""",
+            ),
+            AdminDispatchExpectation(
+                "POST",
+                "/v1/gateway/admin/sync-to-eta",
+                "syncToEtaJson",
+                """{"scope":"sync-to-eta"}""",
+            ),
+            AdminDispatchExpectation(
+                "POST",
+                "/v1/gateway/admin/nodes/clear-cooldown",
+                "clearNodeCooldown",
+                """{"scope":"clear-cooldown"}""",
+            ),
+            AdminDispatchExpectation(
+                "POST",
+                "/v1/gateway/admin/routing/resolve",
+                "resolveRouting",
+                """{"scope":"resolve"}""",
+            ),
+            AdminDispatchExpectation(
+                "GET",
+                "/v1/gateway/admin/workbuddy/sessions",
+                "workBuddySessionsJson",
+                """{"sessions":[]}""",
+            ),
+            AdminDispatchExpectation(
+                "POST",
+                "/v1/gateway/admin/workbuddy/auth/start",
+                "startWorkBuddyAuth",
+                """{"scope":"wb-auth-start"}""",
+            ),
+            AdminDispatchExpectation(
+                "GET",
+                "/v1/gateway/admin/workbuddy/auth/status?pendingId=p1",
+                "workBuddyAuthStatusJson:p1",
+                """{"pendingId":"p1"}""",
+            ),
         )
         val JSON_MEDIA_TYPE = "application/json".toMediaType()
     }

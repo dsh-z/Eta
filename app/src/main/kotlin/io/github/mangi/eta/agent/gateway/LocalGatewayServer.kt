@@ -222,6 +222,48 @@ internal class LocalGatewayServer(
                             it.clearUsage()
                             OK_JSON
                         }
+                    request.method == "GET" && path == "/v1/gateway/admin/providers/presets" ->
+                        respondAdmin(output, parsed.keepAlive) { it.providerPresetsJson() }
+                    request.method == "POST" && path == "/v1/gateway/admin/providers/add" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.addProviders(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/sync-to-eta" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.syncToEtaJson()
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/nodes/clear-cooldown" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.clearNodeCooldown(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/routing/resolve" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.resolveRouting(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "GET" && path == "/v1/gateway/admin/workbuddy/sessions" ->
+                        respondAdmin(output, parsed.keepAlive) { it.workBuddySessionsJson() }
+                    request.method == "POST" && path == "/v1/gateway/admin/workbuddy/auth/start" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.startWorkBuddyAuth(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "GET" && path == "/v1/gateway/admin/workbuddy/auth/status" ->
+                        respondAdmin(output, parsed.keepAlive) { handler ->
+                            handler.workBuddyAuthStatusJson(
+                                queryParameter(request.query, "pendingId").orEmpty(),
+                            )
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/workbuddy/sessions/refresh" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.refreshWorkBuddySession(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/workbuddy/sessions/sync" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.syncWorkBuddySession(request.body.toString(Charsets.UTF_8))
+                        }
+                    request.method == "POST" && path == "/v1/gateway/admin/workbuddy/sessions/delete" ->
+                        respondAdminMutation(output, parsed.keepAlive) { handler ->
+                            handler.deleteWorkBuddySession(request.body.toString(Charsets.UTF_8))
+                        }
                     request.method == "GET" && path == "/health" -> {
                         val body = if (isHealthProbeRequest(request)) {
                             probeResultsJson(probeNodes())
