@@ -10,6 +10,7 @@ import io.github.mangi.eta.data.provider.CommunityCatalogParser
 import io.github.mangi.eta.data.provider.CommunityCatalogSource
 import io.github.mangi.eta.data.provider.ModelCostProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -333,6 +334,120 @@ class TokenUsageAnalyticsRepositoryTest {
         assertTrue(markdown.contains("模型, 带逗号"))
         assertTrue(csv.contains("模型,\"模型, 带逗号\""))
         assertTrue(csv.contains("日期趋势"))
+    }
+
+    @Test
+    fun filteredExportScopesReportToSelectedConversations() {
+        val now = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 10, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val paidModel = Model(id = "paid", modelId = "test/paid", displayName = "付费模型")
+        val freeModel = Model(id = "free", modelId = "workbuddy-ai/hy4flash-free", displayName = "免费模型")
+        val pricing = ModelCostProfile(inputPerMillionUsd = 1.0, outputPerMillionUsd = 2.0)
+        fun row(id: String, title: String, modelId: String, input: Int) = ConversationUsageRow(
+            conversationId = id,
+            conversationTitle = title,
+            updatedAt = now,
+            modelId = modelId,
+            projectId = null,
+            inputTokens = input,
+            outputTokens = 0,
+            reasoningTokens = null,
+            cachedTokens = 0,
+            cacheWriteTokens = 0,
+            decodeMs = null,
+            decodeTokens = null,
+        )
+        val snapshot = TokenUsageAnalyticsRepository.aggregate(
+            rows = listOf(
+                row("c-keep", "保留的会话", "paid", 1_000_000),
+                row("c-drop", "被筛掉的会话", "free", 500_000),
+            ),
+            modelsByLocalId = mapOf(paidModel.id to paidModel, freeModel.id to freeModel),
+            projectsById = emptyMap(),
+            pricingIndex = mapOf("test/paid" to pricing),
+            nowMillis = now,
+        )
+
+        // 模拟面板筛选：只保留付费会话
+        val filtered = snapshot.allConversations.filter { it.conversationId == "c-keep" }
+        assertEquals(1, filtered.size)
+
+        val csv = TokenUsageAnalyticsRepository.formatUsageReportCsv(
+            snapshot = snapshot,
+            currency = UsageCurrency.USD,
+            conversations = filtered,
+            filterLabel = "搜索 \"保留\"",
+        )
+        assertTrue(csv.contains("筛选范围"))
+        assertTrue(csv.contains("保留的会话"))
+        assertFalse(csv.contains("被筛掉的会话"))
+        // 筛选后 KPI 只统计保留会话：1,000,000 tok × 1.0 USD/M = 1.0 USD
+        assertTrue(csv.contains("筛选汇总"))
+        assertTrue(csv.contains("1.0000"))
+        assertFalse(csv.contains("日期趋势"))
+
+        val markdown = TokenUsageAnalyticsRepository.formatUsageReportMarkdown(
+            snapshot = snapshot,
+            currency = UsageCurrency.USD,
+            rangeLabel = "当前区间",
+            conversations = filtered,
+            filterLabel = "搜索 \"保留\"",
+        )
+        assertTrue(markdown.contains("筛选：搜索 \"保留\"（1 个会话）"))
+        assertTrue(markdown.contains("## 会话明细"))
+        assertTrue(markdown.contains("保留的会话"))
+        assertFalse(markdown.contains("被筛掉的会话"))
+        assertTrue(markdown.contains("- 会话数 / 轮次：1 / 1"))
+        assertTrue(markdown.contains("- 总 Token：1000000"))
+    }
+
+    @Test
+    fun filteredExportWithEmptySelectionStillLabelsFilter() {
+        val now = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 10, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val model = Model(id = "m1", modelId = "test/model", displayName = "模型")
+        val snapshot = TokenUsageAnalyticsRepository.aggregate(
+            rows = listOf(
+                ConversationUsageRow(
+                    conversationId = "c1",
+                    conversationTitle = "会话",
+                    updatedAt = now,
+                    modelId = "m1",
+                    projectId = null,
+                    inputTokens = 100,
+                    outputTokens = 0,
+                    reasoningTokens = null,
+                    cachedTokens = 0,
+                    cacheWriteTokens = 0,
+                    decodeMs = null,
+                    decodeTokens = null,
+                ),
+            ),
+            modelsByLocalId = mapOf("m1" to model),
+            projectsById = emptyMap(),
+            pricingIndex = emptyMap(),
+            nowMillis = now,
+        )
+
+        // 筛选结果为空时仍应输出可辨识的空账单，而不是回退成全量数据。
+        val csv = TokenUsageAnalyticsRepository.formatUsageReportCsv(
+            snapshot = snapshot,
+            currency = UsageCurrency.CNY,
+            conversations = emptyList(),
+            filterLabel = "无匹配会话",
+        )
+        assertTrue(csv.contains("筛选范围"))
+        assertTrue(csv.contains("无匹配会话"))
+        assertFalse(csv.contains("日期趋势"))
+
+        // 不传新参数时保持旧行为，向后兼容。
+        val legacyCsv = TokenUsageAnalyticsRepository.formatUsageReportCsv(snapshot, UsageCurrency.CNY)
+        assertTrue(legacyCsv.contains("日期趋势"))
+        assertFalse(legacyCsv.contains("筛选范围"))
     }
 
     @Test

@@ -35,6 +35,8 @@ internal data class GeneratedImageRecord(
     val model: String = "",
     val backend: String = "",
     val createdAt: Long = System.currentTimeMillis(),
+    /** 收藏标记：旧版 `index.json` 缺失该字段时反序列化为 false，保证向后兼容。 */
+    val favorite: Boolean = false,
 )
 
 internal data class GeneratedImageBatchInput(
@@ -187,21 +189,24 @@ internal object GeneratedImageStore {
                 }
                 ?.sortedByDescending { it.lastModified() }
                 .orEmpty()
-                .map { file ->
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    runCatching { BitmapFactory.decodeFile(file.absolutePath, bounds) }
-                    GeneratedImageRecord(
-                        id = file.nameWithoutExtension,
-                        filePath = file.absolutePath,
-                        mimeType = mimeForExtension(file.extension),
-                        width = bounds.outWidth.coerceAtLeast(0),
-                        height = bounds.outHeight.coerceAtLeast(0),
-                        bytes = file.length(),
-                        createdAt = file.lastModified(),
-                    )
-                }
+                .map { file -> recordForOrphanFile(file) }
             (indexed + orphanFiles).sortedByDescending { it.createdAt }
         }
+    }
+
+    /** 为索引缺失但文件仍在的「孤儿图」合成一条记录，收藏等操作可据此补写索引。 */
+    private fun recordForOrphanFile(file: File): GeneratedImageRecord {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(file.absolutePath, bounds) }
+        return GeneratedImageRecord(
+            id = file.nameWithoutExtension,
+            filePath = file.absolutePath,
+            mimeType = mimeForExtension(file.extension),
+            width = bounds.outWidth.coerceAtLeast(0),
+            height = bounds.outHeight.coerceAtLeast(0),
+            bytes = file.length(),
+            createdAt = file.lastModified(),
+        )
     }
 
     fun findById(context: Context, id: String): GeneratedImageRecord? {
@@ -215,13 +220,63 @@ internal object GeneratedImageStore {
         val dir = storageDir(context)
         return synchronized(indexLock) {
             val file = File(filePath)
+            val root = runCatching { dir.canonicalFile }.getOrNull() ?: return@synchronized false
+            val target = runCatching { file.canonicalFile }.getOrNull() ?: return@synchronized false
+            val withinManagedDir =
+                target.path.startsWith(root.path + File.separator) &&
+                    target.name != INDEX_FILE &&
+                    !target.name.endsWith(".tmp") &&
+                    !target.name.endsWith(".bak") &&
+                    !target.name.endsWith(".new")
+            if (!withinManagedDir) return@synchronized false
             val deleted = if (file.exists()) file.delete() else true
             if (!deleted) return@synchronized false
-            val removedIds = readIndexLocked(dir).filter { it.filePath == filePath }.mapTo(HashSet()) { it.id }
-            val remaining = readIndexLocked(dir).filterNot { it.filePath == filePath }
+            val records = readIndexLocked(dir)
+            val removedIds = records.filter { it.filePath == filePath }.mapTo(HashSet()) { it.id }
+            val remaining = records.filterNot { it.filePath == filePath }
             runCatching { writeIndexAtomicLocked(dir, remaining) }.isSuccess.also { ok ->
                 if (ok) latestBySession.entries.removeIf { it.value in removedIds }
             }
+        }
+    }
+
+    /**
+     * 切换指定图片的收藏状态，返回是否切换成功；记录不存在或索引写入失败时返回 false。
+     *
+     * 只改写索引中的 `favorite` 字段，图片原文件与其他元数据保持不变；
+     * 索引通过 `AtomicFile` 原子提交，避免与批量入库 / 删除并发交错时写出半截 JSON。
+     * 索引缺失但文件仍在的「孤儿图」会先补一条记录再收藏，避免星标点了没反应。
+     * 调用方刷新 [listRecords] 即可拿到切换后的真实状态。
+     */
+    fun toggleFavorite(context: Context, id: String): Boolean {
+        val trimmed = id.trim()
+        if (trimmed.isEmpty()) return false
+        val dir = storageDir(context)
+        return synchronized(indexLock) {
+            val records = readIndexLocked(dir)
+            val index = records.indexOfFirst { it.id == trimmed }
+            val base = if (index >= 0) {
+                records
+            } else {
+                val orphan = dir.listFiles()
+                    ?.firstOrNull {
+                        it.isFile &&
+                            it.nameWithoutExtension == trimmed &&
+                            it.name != INDEX_FILE &&
+                            !it.name.endsWith(".tmp") &&
+                            !it.name.endsWith(".bak") &&
+                            !it.name.endsWith(".new")
+                    }
+                    ?.let { recordForOrphanFile(it) }
+                    ?: return@synchronized false
+                records + orphan
+            }
+            val targetIndex = if (index >= 0) index else base.lastIndex
+            val nextFavorite = !base[targetIndex].favorite
+            val updated = base.toMutableList().apply {
+                this[targetIndex] = this[targetIndex].copy(favorite = nextFavorite)
+            }
+            runCatching { writeIndexAtomicLocked(dir, updated) }.isSuccess
         }
     }
 

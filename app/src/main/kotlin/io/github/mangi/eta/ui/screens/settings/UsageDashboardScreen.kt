@@ -108,6 +108,8 @@ internal fun UsageDashboardScreen(
     var showQuotaDialog by remember { mutableStateOf(false) }
     var showThemeCustomizer by remember { mutableStateOf(false) }
     var pricingRevision by remember { mutableIntStateOf(0) }
+    // 默认跟随筛选：只要面板存在任一筛选条件，导出即按「仅当前筛选」生成所见即所得账单。
+    var exportOnlyFiltered by remember { mutableStateOf(true) }
 
     LaunchedEffect(selectedRange, customDateMillis, pricingRevision) {
         loading = true
@@ -166,6 +168,15 @@ internal fun UsageDashboardScreen(
         }
     }
 
+    // 是否存在真正收窄会话列表的筛选条件（排序与搜索空串不算），决定「仅当前筛选」是否实际生效。
+    val hasActiveFilter = selectedDayKey != null ||
+        selectedTool != null ||
+        selectedCommand != null ||
+        selectedSkill != null ||
+        selectedProjectKey != null ||
+        coverageFilter != ConversationCoverageFilter.ALL ||
+        searchQuery.isNotBlank()
+
     ScaffoldPage(
         title = stringResource(R.string.usage_dashboard_title),
         onBack = onBack,
@@ -189,6 +200,14 @@ internal fun UsageDashboardScreen(
                     active = true,
                     onClick = { useCny = !useCny },
                 )
+                // 只有存在筛选条件时才提供「仅筛选 / 全量」口径切换，避免无筛选时出现无意义开关。
+                if (hasActiveFilter) {
+                    UsageTopActionPill(
+                        text = if (exportOnlyFiltered) "仅筛选" else "全量",
+                        active = exportOnlyFiltered,
+                        onClick = { exportOnlyFiltered = !exportOnlyFiltered },
+                    )
+                }
                 UsageTopActionPill(
                     active = showExportActions,
                     onClick = { showExportActions = !showExportActions },
@@ -256,43 +275,112 @@ internal fun UsageDashboardScreen(
         if (current != null && current.totalTokens > 0L) {
             item(key = "export_bar") {
                 AnimatedVisibility(visible = showExportActions) {
-                    Row(
+                    val currency = if (useCny) UsageCurrency.CNY else UsageCurrency.USD
+                    val rangeLabel = customDateLabel ?: "当前区间"
+                    // 勾选「仅当前筛选」且确有筛选条件时，导出与面板会话列表完全一致；否则保持全量账单。
+                    val useFiltered = exportOnlyFiltered && hasActiveFilter
+                    val scopedConversations = if (useFiltered) filteredConversations else emptyList()
+                    val filterLabel = if (useFiltered) {
+                        buildExportFilterLabel(
+                            selectedDayKey = selectedDayKey,
+                            selectedTool = selectedTool,
+                            selectedCommand = selectedCommand,
+                            selectedSkill = selectedSkill,
+                            selectedProjectKey = selectedProjectKey,
+                            projectName = current.allConversations.firstOrNull { (it.projectId ?: "__ungrouped__") == selectedProjectKey }?.projectName,
+                            coverageFilter = coverageFilter,
+                            searchQuery = searchQuery,
+                        )
+                    } else {
+                        null
+                    }
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp)
                             .padding(bottom = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ExportActionChip(
-                            label = "复制 Markdown 账单",
-                            symbol = MiuixIcons.Symbol.Document,
-                            onClick = {
-                                @Suppress("DEPRECATION")
-                                clipboard.setText(
-                                    AnnotatedString(TokenUsageAnalyticsRepository.formatUsageReportMarkdown(current, if (useCny) UsageCurrency.CNY else UsageCurrency.USD, customDateLabel ?: "当前区间")),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (hasActiveFilter) {
+                                DshTagBadge(
+                                    text = if (useFiltered) "仅当前筛选" else "全量账单",
+                                    color = if (useFiltered) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    selected = useFiltered,
+                                    onClick = { exportOnlyFiltered = !exportOnlyFiltered },
                                 )
-                                Toast.makeText(context, "已复制 Markdown 账单报告", Toast.LENGTH_SHORT).show()
-                                showExportActions = false
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        ExportActionChip(
-                            label = "分享 / 保存 CSV 文件",
-                            symbol = MiuixIcons.Symbol.Copy,
-                            onClick = {
-                                @Suppress("DEPRECATION")
-                                val csv = TokenUsageAnalyticsRepository.formatUsageReportCsv(current, if (useCny) UsageCurrency.CNY else UsageCurrency.USD)
-                                runCatching {
-                                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/csv"
-                                        putExtra(Intent.EXTRA_TEXT, csv)
-                                        putExtra(Intent.EXTRA_TITLE, "Eta Token 账单.csv")
-                                    }, "分享 CSV 账单"))
-                                }.onFailure { Toast.makeText(context, "当前没有可用的分享应用", Toast.LENGTH_SHORT).show() }
-                                showExportActions = false
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                            } else {
+                                DshTagBadge(
+                                    text = "全量账单",
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    selected = false,
+                                )
+                            }
+                            Text(
+                                text = if (useFiltered) {
+                                    "将导出 ${filteredConversations.size} 个会话"
+                                } else {
+                                    "将导出全部 ${current.allConversations.size} 个会话"
+                                },
+                                style = MiuixTheme.textStyles.footnote2,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ExportActionChip(
+                                label = "复制 Markdown 账单",
+                                symbol = MiuixIcons.Symbol.Document,
+                                onClick = {
+                                    @Suppress("DEPRECATION")
+                                    clipboard.setText(
+                                        AnnotatedString(
+                                            TokenUsageAnalyticsRepository.formatUsageReportMarkdown(
+                                                snapshot = current,
+                                                currency = currency,
+                                                rangeLabel = rangeLabel,
+                                                conversations = scopedConversations,
+                                                filterLabel = filterLabel,
+                                            ),
+                                        ),
+                                    )
+                                    Toast.makeText(context, "已复制 Markdown 账单报告", Toast.LENGTH_SHORT).show()
+                                    showExportActions = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                            ExportActionChip(
+                                label = "分享 / 保存 CSV 文件",
+                                symbol = MiuixIcons.Symbol.Copy,
+                                onClick = {
+                                    @Suppress("DEPRECATION")
+                                    val csv = TokenUsageAnalyticsRepository.formatUsageReportCsv(
+                                        snapshot = current,
+                                        currency = currency,
+                                        conversations = scopedConversations,
+                                        filterLabel = filterLabel,
+                                    )
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/csv"
+                                            putExtra(Intent.EXTRA_TEXT, csv)
+                                            putExtra(Intent.EXTRA_TITLE, "Eta Token 账单.csv")
+                                        }, "分享 CSV 账单"))
+                                    }.onFailure { Toast.makeText(context, "当前没有可用的分享应用", Toast.LENGTH_SHORT).show() }
+                                    showExportActions = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -584,4 +672,34 @@ internal fun UsageDashboardScreen(
         visible = showThemeCustomizer,
         onDismiss = { showThemeCustomizer = false },
     )
+}
+
+/**
+ * 把当前生效的筛选条件拼成一行人类可读标签，写入导出账单的「筛选」字段，
+ * 便于把 Markdown/CSV 转发给他人时仍能看清账单口径。
+ */
+private fun buildExportFilterLabel(
+    selectedDayKey: String?,
+    selectedTool: String?,
+    selectedCommand: String?,
+    selectedSkill: String?,
+    selectedProjectKey: String?,
+    projectName: String?,
+    coverageFilter: ConversationCoverageFilter,
+    searchQuery: String,
+): String {
+    val parts = buildList<String> {
+        selectedDayKey?.let { add("日期 $it") }
+        selectedTool?.let { add("工具 $it") }
+        selectedCommand?.let { add("命令 $it") }
+        selectedSkill?.let { add("技能 $it") }
+        selectedProjectKey?.let { add("项目 ${projectName ?: if (it == "__ungrouped__") "未分组" else it}") }
+        when (coverageFilter) {
+            ConversationCoverageFilter.ALL -> Unit
+            ConversationCoverageFilter.WITH_TOOLS -> add("含工具调用")
+            ConversationCoverageFilter.HIGH_CONTEXT -> add("高上下文占用")
+        }
+        searchQuery.trim().takeIf { it.isNotEmpty() }?.let { add("搜索 \"$it\"") }
+    }
+    return if (parts.isEmpty()) "全部会话" else parts.joinToString(" · ")
 }

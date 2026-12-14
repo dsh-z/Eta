@@ -1007,46 +1007,180 @@ internal object TokenUsageAnalyticsRepository {
         return Triple(cells, activeDays, streak)
     }
 
-    internal fun formatUsageReportCsv(snapshot: TokenUsageAnalyticsSnapshot, currency: UsageCurrency): String = buildString {
+    /** 向后兼容的全量导出：等价于不传会话明细与筛选标签。 */
+    internal fun formatUsageReportCsv(snapshot: TokenUsageAnalyticsSnapshot, currency: UsageCurrency): String =
+        formatUsageReportCsv(snapshot, currency, conversations = emptyList(), filterLabel = null)
+
+    /**
+     * 跟随筛选的 CSV 账单。
+     *
+     * 传入 [conversations] 时按筛选后的会话重算汇总与模型分布，并追加逐会话明细行；
+     * [filterLabel] 非空时在首行标注筛选条件，保证导出与面板所见一致。
+     * 不传 [conversations] 时保持原有全量输出（模型分布 + 日期趋势）。
+     */
+    internal fun formatUsageReportCsv(
+        snapshot: TokenUsageAnalyticsSnapshot,
+        currency: UsageCurrency,
+        conversations: List<UsageConversationBreakdown>,
+        filterLabel: String? = null,
+    ): String = buildString {
         val rate = if (currency == UsageCurrency.CNY) USD_TO_CNY_RATE else 1.0
         val currencyName = currency.name
+        fun money(value: Double) = String.format(Locale.US, "%.4f", value * rate)
         appendLine("Type,Name,Date,Turns,InputTokens,OutputTokens,CachedTokens,TotalTokens,EstimatedCost($currencyName),PricingStatus")
-        snapshot.modelBreakdowns.forEach { m ->
-            val status = when { m.isFreeChannel -> "免费通道"; m.hasPricing -> "已计价"; else -> "未计价" }
-            appendLine(csvRow(listOf("模型", m.displayName, "", m.messageCount, m.inputTokens, m.outputTokens, m.cachedTokens, m.totalTokens, String.format(Locale.US, "%.4f", m.estimatedUsd * rate), status)))
+        // 既无会话明细也无筛选标签 => 保持旧的全量导出；带筛选标签时即使 0 个会话也输出空账单。
+        if (conversations.isEmpty() && filterLabel == null) {
+            snapshot.modelBreakdowns.forEach { m ->
+                val status = when { m.isFreeChannel -> "免费通道"; m.hasPricing -> "已计价"; else -> "未计价" }
+                appendLine(csvRow(listOf("模型", m.displayName, "", m.messageCount, m.inputTokens, m.outputTokens, m.cachedTokens, m.totalTokens, money(m.estimatedUsd), status)))
+            }
+            snapshot.dailyBuckets.forEach { b ->
+                appendLine(csvRow(listOf("日期趋势", b.detailLabel, b.label, "", b.inputTokens, b.outputTokens, "", b.totalTokens, money(b.estimatedUsd), "")))
+            }
+            return@buildString
         }
-        snapshot.dailyBuckets.forEach { b ->
-            appendLine(csvRow(listOf("日期趋势", b.detailLabel, b.label, "", b.inputTokens, b.outputTokens, "", b.totalTokens, String.format(Locale.US, "%.4f", b.estimatedUsd * rate), "")))
+
+        val totals = aggregateReportTotals(conversations)
+        if (!filterLabel.isNullOrBlank()) {
+            appendLine(csvRow(listOf("筛选范围", filterLabel, "", conversations.size, "", "", "", "", "", "")))
+        }
+        appendLine(
+            csvRow(
+                listOf(
+                    "筛选汇总",
+                    filterLabel ?: "当前筛选",
+                    "",
+                    totals.turns,
+                    totals.inputTokens,
+                    totals.outputTokens,
+                    "",
+                    totals.totalTokens,
+                    money(totals.estimatedUsd),
+                    "",
+                ),
+            ),
+        )
+        conversations.groupBy { it.modelDisplayName.ifBlank { "默认/未知模型" } }.forEach { (modelName, group) ->
+            val modelTotals = aggregateReportTotals(group)
+            val status = when {
+                group.all { it.isFreeChannel } -> "免费通道"
+                group.any { it.hasPricing } -> "已计价"
+                else -> "未计价"
+            }
+            appendLine(
+                csvRow(
+                    listOf(
+                        "模型",
+                        modelName,
+                        "",
+                        modelTotals.turns,
+                        modelTotals.inputTokens,
+                        modelTotals.outputTokens,
+                        "",
+                        modelTotals.totalTokens,
+                        money(modelTotals.estimatedUsd),
+                        status,
+                    ),
+                ),
+            )
+        }
+        conversations.forEach { c ->
+            val status = when { c.isFreeChannel -> "免费通道"; c.hasPricing -> "已计价"; else -> "未计价" }
+            val date = c.dayKey.ifBlank { formatDayKey(c.updatedAt) }
+            appendLine(csvRow(listOf("会话", c.title, date, c.turnCount, c.inputTokens, c.outputTokens, "", c.totalTokens, money(c.estimatedUsd), status)))
         }
     }
 
-    internal fun formatUsageReportMarkdown(snapshot: TokenUsageAnalyticsSnapshot, currency: UsageCurrency, rangeLabel: String): String = buildString {
+    /** 向后兼容的 Markdown 导出：等价于不传会话明细与筛选标签。 */
+    internal fun formatUsageReportMarkdown(snapshot: TokenUsageAnalyticsSnapshot, currency: UsageCurrency, rangeLabel: String): String =
+        formatUsageReportMarkdown(snapshot, currency, rangeLabel, conversations = emptyList(), filterLabel = null)
+
+    /**
+     * 跟随筛选的 Markdown 账单：传入 [conversations] 时 KPI、模型分布与会话明细全部按筛选结果重算，
+     * [filterLabel] 非空时在「范围」下额外标注筛选条件。
+     */
+    internal fun formatUsageReportMarkdown(
+        snapshot: TokenUsageAnalyticsSnapshot,
+        currency: UsageCurrency,
+        rangeLabel: String,
+        conversations: List<UsageConversationBreakdown>,
+        filterLabel: String? = null,
+    ): String = buildString {
         val symbol = if (currency == UsageCurrency.CNY) "¥" else "$"
         val rate = if (currency == UsageCurrency.CNY) USD_TO_CNY_RATE else 1.0
         fun money(value: Double) = String.format(Locale.US, "%.4f", value * rate)
         appendLine("# Eta Token 用量账单")
         appendLine("范围：$rangeLabel")
+        if (conversations.isEmpty() && filterLabel == null) {
+            appendLine()
+            appendLine("## 总览 KPI")
+            appendLine("- 总 Token：${snapshot.totalTokens}")
+            appendLine("- 输入 Token：${snapshot.uncachedInputTokens + snapshot.cachedInputTokens + snapshot.cacheWriteTokens}")
+            appendLine("- 输出 Token：${snapshot.outputTokens}")
+            appendLine("- 估算费用：$symbol${money(snapshot.totalEstimatedUsd)}")
+            appendLine("- 会话数 / 轮次：${snapshot.activeConversations} / ${snapshot.assistantTurns}")
+            appendLine()
+            appendLine("## 模型分布")
+            appendLine("| 模型 | 轮次 | 输入 Token | 输出 Token | 总 Token | 估算费用 |")
+            appendLine("|---|---:|---:|---:|---:|---:|")
+            snapshot.modelBreakdowns.forEach { m ->
+                appendLine("| ${m.displayName.replace("|", "\\|")} | ${m.messageCount} | ${m.inputTokens} | ${m.outputTokens} | ${m.totalTokens} | $symbol${money(m.estimatedUsd)} |")
+            }
+            appendLine()
+            appendLine("## 近期趋势")
+            snapshot.dailyBuckets.takeLast(14).forEach { b -> appendLine("- ${b.detailLabel}：${b.totalTokens} Token，$symbol${money(b.estimatedUsd)}") }
+            appendLine()
+            appendLine("## Top 会话")
+            snapshot.topConversations.forEachIndexed { index, c -> appendLine("${index + 1}. ${c.title.replace("|", "\\|")} — ${c.totalTokens} Token") }
+            return@buildString
+        }
+
+        val totals = aggregateReportTotals(conversations)
+        if (!filterLabel.isNullOrBlank()) appendLine("筛选：$filterLabel（${conversations.size} 个会话）")
         appendLine()
         appendLine("## 总览 KPI")
-        appendLine("- 总 Token：${snapshot.totalTokens}")
-        appendLine("- 输入 Token：${snapshot.uncachedInputTokens + snapshot.cachedInputTokens + snapshot.cacheWriteTokens}")
-        appendLine("- 输出 Token：${snapshot.outputTokens}")
-        appendLine("- 估算费用：$symbol${money(snapshot.totalEstimatedUsd)}")
-        appendLine("- 会话数 / 轮次：${snapshot.activeConversations} / ${snapshot.assistantTurns}")
+        appendLine("- 总 Token：${totals.totalTokens}")
+        appendLine("- 输入 Token：${totals.inputTokens}")
+        appendLine("- 输出 Token：${totals.outputTokens}")
+        appendLine("- 估算费用：$symbol${money(totals.estimatedUsd)}")
+        appendLine("- 会话数 / 轮次：${conversations.size} / ${totals.turns}")
         appendLine()
         appendLine("## 模型分布")
         appendLine("| 模型 | 轮次 | 输入 Token | 输出 Token | 总 Token | 估算费用 |")
         appendLine("|---|---:|---:|---:|---:|---:|")
-        snapshot.modelBreakdowns.forEach { m ->
-            appendLine("| ${m.displayName.replace("|", "\\|")} | ${m.messageCount} | ${m.inputTokens} | ${m.outputTokens} | ${m.totalTokens} | $symbol${money(m.estimatedUsd)} |")
+        conversations.groupBy { it.modelDisplayName.ifBlank { "默认/未知模型" } }.forEach { (modelName, group) ->
+            val modelTotals = aggregateReportTotals(group)
+            appendLine("| ${modelName.replace("|", "\\|")} | ${modelTotals.turns} | ${modelTotals.inputTokens} | ${modelTotals.outputTokens} | ${modelTotals.totalTokens} | $symbol${money(modelTotals.estimatedUsd)} |")
         }
         appendLine()
-        appendLine("## 近期趋势")
-        snapshot.dailyBuckets.takeLast(14).forEach { b -> appendLine("- ${b.detailLabel}：${b.totalTokens} Token，$symbol${money(b.estimatedUsd)}") }
-        appendLine()
-        appendLine("## Top 会话")
-        snapshot.topConversations.forEachIndexed { index, c -> appendLine("${index + 1}. ${c.title.replace("|", "\\|")} — ${c.totalTokens} Token") }
+        appendLine("## 会话明细")
+        appendLine("| 会话 | 模型 | 日期 | 轮次 | 总 Token | 估算费用 |")
+        appendLine("|---|---|---|---:|---:|---:|")
+        conversations.forEach { c ->
+            val date = c.dayKey.ifBlank { formatDayKey(c.updatedAt) }
+            appendLine(
+                "| ${c.title.replace("|", "\\|")} | ${c.modelDisplayName.replace("|", "\\|")} | $date | ${c.turnCount} | ${c.totalTokens} | $symbol${money(c.estimatedUsd)} |",
+            )
+        }
     }
+
+    /** 会话明细的纯数据汇总（跟随筛选导出时用于重算 KPI 与模型分布）。 */
+    private data class UsageReportTotals(
+        val turns: Int,
+        val inputTokens: Long,
+        val outputTokens: Long,
+        val totalTokens: Long,
+        val estimatedUsd: Double,
+    )
+
+    private fun aggregateReportTotals(conversations: List<UsageConversationBreakdown>): UsageReportTotals =
+        UsageReportTotals(
+            turns = conversations.sumOf { it.turnCount },
+            inputTokens = conversations.sumOf { it.inputTokens },
+            outputTokens = conversations.sumOf { it.outputTokens },
+            totalTokens = conversations.sumOf { it.totalTokens },
+            estimatedUsd = conversations.sumOf { it.estimatedUsd },
+        )
 
     private fun csvRow(values: List<Any?>): String = values.joinToString(",") { value ->
         val text = value?.toString().orEmpty()
