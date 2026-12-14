@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -65,6 +66,8 @@ import io.github.mangi.eta.agent.gateway.WorkBuddySite
 import io.github.mangi.eta.agent.gateway.gatewayProtocolForProvider
 import io.github.mangi.eta.agent.gateway.importableGatewayNodes
 import io.github.mangi.eta.agent.gateway.syncWorkBuddySessionToGateway
+import io.github.mangi.eta.R
+import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.data.model.AnthropicProviderSetting
 import io.github.mangi.eta.data.model.GeminiProviderSetting
 import io.github.mangi.eta.data.model.Model
@@ -105,6 +108,9 @@ private const val GATEWAY_STRATEGY_WEIGHTED = "weighted"
 private const val GATEWAY_PROTOCOL_OPENAI = "openai"
 private const val GATEWAY_PROTOCOL_ANTHROPIC = "anthropic"
 private const val GATEWAY_PROTOCOL_GEMINI = "gemini"
+
+/** 网关默认监听端口，与宿主 / 配置模型里的 3425 保持一致（宿主常量为 private，UI 侧独立声明）。 */
+private const val DEFAULT_GATEWAY_PORT = 3425
 
 /** ProviderSetting 是否使用 OAuth 凭证（Codex / Grok），此时节点 apiKey 字段存 providerId。 */
 private fun ProviderSetting.isOAuth(): Boolean = ProviderAuthModes.isOAuth(authMode)
@@ -274,6 +280,27 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             Toast.makeText(context, "已按当前配置重启本地网关", Toast.LENGTH_SHORT).show()
         }
     }
+    /**
+     * P1-1b：端口顺延告警里的「重新尝试原端口」——不动配置，直接让宿主按当前配置重启，
+     * 若原配置端口仍被占用会再次顺延并刷新状态卡提示。
+     */
+    val retryRequestedPort: () -> Unit = {
+        scope.launch {
+            Toast.makeText(
+                context,
+                AppStrings.get(R.string.gateway_restarting_toast, "正在按配置端口重启网关…"),
+                Toast.LENGTH_SHORT,
+            ).show()
+            withContext(Dispatchers.IO) { LocalGatewayHost.restart(context) }
+        }
+    }
+    /** P1-1b：失败恢复快捷入口——保持 desired-running 语义的原地重试启动。 */
+    val retryStartGateway: () -> Unit = {
+        scope.launch {
+            withContext(Dispatchers.IO) { LocalGatewayHost.startNow(context) }
+            Toast.makeText(context, "已请求启动本地网关", Toast.LENGTH_SHORT).show()
+        }
+    }
     val copyBaseUrl: () -> Unit = {
         scope.launch {
             runCatching {
@@ -326,6 +353,13 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             } ?: successMessage
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
+    }
+    /** P1-1b：把首选端口恢复为默认 3425 并保存应用（saveConfigAndApply 内部平滑重启）。 */
+    val restoreDefaultPort: () -> Unit = {
+        applyConfig(
+            { current -> current.copy(preferredPort = DEFAULT_GATEWAY_PORT) },
+            AppStrings.get(R.string.gateway_default_port_applied, "已保存并应用默认端口 3425"),
+        )
     }
     val clearUsage: () -> Unit = {
         LocalGatewayUsageStore.clear(context)
@@ -635,10 +669,14 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
         item(key = "gateway_status") {
             GatewayStatusCard(
                 status = status,
+                preferredPort = config.preferredPort,
                 autoStart = config.autoStart,
                 onStart = startGateway,
                 onStop = stopGateway,
                 onRestart = restartGateway,
+                onRetryRequestedPort = retryRequestedPort,
+                onRetryStart = retryStartGateway,
+                onRestoreDefaultPort = restoreDefaultPort,
                 onCopyBaseUrl = copyBaseUrl,
                 onOpenWebConsole = openWebConsole,
                 onAutoStartChange = saveAutoStart,
@@ -1076,16 +1114,27 @@ private fun WorkBuddyLoginPendingDialog(
 @Composable
 private fun GatewayStatusCard(
     status: LocalGatewayRuntimeStatus,
+    preferredPort: Int,
     autoStart: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRestart: () -> Unit,
+    onRetryRequestedPort: () -> Unit,
+    onRetryStart: () -> Unit,
+    onRestoreDefaultPort: () -> Unit,
     onCopyBaseUrl: () -> Unit,
     onOpenWebConsole: () -> Unit,
     onAutoStartChange: (Boolean) -> Unit,
     onSyncToChatModels: () -> Unit,
 ) {
     val runningColor = if (status.running) DshPalette.green() else MiuixTheme.colorScheme.onSurfaceVariantSummary
+    // P1-1b：运行中但实际端口 ≠ 配置端口 —— 首选端口被占、宿主自动顺延，需要醒目提示并可回退。
+    val portShifted = status.running &&
+        status.requestedPort > 0 &&
+        status.port != status.requestedPort
+    val hasError = status.lastError?.isNotBlank() == true
+    // 「恢复默认端口」仅在失败且当前配置端口非 3425 时提供（preferredPort 来自组合状态，避免组合期读盘）。
+    val canRestoreDefaultPort = hasError && preferredPort != DEFAULT_GATEWAY_PORT
     DshSurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -1160,6 +1209,49 @@ private fun GatewayStatusCard(
                 color = DshPalette.cyan(),
             )
         }
+        // P1-1b：端口顺延告警 —— 配置端口被占用、实际监听端口已变更时给出醒目提示与回退入口。
+        if (portShifted) {
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(DshPalette.orange().copy(alpha = 0.12f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.gateway_port_changed_title),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = DshPalette.orange(),
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = stringResource(
+                        R.string.gateway_port_changed_message,
+                        status.requestedPort,
+                        status.port,
+                    ),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    DshTagBadge(
+                        text = stringResource(
+                            R.string.gateway_retry_requested_port,
+                            status.requestedPort,
+                        ),
+                        color = DshPalette.orange(),
+                        onClick = onRetryRequestedPort,
+                    )
+                }
+            }
+        }
         status.lastError?.takeIf { it.isNotBlank() }?.let { error ->
             Spacer(Modifier.height(10.dp))
             Text(
@@ -1177,6 +1269,25 @@ private fun GatewayStatusCard(
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
+            // P1-1b：失败恢复引导 —— 重试启动 + （当前配置端口非默认时）恢复默认端口 3425。
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                DshTagBadge(
+                    text = stringResource(R.string.gateway_retry_start),
+                    color = DshPalette.green(),
+                    onClick = onRetryStart,
+                )
+                if (canRestoreDefaultPort) {
+                    DshTagBadge(
+                        text = stringResource(R.string.gateway_restore_default_port),
+                        color = DshPalette.blue(),
+                        onClick = onRestoreDefaultPort,
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
         FlowRow(

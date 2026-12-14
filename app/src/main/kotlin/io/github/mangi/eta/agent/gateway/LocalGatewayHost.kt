@@ -2,11 +2,17 @@ package io.github.mangi.eta.agent.gateway
 
 import android.content.Context
 import io.github.mangi.eta.agent.runtime.AgentRunController
+import io.github.mangi.eta.core.AndroidAgentLogger
+import io.github.mangi.eta.core.safeLogType
+import io.github.mangi.eta.data.repository.ProviderRepository
 import io.github.mangi.eta.data.repository.ProviderCredentialRepository
 import io.github.mangi.eta.data.repository.TokenUsageAnalyticsRepository
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +29,12 @@ import kotlinx.coroutines.withContext
  *
  * 运行态通过 [LocalGatewayRepository.statusFlow] 暴露给控制台 UI；请求统计只保存在内存中，
  * 进程重启后归零，与仓库里刻意易失的冷却状态保持同一生命周期。
+ *
+ * P1-1a 追加职责：
+ * - 端口变更感知：[startLocked] 记录 `requestedPort = config.port` 与实际 `boundPort`，
+ *   运行态里的 [LocalGatewayRuntimeStatus.requestedPort] 允许 UI 识别「首选端口被占、自动顺延」；
+ * - 地址变化时经可注入回调同步 [ProviderRepository.syncLocalGatewayProvider]（单测安全）；
+ * - 成功启动后拉起 [LocalGatewayForegroundService] 轻量前台保活，系统拒绝时静默降级。
  */
 internal object LocalGatewayHost {
     private const val DEFAULT_PORT = 3425
@@ -50,6 +62,82 @@ internal object LocalGatewayHost {
     private var totalRequests = 0L
     private var failoverCount = 0L
     private var lastError: String? = null
+
+    /** 用户配置的目标端口（`config.preferredPort`）；与 [boundPort]（实际绑定端口）区分，供 UI 感知端口顺延。 */
+    private var requestedPort = 0
+
+    /** 上一次成功启动时同步给 Provider 的网关地址；为空表示还没同步过，用于跳过无变化的重复落库。 */
+    private var lastSyncedBaseUrl: String? = null
+
+    /** 上次拉起保活服务的宿主上下文；stop() / restart() 用它安全地停掉服务。 */
+    private var keepAliveHostContext: Context? = null
+
+    /** 最近一次启动网关的宿主上下文（applicationContext），供端口顺延后重同步 Provider 使用。 */
+    private var appContext: Context? = null
+
+    /** 兜底 Provider 同步作用域，仅当宿主 Application 作用域不可得时惰性创建。 */
+    @Volatile
+    private var fallbackScope: CoroutineScope? = null
+
+    /**
+     * 可选的 Provider 同步回调：生产环境走默认实现（后台协程 + runCatching 调
+     * [ProviderRepository.syncLocalGatewayProvider]），单测可注入假实现验证端口变化时的同步行为，
+     * 避免未初始化全量 Room/DataStore 容器时崩溃。传 null 则完全关闭同步。
+     */
+    @Volatile
+    private var providerSyncHook: ((baseUrl: String, virtualModels: List<String>) -> Unit)? = ::syncProviderDefault
+
+    /** 仅供单元测试：替换 / 关闭 Provider 同步回调（null 表示关闭）。 */
+    fun setProviderSyncHookForTests(hook: ((baseUrl: String, virtualModels: List<String>) -> Unit)?) {
+        providerSyncHook = hook
+    }
+
+    /** 最近一次经 [syncProviderIfChangedLocked] 派发的网关地址；供单测断言，生产路径只写不读。 */
+    @Volatile
+    internal var lastDispatchedSyncBaseUrlForTests: String? = null
+        private set
+
+    /**
+     * 默认 Provider 同步：网关运行在任意线程上都可能触发端口变化，这里切到应用级后台作用域执行。
+     *
+     * 优先复用宿主 Application 的 `container.applicationScope`；拿不到（Robolectric 裸 Application
+     * 或辅助进程）时退回本对象自持的守护作用域。[ProviderRepository] 未 init（单测没有全量容器）
+     * 或数据库异常时只记 warn，绝不影响网关监听本身。
+     */
+    private fun syncProviderDefault(baseUrl: String, virtualModels: List<String>) {
+        val scope = hostApplicationScope() ?: fallbackSyncScope()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                ProviderRepository.syncLocalGatewayProvider(baseUrl = baseUrl, virtualModels = virtualModels)
+            }.onFailure { failure ->
+                AndroidAgentLogger.warn("Local gateway host provider sync failed: type=${failure.safeLogType()}")
+            }
+        }
+    }
+
+    /** 反射读取宿主 Application 的 `container.applicationScope`；任何缺失/异常都返回 null。 */
+    private fun hostApplicationScope(): CoroutineScope? = runCatching {
+        val application = appContext ?: return@runCatching null
+        val container = application.javaClass.methods
+            .firstOrNull { it.name == "getContainer" && it.parameterCount == 0 }
+            ?.invoke(application) ?: return@runCatching null
+        val scope = container.javaClass.methods
+            .firstOrNull { it.name == "getApplicationScope" && it.parameterCount == 0 }
+            ?.invoke(container) as? CoroutineScope ?: return@runCatching null
+        scope
+    }.getOrNull()
+
+    /** 兜底同步作用域：仅在主应用作用域不可得时惰性创建一次。 */
+    private fun fallbackSyncScope(): CoroutineScope {
+        synchronized(this) {
+            var scope = fallbackScope
+            if (scope == null) {
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                fallbackScope = scope
+            }
+            return scope
+        }
+    }
 
     private val _probeResults = MutableStateFlow<Map<String, GatewayNodeProbeResult>>(emptyMap())
 
@@ -105,18 +193,24 @@ internal object LocalGatewayHost {
         server = null
         generation += 1
         cancelCredentialControllerLocked()
+        // 网关已停：同步撤掉前台保活通知；stopService 失败不影响本地监听释放。
+        stopKeepAliveServiceLocked()
         val closeFailure = current?.let { instance ->
             runCatching { instance.close() }.exceptionOrNull()
         }
         rateLimiter.reset()
         lastError = closeFailure?.toErrorMessage()
+        requestedPort = 0
+        lastSyncedBaseUrl = null
         publishStatus()
     }
 
     /** 控制台「重启」按钮；先关闭旧实例再按当前配置重新绑定，自动启动开关不参与判断。 */
     @Synchronized
     fun restart(context: Context) {
+        // 先停旧实例与保活服务，startLocked 成功后会按新端口重新拉起。
         closeLocked()
+        stopKeepAliveServiceLocked()
         var attemptedPort: Int? = null
         try {
             initDependencies(context)
@@ -135,6 +229,9 @@ internal object LocalGatewayHost {
         val cooldownMs = config.cooldownSeconds.coerceAtLeast(0) * 1000L
 
         val configContext = context.applicationContext
+        appContext = configContext
+        // 记录用户配置的目标端口；绑定成功后若 boundPort != requestedPort，UI 即可识别端口顺延。
+        requestedPort = config.preferredPort
         val runController = AgentRunController()
         credentialRunController = runController
         val nextServer = LocalGatewayServer(
@@ -267,6 +364,77 @@ internal object LocalGatewayHost {
         boundHost = if (config.bindLan) resolveLanIpv4() ?: LOOPBACK_HOST else LOOPBACK_HOST
         lastError = null
         publishStatus()
+        // 网关地址/端口相对上次同步发生变化（含首次启动与端口顺延）时回写内置 Provider；
+        // 回调内部自带异常收敛，单测可注入假实现，绝不影响监听本身。
+        syncProviderIfChangedLocked()
+        // 拉起轻量前台保活服务；系统拒绝前台启动时静默降级为进程内守护运行。
+        startKeepAliveServiceLocked(configContext)
+    }
+
+    /**
+     * 调用方必须持有对象锁：地址或虚拟模型列表变化时把网关信息同步回内置 Provider。
+     *
+     * 通过 [providerSyncHook] 间接调用，默认实现切后台协程并 runCatching；
+     * 记录本次同步的地址，避免同一端口反复重启时产生无意义的 Provider 写入。
+     */
+    private fun syncProviderIfChangedLocked() {
+        val hook = providerSyncHook ?: return
+        val baseUrl = "http://$boundHost:$boundPort/v1"
+        val virtualModels = LocalGatewayRepository.currentConfig().groups
+            .map { it.virtualModel }
+            .filter { it.isNotBlank() }
+        if (baseUrl == lastSyncedBaseUrl) return
+        lastSyncedBaseUrl = baseUrl
+        lastDispatchedSyncBaseUrlForTests = baseUrl
+        runCatching { hook(baseUrl, virtualModels) }.onFailure { failure ->
+            AndroidAgentLogger.warn("Local gateway host provider sync dispatch failed: type=${failure.safeLogType()}")
+        }
+    }
+
+    /** 调用方必须持有对象锁：安全拉起前台保活服务；任何平台异常都降级为进程内守护。 */
+    private fun startKeepAliveServiceLocked(context: Context) {
+        keepAliveHostContext = context
+        runCatching { LocalGatewayForegroundService.startQuietly(context, boundPort) }
+            .onFailure { failure ->
+                AndroidAgentLogger.warn("Local gateway keepalive dispatch failed: type=${failure.safeLogType()}")
+            }
+    }
+
+    /** 调用方必须持有对象锁：停止保活服务并清空宿主引用；重复调用安全。 */
+    private fun stopKeepAliveServiceLocked() {
+        val context = keepAliveHostContext ?: return
+        keepAliveHostContext = null
+        runCatching { LocalGatewayForegroundService.stopQuietly(context) }
+            .onFailure { failure ->
+                AndroidAgentLogger.warn("Local gateway keepalive stop dispatch failed: type=${failure.safeLogType()}")
+            }
+    }
+
+    /**
+     * 仅供单元测试：把宿主内部状态复位到「未运行」，模拟进程重启。
+     *
+     * [LocalGatewayRepository.resetForTests] 只清仓库侧的运行态，宿主的服务器引用、
+     * 目标端口与同步水位是独立状态，测试结束必须经这里一起归零，避免污染后续用例。
+     */
+    @Synchronized
+    fun resetForTests() {
+        val current = server
+        server = null
+        generation += 1
+        cancelCredentialControllerLocked()
+        stopKeepAliveServiceLocked()
+        runCatching { current?.close() }
+        rateLimiter.reset()
+        boundPort = DEFAULT_PORT
+        boundHost = LOOPBACK_HOST
+        totalRequests = 0L
+        failoverCount = 0L
+        lastError = null
+        requestedPort = 0
+        lastSyncedBaseUrl = null
+        lastDispatchedSyncBaseUrlForTests = null
+        appContext = null
+        providerSyncHook = ::syncProviderDefault
     }
 
     /**
@@ -390,6 +558,7 @@ internal object LocalGatewayHost {
         server = null
         generation += 1
         cancelCredentialControllerLocked()
+        stopKeepAliveServiceLocked()
         runCatching { current.close() }
     }
 
@@ -425,6 +594,7 @@ internal object LocalGatewayHost {
             LocalGatewayRuntimeStatus(
                 running = server != null,
                 port = boundPort,
+                requestedPort = requestedPort,
                 baseUrl = "http://$boundHost:$boundPort/v1",
                 totalRequests = totalRequests,
                 failoverCount = failoverCount,

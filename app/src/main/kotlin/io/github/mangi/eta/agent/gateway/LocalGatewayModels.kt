@@ -169,6 +169,14 @@ internal data class GatewayNodeProbeResult(
 internal data class LocalGatewayRuntimeStatus(
     val running: Boolean = false,
     val port: Int = 3425,
+    /**
+     * 用户配置的目标端口（`config.preferredPort`）。
+     *
+     * 与 [port]（实际绑定端口）区分：[running] 为 `true` 且 `requestedPort > 0 && port != requestedPort`
+     * 时说明首选端口被占用、网关顺延到了其它端口，控制台 UI 可据此提示端口变更；
+     * 未启动过或旧数据缺省为 `0`，表示没有可比对的目标端口。
+     */
+    val requestedPort: Int = 0,
     val baseUrl: String = "http://127.0.0.1:3425/v1",
     val totalRequests: Long = 0L,
     val failoverCount: Long = 0L,

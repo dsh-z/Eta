@@ -166,6 +166,16 @@
                 android:value="User-initiated interactive terminals, local Linux services and device automation tasks" />
         </service>
 
+        <!-- 原生网关轻量前台保活：低优先级常驻通知，拉起失败时宿主自动降级为进程内守护。 -->
+        <service
+            android:name=".agent.gateway.LocalGatewayForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local native LLM gateway keep-alive while listening on a loopback or LAN port" />
+        </service>
+
         <service
             android:name=".agent.accessibility.AgentAccessibilityService"
             android:exported="true"
