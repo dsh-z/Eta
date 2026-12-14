@@ -1,6 +1,8 @@
 package io.github.mangi.eta.agent.gateway
 
 import android.content.Context
+import io.github.mangi.eta.agent.runtime.AgentRunController
+import io.github.mangi.eta.data.repository.ProviderCredentialRepository
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -34,6 +36,12 @@ internal object LocalGatewayHost {
     private var failoverCount = 0L
     private var lastError: String? = null
 
+    /** 网关专用运行控制器：只用于 OAuth 令牌获取时的取消检查，随服务器实例创建与取消。 */
+    private var credentialRunController: AgentRunController? = null
+
+    /** 进程内按节点维度的本地限流器（QPS 滑动窗口 + 并发槽位），随 stop/restart 清空。 */
+    private val rateLimiter = LocalGatewayRateLimiter()
+
     /**
      * App 启动或回到前台时调用。
      *
@@ -44,6 +52,7 @@ internal object LocalGatewayHost {
     fun ensureStarted(context: Context) {
         try {
             WorkBuddyAuthStore.init(context)
+            ProviderCredentialRepository.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             if (!config.autoStart || server != null) return
@@ -63,6 +72,7 @@ internal object LocalGatewayHost {
         var attemptedPort: Int? = null
         try {
             WorkBuddyAuthStore.init(context)
+            ProviderCredentialRepository.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
@@ -78,9 +88,11 @@ internal object LocalGatewayHost {
         val current = server
         server = null
         generation += 1
+        cancelCredentialControllerLocked()
         val closeFailure = current?.let { instance ->
             runCatching { instance.close() }.exceptionOrNull()
         }
+        rateLimiter.reset()
         lastError = closeFailure?.toErrorMessage()
         publishStatus()
     }
@@ -92,6 +104,7 @@ internal object LocalGatewayHost {
         var attemptedPort: Int? = null
         try {
             WorkBuddyAuthStore.init(context)
+            ProviderCredentialRepository.init(context)
             LocalGatewayRepository.init(context)
             val config = LocalGatewayRepository.currentConfig(context)
             attemptedPort = config.preferredPort
@@ -108,10 +121,14 @@ internal object LocalGatewayHost {
         val cooldownMs = config.cooldownSeconds.coerceAtLeast(0) * 1000L
 
         val configContext = context.applicationContext
+        val runController = AgentRunController()
+        credentialRunController = runController
         val nextServer = LocalGatewayServer(
             port = config.preferredPort,
             candidateProvider = { virtualModel ->
-                LocalGatewayRepository.selectCandidateNodes(virtualModel)
+                val selected = LocalGatewayRepository.selectCandidateNodes(virtualModel)
+                // 优先避开配额头判定已耗尽的节点；若全部耗尽则仍按原顺序兜底尝试。
+                selected.filterNot { LocalGatewayQuotaTracker.isDepleted(it.id) }.ifEmpty { selected }
             },
             virtualModelsProvider = {
                 LocalGatewayRepository.currentConfig().groups
@@ -138,6 +155,53 @@ internal object LocalGatewayHost {
                     }
                 }.getOrNull()
             },
+            oauthTokenProvider = { providerId, authMode, rejectedToken ->
+                // 仅检查网关运行中/未取消；实际刷新与凭证持久化仍由 ProviderCredentialRepository 负责。
+                if (server == null || runController.isCancelled) {
+                    null
+                } else {
+                    runCatching {
+                        runBlocking {
+                            ProviderCredentialRepository.accessToken(
+                                providerId,
+                                authMode,
+                                runController,
+                                rejectedToken,
+                            )
+                        }
+                    }.getOrNull()
+                }
+            },
+            onQuotaObserved = { nodeId, headers ->
+                LocalGatewayQuotaTracker.observe(nodeId, headers)
+            },
+            routeGroupProvider = { virtualModel ->
+                LocalGatewayRepository.resolveRouteGroup(virtualModel)
+            },
+            tryAcquireNode = { node ->
+                // tryAcquireProbe 只在 HALF_OPEN 时返回 true（并占用唯一探测名额）；
+                // CLOSED 节点直接放行到本地限流，OPEN 节点一律拒绝。
+                val state = LocalGatewayRepository.circuitSnapshot(node.id).state
+                val probeAcquired = when (state) {
+                    GatewayCircuitState.HALF_OPEN -> LocalGatewayRepository.tryAcquireProbe(node.id)
+                    GatewayCircuitState.CLOSED, GatewayCircuitState.OPEN -> false
+                }
+                val circuitAllows = state == GatewayCircuitState.CLOSED || probeAcquired
+                if (!circuitAllows) {
+                    false
+                } else if (rateLimiter.tryAcquire(node)) {
+                    true
+                } else {
+                    // 本地限流拒绝时请求不会发出，必须立即回滚 HALF_OPEN 探测名额。
+                    if (probeAcquired) {
+                        LocalGatewayRepository.releaseProbe(node.id)
+                    }
+                    false
+                }
+            },
+            releaseNode = { nodeId ->
+                rateLimiter.release(nodeId)
+            },
         )
 
         val actualPort = try {
@@ -145,6 +209,7 @@ internal object LocalGatewayHost {
         } catch (failure: Throwable) {
             // 绑定失败时 start() 可能已部分占用资源，先尽力释放，再把错误交给运行态。
             runCatching { nextServer.close() }
+            cancelCredentialControllerLocked()
             throw failure
         }
 
@@ -158,10 +223,17 @@ internal object LocalGatewayHost {
 
     /** 调用方必须持有对象锁；关闭失败不阻断后续重启。 */
     private fun closeLocked() {
+        rateLimiter.reset()
         val current = server ?: return
         server = null
         generation += 1
+        cancelCredentialControllerLocked()
         runCatching { current.close() }
+    }
+
+    private fun cancelCredentialControllerLocked() {
+        credentialRunController?.cancel()
+        credentialRunController = null
     }
 
     /**

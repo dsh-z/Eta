@@ -1,6 +1,8 @@
 package io.github.mangi.eta.agent.gateway
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -22,6 +24,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.RejectedExecutionException
@@ -58,6 +61,23 @@ internal class LocalGatewayServer(
     private val workBuddySessionProvider: ((sessionId: String) -> WorkBuddySession?)? = null,
     /** 刷新 WorkBuddy 会话（阻塞调用）；返回 null 表示刷新失败。 */
     private val onWorkBuddyRefresh: ((WorkBuddySession) -> WorkBuddySession?)? = null,
+    /**
+     * OAuth 凭证提供器：`node.authMode` 为 `"openai_chatgpt"` / `"xai_grok"` 时，
+     * 以 `node.apiKey`（即 providerId）与 `authMode` 换取 access token；
+     * `rejectedToken` 非空表示上一次请求返回 401，需要带旧 token 强制刷新。
+     */
+    private val oauthTokenProvider: ((providerId: String, authMode: String, rejectedToken: String?) -> String?)? = null,
+    /** 每次上游响应后回调提取到的 `x-ratelimit-*` / `retry-after` 配额头（键为小写）。 */
+    private val onQuotaObserved: ((nodeId: String, headers: Map<String, String>) -> Unit)? = null,
+    /** 解析虚拟模型对应的路由组，用于读取分组上的参数覆写（temperature / max_tokens / reasoning_effort）。 */
+    private val routeGroupProvider: ((virtualModel: String) -> GatewayRouteGroup?)? = null,
+    /**
+     * 节点准入校验（半开探测闸门 + 本地限流）；返回 `false` 表示跳过该节点尝试下一节点，
+     * 若全部候选节点都被拒绝则返回 429 JSON 错误。
+     */
+    private val tryAcquireNode: ((node: GatewayUpstreamNode) -> Boolean)? = null,
+    /** 与 [tryAcquireNode] 成对调用：节点单次请求结束（含流式结束或异常）后释放限流槽位。 */
+    private val releaseNode: ((nodeId: String) -> Unit)? = null,
 ) : AutoCloseable {
 
     private val closed = AtomicBoolean(false)
@@ -272,13 +292,23 @@ internal class LocalGatewayServer(
             return
         }
         val startedAt = System.currentTimeMillis()
+        val routeGroup = routeGroupProvider?.invoke(virtualModel)
         var lastError: String? = null
+        var anyAttempted = false
+        var rateLimitedCount = 0
         // 一旦 200 响应头已写给客户端，后续异常严禁 failover：同一条连接上写第二个
         // HTTP 响应头会把客户端流彻底污染（表现为“断流/乱码/重复响应”）。
         var clientCommitted = false
         candidates.forEachIndexed { attemptIndex, node ->
+            val acquired = tryAcquireNode?.invoke(node) ?: true
+            if (!acquired) {
+                rateLimitedCount += 1
+                lastError = "node '${node.name}' rate limited"
+                return@forEachIndexed
+            }
+            anyAttempted = true
             try {
-                val chatPayload = toOpenAiChatPayload(kind, payload, node.modelId, stream)
+                val chatPayload = toOpenAiChatPayload(kind, payload, node.modelId, stream, routeGroup)
                 if (node.protocol.equals(PROTOCOL_WORKBUDDY, ignoreCase = true)) {
                     when (val outcome = executeWorkBuddy(
                         node = node,
@@ -298,13 +328,34 @@ internal class LocalGatewayServer(
                     }
                     return@forEachIndexed
                 }
-                val upstreamPayload = buildUpstreamPayload(kind, node, chatPayload, payload, stream)
+                if (isOAuthAuthMode(node.authMode)) {
+                    when (val outcome = executeOAuthNode(
+                        node = node,
+                        kind = kind,
+                        inboundPayload = payload,
+                        chatPayload = chatPayload,
+                        stream = stream,
+                        output = output,
+                        keepAlive = keepAlive,
+                        virtualModel = virtualModel,
+                        startedAt = startedAt,
+                        attemptIndex = attemptIndex,
+                        path = path,
+                        onHeadersCommitted = { clientCommitted = true },
+                    )) {
+                        is OAuthOutcome.Done -> return
+                        is OAuthOutcome.Failover -> lastError = outcome.message
+                    }
+                    return@forEachIndexed
+                }
+                val upstreamPayload = buildUpstreamPayload(kind, node, chatPayload, payload, stream, routeGroup)
                 val call = when (node.protocol.lowercase(Locale.ROOT)) {
                     PROTOCOL_ANTHROPIC -> buildAnthropicRequest(node, upstreamPayload.toString(), stream)
                     PROTOCOL_GEMINI -> buildGeminiRequest(node, upstreamPayload, stream)
                     else -> buildOpenAiRequest(node, upstreamPayload.toString(), stream)
                 }
                 httpClient.newCall(call).execute().use { response ->
+                    observeQuota(node.id, response.headers)
                     val code = response.code
                     if (code == 429 || code >= 500) {
                         lastError = "node '${node.name}' returned HTTP $code"
@@ -348,7 +399,17 @@ internal class LocalGatewayServer(
                     )
                     throw failure
                 }
+            } finally {
+                releaseNode?.invoke(node.id)
             }
+        }
+        if (!anyAttempted && rateLimitedCount > 0) {
+            writeSimpleResponse(
+                output, 429,
+                errorJson("all upstream nodes rate limited"),
+                keepAlive,
+            )
+            return
         }
         writeSimpleResponse(
             output, 502,
@@ -380,6 +441,7 @@ internal class LocalGatewayServer(
         payload: JsonObject,
         modelId: String,
         stream: Boolean,
+        routeGroup: GatewayRouteGroup?,
     ): JsonObject {
         val base = when (kind) {
             InboundKind.CHAT -> JsonObject(payload + ("model" to JsonPrimitive(modelId)))
@@ -390,7 +452,61 @@ internal class LocalGatewayServer(
             InboundKind.GEMINI ->
                 LocalGatewayExtraProtocolTranslator.geminiToOpenAiChatRequest(payload, modelId)
         }
-        return JsonObject(base + ("stream" to JsonPrimitive(stream)))
+        val standardized = JsonObject(base + ("stream" to JsonPrimitive(stream)))
+        return applyChatParameterOverrides(standardized, routeGroup)
+    }
+
+    /**
+     * 路由组参数覆写统一落在归一化 Chat 请求层：temperature / max_tokens / reasoning_effort
+     * 都是 OpenAI Chat 标准字段，后续再按上游协议翻译即可自动生效于所有渠道。
+     */
+    private fun applyChatParameterOverrides(
+        payload: JsonObject,
+        routeGroup: GatewayRouteGroup?,
+    ): JsonObject {
+        if (routeGroup == null) return payload
+        val overrides = linkedMapOf<String, JsonElement>()
+        routeGroup.overrideTemperature?.let { overrides["temperature"] = JsonPrimitive(it) }
+        routeGroup.overrideMaxTokens?.let { overrides["max_tokens"] = JsonPrimitive(it) }
+        routeGroup.overrideReasoningEffort?.takeIf { it.isNotBlank() }?.let {
+            overrides["reasoning_effort"] = JsonPrimitive(it)
+        }
+        if (overrides.isEmpty()) return payload
+        val merged = LinkedHashMap(payload)
+        // 若原请求带 max_completion_tokens，覆写 max_tokens 时移除旧值，避免下游翻译取到旧上限。
+        if (routeGroup.overrideMaxTokens != null) merged.remove("max_completion_tokens")
+        merged.putAll(overrides)
+        return JsonObject(merged)
+    }
+
+    /** 入站已是 Anthropic 且上游也是 Anthropic 时直接透传，仍需在原始结构上应用覆写。 */
+    private fun applyAnthropicParameterOverrides(
+        payload: JsonObject,
+        routeGroup: GatewayRouteGroup?,
+    ): JsonObject {
+        if (routeGroup == null) return payload
+        val overrides = linkedMapOf<String, JsonElement>()
+        routeGroup.overrideTemperature?.let { overrides["temperature"] = JsonPrimitive(it) }
+        routeGroup.overrideMaxTokens?.let { overrides["max_tokens"] = JsonPrimitive(it) }
+        if (overrides.isEmpty()) return payload
+        return JsonObject(LinkedHashMap(payload).apply { putAll(overrides) })
+    }
+
+    /** 入站已是 Gemini 且上游也是 Gemini 时直接透传，覆写落到 generationConfig 对应字段。 */
+    private fun applyGeminiParameterOverrides(
+        payload: JsonObject,
+        routeGroup: GatewayRouteGroup?,
+    ): JsonObject {
+        if (routeGroup == null) return payload
+        val configOverrides = linkedMapOf<String, JsonElement>()
+        routeGroup.overrideTemperature?.let { configOverrides["temperature"] = JsonPrimitive(it) }
+        routeGroup.overrideMaxTokens?.let { configOverrides["maxOutputTokens"] = JsonPrimitive(it) }
+        if (configOverrides.isEmpty()) return payload
+        val existing = (payload["generationConfig"] as? JsonObject)?.toMap() ?: emptyMap()
+        val mergedConfig = LinkedHashMap(existing).apply { putAll(configOverrides) }
+        return JsonObject(LinkedHashMap(payload).apply {
+            this["generationConfig"] = JsonObject(mergedConfig)
+        })
     }
 
     private fun buildUpstreamPayload(
@@ -399,12 +515,14 @@ internal class LocalGatewayServer(
         chatPayload: JsonObject,
         inboundPayload: JsonObject,
         stream: Boolean,
+        routeGroup: GatewayRouteGroup?,
     ): JsonObject {
         return when (node.protocol.lowercase(Locale.ROOT)) {
             PROTOCOL_ANTHROPIC -> {
                 if (kind == InboundKind.MESSAGES) {
+                    val overridden = applyAnthropicParameterOverrides(inboundPayload, routeGroup)
                     JsonObject(
-                        inboundPayload +
+                        overridden +
                             ("model" to JsonPrimitive(node.modelId)) +
                             ("stream" to JsonPrimitive(stream)),
                     )
@@ -414,7 +532,7 @@ internal class LocalGatewayServer(
             }
             PROTOCOL_GEMINI -> {
                 if (kind == InboundKind.GEMINI) {
-                    inboundPayload
+                    applyGeminiParameterOverrides(inboundPayload, routeGroup)
                 } else {
                     LocalGatewayExtraProtocolTranslator.openAiChatToGeminiRequest(chatPayload, node.modelId)
                 }
@@ -469,6 +587,7 @@ internal class LocalGatewayServer(
         while (true) {
             val call = buildWorkBuddyRequest(node, session, upstreamBody, stream)
             httpClient.newCall(call).execute().use { response ->
+                observeQuota(node.id, response.headers)
                 val code = response.code
                 if (code == 401 && !refreshedFor401) {
                     refreshedFor401 = true
@@ -506,6 +625,313 @@ internal class LocalGatewayServer(
             }
             // 401 刷新成功：用新会话重发一次请求。
         }
+    }
+
+    /** 认证方式为 OAuth 凭证池时的单次结果：客户端已完成（Done）或按规则 Failover（Failover）。 */
+    private sealed class OAuthOutcome {
+        object Done : OAuthOutcome()
+        data class Failover(val message: String) : OAuthOutcome()
+    }
+
+    /**
+     * Codex / Grok OAuth 上游执行：
+     * - 通过 [oauthTokenProvider] 以 `node.apiKey`（providerId）与 `node.authMode` 取 access token；
+     * - 按认证方式注入专用头（Codex：`ChatGPT-Account-Id` / `originator` / `OpenAI-Beta`；
+     *   Grok：`X-XAI-Token-Auth` / `x-grok-client-version` / `x-grok-model-override`）；
+     * - 收到 401 时携带旧 token 触发一次强制刷新并重试；刷新失败或仍非 200 则按 Failover 处理；
+     * - 每次响应都提取配额头交给 [onQuotaObserved]。
+     */
+    private fun executeOAuthNode(
+        node: GatewayUpstreamNode,
+        kind: InboundKind,
+        inboundPayload: JsonObject,
+        chatPayload: JsonObject,
+        stream: Boolean,
+        output: OutputStream,
+        keepAlive: Boolean,
+        virtualModel: String,
+        startedAt: Long,
+        attemptIndex: Int,
+        path: String,
+        onHeadersCommitted: () -> Unit,
+    ): OAuthOutcome {
+        val provider = oauthTokenProvider ?: run {
+            onNodeResult(node.id, false)
+            return OAuthOutcome.Failover("node '${node.name}' has no OAuth token provider")
+        }
+        val initialToken = try {
+            provider(node.apiKey, node.authMode, null)?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+        if (initialToken == null) {
+            onNodeResult(node.id, false)
+            return OAuthOutcome.Failover("node '${node.name}' has no OAuth token")
+        }
+        var token: String = initialToken
+        val baseUrl = effectiveBaseUrl(node)
+        val codexResponsesMode = isCodexAuthMode(node.authMode) &&
+            baseUrl.contains(CODEX_BACKEND_PATH, ignoreCase = true)
+        val requestBody = if (codexResponsesMode) {
+            if (kind == InboundKind.RESPONSES) {
+                sanitizeResponsesPayload(inboundPayload, node.modelId, stream)
+            } else {
+                chatToResponsesPayload(chatPayload, node.modelId, stream)
+            }
+        } else {
+            chatPayload
+        }
+        val requestBodyText = requestBody.toString()
+        var refreshedFor401 = false
+        var clientCommitted = false
+        while (true) {
+            val call = buildOAuthRequest(node, token, baseUrl, codexResponsesMode, requestBodyText, stream)
+            try {
+                var retryWithToken: String? = null
+                httpClient.newCall(call).execute().use { response ->
+                    observeQuota(node.id, response.headers)
+                    val code = response.code
+                    if (code == 401 && !refreshedFor401) {
+                        refreshedFor401 = true
+                        val nextToken = try {
+                            provider(node.apiKey, node.authMode, token)?.takeIf { it.isNotBlank() && it != token }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (nextToken != null) {
+                            retryWithToken = nextToken
+                            return@use
+                        }
+                    }
+                    if (code == 429 || code >= 500) {
+                        onNodeResult(node.id, false)
+                        return OAuthOutcome.Failover("node '${node.name}' returned HTTP $code")
+                    }
+                    if (code != 200) {
+                        val errorText = response.body?.string().orEmpty().take(500)
+                        onNodeResult(node.id, false)
+                        return OAuthOutcome.Failover("node '${node.name}' returned HTTP $code: $errorText")
+                    }
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    if (stream) {
+                        relayStream(
+                            response, output, node, kind, virtualModel, attemptIndex, elapsed, keepAlive, path,
+                            onHeadersCommitted = {
+                                clientCommitted = true
+                                onHeadersCommitted()
+                            },
+                            rawPassThrough = codexResponsesMode && kind == InboundKind.RESPONSES,
+                        )
+                        onNodeResult(node.id, true)
+                    } else {
+                        val text = response.body?.string().orEmpty()
+                        val finalBody = if (codexResponsesMode && kind == InboundKind.RESPONSES) {
+                            rewriteResponseModel(text, virtualModel)
+                        } else {
+                            convertNonStreamResponse(kind, node.protocol, text, virtualModel)
+                        }
+                        onNodeResult(node.id, true)
+                        logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
+                        clientCommitted = true
+                        onHeadersCommitted()
+                        writeSimpleResponse(output, 200, finalBody, keepAlive)
+                    }
+                    return OAuthOutcome.Done
+                }
+                if (retryWithToken != null) {
+                    token = retryWithToken
+                    continue
+                }
+            } catch (failure: IOException) {
+                onNodeResult(node.id, false)
+                if (clientCommitted) {
+                    logRequest(
+                        virtualModel, node, 200, System.currentTimeMillis() - startedAt, attemptIndex > 0,
+                        path = path,
+                        errorMessage = "stream aborted after response committed: ${failure.message}",
+                    )
+                    throw failure
+                }
+                return OAuthOutcome.Failover("node '${node.name}' failed: ${failure.message}")
+            }
+        }
+    }
+
+    private fun isOAuthAuthMode(authMode: String): Boolean =
+        isCodexAuthMode(authMode) || isGrokAuthMode(authMode)
+
+    private fun isCodexAuthMode(authMode: String): Boolean =
+        authMode.trim().equals(AUTH_OPENAI_CHATGPT, ignoreCase = true)
+
+    private fun isGrokAuthMode(authMode: String): Boolean =
+        authMode.trim().equals(AUTH_XAI_GROK, ignoreCase = true)
+
+    private fun effectiveBaseUrl(node: GatewayUpstreamNode): String {
+        val configured = node.baseUrl.trim()
+        if (configured.isNotEmpty()) return configured
+        return when {
+            isCodexAuthMode(node.authMode) -> CODEX_DEFAULT_BASE_URL
+            isGrokAuthMode(node.authMode) -> GROK_DEFAULT_BASE_URL
+            else -> configured
+        }
+    }
+
+    private fun buildOAuthRequest(
+        node: GatewayUpstreamNode,
+        token: String,
+        baseUrl: String,
+        codexResponsesMode: Boolean,
+        body: String,
+        stream: Boolean,
+    ): Request {
+        val trimmed = baseUrl.trimEnd('/')
+        val url = when {
+            codexResponsesMode -> if (trimmed.endsWith("/responses")) trimmed else "$trimmed/responses"
+            trimmed.endsWith("/chat/completions") -> trimmed
+            trimmed.endsWith("/responses") -> trimmed
+            else -> "$trimmed/chat/completions"
+        }
+        val builder = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Content-Type", "application/json")
+            .header("Accept", if (stream) "text/event-stream" else "application/json")
+            .post(body.toRequestBody("application/json".toMediaType()))
+        when {
+            isCodexAuthMode(node.authMode) -> {
+                codexAccountId(token)?.let { builder.header("ChatGPT-Account-Id", it) }
+                builder.header("originator", CODEX_ORIGINATOR)
+                builder.header("OpenAI-Beta", CODEX_OPENAI_BETA)
+            }
+            isGrokAuthMode(node.authMode) -> {
+                builder.header("X-XAI-Token-Auth", GROK_TOKEN_AUTH)
+                builder.header("x-grok-client-version", GROK_CLIENT_VERSION)
+                builder.header("x-grok-model-override", node.modelId)
+            }
+        }
+        return builder.build()
+    }
+
+    /** 从 Codex access token 的 JWT payload 中解析 `chatgpt_account_id`；解析失败返回 null。 */
+    private fun codexAccountId(accessToken: String): String? = runCatching {
+        val parts = accessToken.split('.')
+        if (parts.size < 2) return@runCatching null
+        val payloadText = String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+        val payload = Json.parseToJsonElement(payloadText).jsonObject
+        val auth = payload["https://api.openai.com/auth"] as? JsonObject ?: return@runCatching null
+        (auth["chatgpt_account_id"] as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    /** Codex 后端 `/responses` 入站请求清洗：替换模型、剔除不支持的字段并补齐必要开关。 */
+    private fun sanitizeResponsesPayload(payload: JsonObject, modelId: String, stream: Boolean): JsonObject {
+        val filtered = payload.filterKeys { it !in CODEX_UNSUPPORTED_FIELDS }.toMutableMap()
+        filtered["model"] = JsonPrimitive(modelId)
+        filtered["stream"] = JsonPrimitive(stream)
+        if ("store" !in filtered) filtered["store"] = JsonPrimitive(false)
+        if ("parallel_tool_calls" !in filtered) filtered["parallel_tool_calls"] = JsonPrimitive(true)
+        val include = (payload["include"] as? JsonArray)?.toMutableList() ?: mutableListOf()
+        if (include.none { (it as? JsonPrimitive)?.contentOrNull == "reasoning.encrypted_content" }) {
+            include.add(JsonPrimitive("reasoning.encrypted_content"))
+        }
+        filtered["include"] = JsonArray(include)
+        return JsonObject(filtered)
+    }
+
+    /** 把 Chat Completions 请求体转换为 Codex `/responses` 可接受的最小 Responses 请求体。 */
+    private fun chatToResponsesPayload(chatPayload: JsonObject, modelId: String, stream: Boolean): JsonObject {
+        val input = buildJsonArray {
+            val messages = chatPayload["messages"] as? JsonArray
+            messages?.forEach { element ->
+                val message = element as? JsonObject ?: return@forEach
+                val rawRole = (message["role"] as? JsonPrimitive)?.contentOrNull ?: "user"
+                val role = when (rawRole) {
+                    "developer" -> "system"
+                    "tool" -> "user"
+                    else -> rawRole
+                }
+                val contentType = if (role == "assistant") "output_text" else "input_text"
+                add(buildJsonObject {
+                    put("type", "message")
+                    put("role", role)
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            put("type", contentType)
+                            put("text", responseContentText(message["content"]))
+                        })
+                    })
+                })
+                (message["tool_calls"] as? JsonArray)?.forEach { callElement ->
+                    val call = callElement as? JsonObject ?: return@forEach
+                    val function = call["function"] as? JsonObject ?: return@forEach
+                    val name = (function["name"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                    val callId = (call["id"] as? JsonPrimitive)?.contentOrNull ?: "call_${call.hashCode()}"
+                    val arguments = (function["arguments"] as? JsonPrimitive)?.contentOrNull ?: "{}"
+                    add(buildJsonObject {
+                        put("type", "function_call")
+                        put("call_id", callId)
+                        put("name", name)
+                        put("arguments", arguments)
+                    })
+                }
+            }
+        }
+        return buildJsonObject {
+            put("model", modelId)
+            put("input", input)
+            put("stream", stream)
+            put("store", false)
+            put("parallel_tool_calls", true)
+            (chatPayload["tools"] as? JsonArray)?.let { tools ->
+                val converted = buildJsonArray {
+                    tools.forEach { element ->
+                        val tool = element as? JsonObject ?: return@forEach
+                        val function = tool["function"] as? JsonObject ?: return@forEach
+                        val name = (function["name"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                        add(buildJsonObject {
+                            put("type", "function")
+                            put("name", name)
+                            (function["description"] as? JsonPrimitive)?.contentOrNull?.let { put("description", it) }
+                            (function["parameters"] as? JsonObject)?.let { put("parameters", it) }
+                        })
+                    }
+                }
+                if (converted.isNotEmpty()) put("tools", converted)
+            }
+            put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
+        }
+    }
+
+    private fun responseContentText(content: JsonElement?): String = when (content) {
+        null, is JsonNull -> ""
+        is JsonPrimitive -> content.contentOrNull ?: content.content
+        is JsonArray -> content.joinToString("") { element ->
+            when (element) {
+                is JsonPrimitive -> element.contentOrNull ?: ""
+                is JsonObject -> (element["text"] as? JsonPrimitive)?.contentOrNull ?: ""
+                else -> ""
+            }
+        }
+        else -> ""
+    }
+
+    private fun rewriteResponseModel(text: String, virtualModel: String): String {
+        val payload = parseJsonObject(text) ?: return text
+        if (payload["model"] == null) return text
+        return JsonObject(payload + ("model" to JsonPrimitive(virtualModel))).toString()
+    }
+
+    /** 提取上游响应中的 `x-ratelimit-*` 与 `retry-after` 并回调；键统一小写。 */
+    private fun observeQuota(nodeId: String, headers: okhttp3.Headers) {
+        val callback = onQuotaObserved ?: return
+        val extracted = linkedMapOf<String, String>()
+        for (index in 0 until headers.size) {
+            val name = headers.name(index).lowercase(Locale.ROOT)
+            if (name.startsWith("x-ratelimit-") || name == "retry-after") {
+                extracted[name] = headers.value(index)
+            }
+        }
+        runCatching { callback(nodeId, extracted) }
     }
 
     /** WorkBuddy 对话目标 URL：`baseUrl` 已带 `/v2` 时直接接 `/chat/completions`，避免 `/v2/v2`。 */
@@ -583,6 +1009,7 @@ internal class LocalGatewayServer(
         keepAlive: Boolean,
         path: String,
         onHeadersCommitted: () -> Unit,
+        rawPassThrough: Boolean = false,
     ) {
         val source = response.body?.source() ?: throw IOException("empty upstream body")
         logRequest(virtualModel, node, 200, elapsedMs, attemptIndex > 0, path = path)
@@ -600,6 +1027,12 @@ internal class LocalGatewayServer(
         val protocol = node.protocol.lowercase(Locale.ROOT)
         try {
             when {
+                rawPassThrough -> {
+                    while (!closed.get()) {
+                        val line = source.readUtf8Line() ?: break
+                        writer.writeLine(line)
+                    }
+                }
                 kind == InboundKind.MESSAGES && protocol == PROTOCOL_ANTHROPIC -> {
                     while (!closed.get()) {
                         val line = source.readUtf8Line() ?: break
@@ -844,6 +1277,7 @@ internal class LocalGatewayServer(
         200 -> "OK"
         400 -> "Bad Request"
         404 -> "Not Found"
+        429 -> "Too Many Requests"
         502 -> "Bad Gateway"
         503 -> "Service Unavailable"
         else -> "Internal Server Error"
@@ -972,5 +1406,17 @@ internal class LocalGatewayServer(
         const val PROTOCOL_GEMINI = "gemini"
         const val ANTHROPIC_VERSION = "2023-06-01"
         const val EXPIRY_REFRESH_MARGIN_MS = 60_000L
+        const val AUTH_OPENAI_CHATGPT = "openai_chatgpt"
+        const val AUTH_XAI_GROK = "xai_grok"
+        const val CODEX_DEFAULT_BASE_URL = "https://chatgpt.com/backend-api/codex"
+        const val CODEX_BACKEND_PATH = "/backend-api/codex"
+        const val CODEX_ORIGINATOR = "eta"
+        const val CODEX_OPENAI_BETA = "responses=experimental"
+        const val GROK_DEFAULT_BASE_URL = "https://cli-chat-proxy.grok.com/v1"
+        const val GROK_TOKEN_AUTH = "xai-grok-cli"
+        const val GROK_CLIENT_VERSION = "1.0.77"
+        val CODEX_UNSUPPORTED_FIELDS = setOf(
+            "max_output_tokens", "max_tokens", "temperature", "top_p", "background", "conversation",
+        )
     }
 }

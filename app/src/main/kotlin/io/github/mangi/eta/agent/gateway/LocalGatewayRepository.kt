@@ -42,6 +42,13 @@ internal object LocalGatewayRepository {
     internal const val MAX_LOG_ENTRIES = 50
 
     private const val STRATEGY_ROUND_ROBIN = "round_robin"
+    private const val STRATEGY_WEIGHTED = "weighted"
+
+    /** 指数退避的冷却上限：10 分钟。 */
+    internal const val MAX_COOLDOWN_MS = 10 * 60 * 1000L
+
+    /** 单个节点的权重上限，避免配置写错导致游标数值溢出。 */
+    private const val MAX_WEIGHT = 10_000
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -59,11 +66,29 @@ internal object LocalGatewayRepository {
     val statusFlow: StateFlow<LocalGatewayRuntimeStatus> = _status.asStateFlow()
     val logsFlow: StateFlow<List<GatewayRequestLog>> = _logs.asStateFlow()
 
-    /** nodeId → 冷却到期时间（epoch millis）。 */
-    private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+    /**
+     * 节点熔断器条目。
+     *
+     * 用可变类而不是 data class，保证 [markNodeFailed] 等热路径不需要为每次状态变更复制对象；
+     * 所有读写都必须在 [circuitLock] 内进行。
+     */
+    private class CircuitEntry {
+        var state: GatewayCircuitState = GatewayCircuitState.CLOSED
+        var consecutiveFailures: Int = 0
+        var cooldownUntilMs: Long = 0L
+
+        /** 半开状态下探测请求是否已放行（只允许 1 个在途探测）。 */
+        var probeInFlight: Boolean = false
+    }
+
+    private val circuitLock = Any()
+    private val circuits = HashMap<String, CircuitEntry>()
 
     /** round_robin 策略的原子游标，按虚拟模型分组隔离，避免多个分组互相拨动轮询起点。 */
     private val roundRobinCursors = ConcurrentHashMap<String, AtomicInteger>()
+
+    /** weighted 策略的平滑加权轮询游标，key 为 `分组虚拟模型#节点 id`。 */
+    private val weightedCurrentWeights = ConcurrentHashMap<String, Int>()
 
     /**
      * 幂等加载持久化配置。
@@ -114,29 +139,51 @@ internal object LocalGatewayRepository {
     }
 
     /**
+     * 解析虚拟模型命中的分组，供上层提取 [GatewayRouteGroup] 上的参数覆写。
+     *
+     * 匹配顺序与 [selectCandidateNodes] 一致：
+     * 1. [GatewayRouteGroup.virtualModel] 精确匹配；
+     * 2. [GatewayRouteGroup.modelAliases] 精确匹配；
+     * 3. 通配符（`virtualModel` / `modelAliases` 中含 `*`）最长前缀匹配，`*` 本身作为兜底；
+     * 4. 节点 id/name 直连时返回该节点所在的分组。
+     *
+     * 未命中返回 `null`，由调用方决定兜底策略（例如不追加任何覆写）。
+     */
+    fun resolveRouteGroup(virtualModel: String): GatewayRouteGroup? {
+        val model = virtualModel.trim()
+        if (model.isEmpty()) return null
+        val groups = _config.value.groups
+        matchGroup(groups, model)?.let { return it }
+        return groups.firstOrNull { group ->
+            group.nodes.any { it.id == model || it.name == model }
+        }
+    }
+
+    /**
      * 按虚拟模型名选择候选节点，返回的顺序就是网关应当尝试的顺序。
      *
      * 规则：
-     * 1. 优先找 [GatewayRouteGroup.virtualModel] 精确匹配的分组；
-     * 2. 没有精确匹配时，回退到首个存在启用节点的分组；也支持直接用 node 的 id/name 指定；
-     * 3. 过滤 `enabled == false` 的节点，并剔除仍在冷却期的节点；
-     * 4. 若全部启用节点都在冷却期，则兜底返回全部启用节点并按冷却到期时间升序排列，
+     * 1. `virtualModel` 精确匹配 → `modelAliases` 精确匹配 → 通配符最长前缀匹配；
+     * 2. 没有分组命中时，回退到首个存在启用节点的分组；也支持直接用 node 的 id/name 指定；
+     * 3. 过滤 `enabled == false` 的节点，并剔除处于熔断 [GatewayCircuitState.OPEN] 的节点；
+     * 4. 若全部启用节点都在熔断期，则兜底返回全部启用节点并按冷却到期时间升序排列，
      *    避免「所有节点刚失败一次就永久无节点可用」的死锁；
-     * 5. `round_robin` 分组用原子游标轮转首节点，`failover` 分组保持优先级升序。
+     * 5. `round_robin` 用原子游标轮转首节点，`weighted` 用平滑加权轮询决定首节点，
+     *    `failover` 保持优先级升序。
      */
     fun selectCandidateNodes(
         virtualModel: String,
         nowMs: Long = System.currentTimeMillis(),
     ): List<GatewayUpstreamNode> {
+        val model = virtualModel.trim()
         val groups = _config.value.groups
-        val exact = groups.firstOrNull { it.virtualModel == virtualModel }
-        if (exact != null) return candidatesFrom(exact, nowMs)
+        matchGroup(groups, model)?.let { return candidatesFrom(it, nowMs) }
 
         // 允许把虚拟模型名直接写成某个节点 id/name，便于调试单条渠道。
-        // 仍遵守 enabled / 冷却过滤；冷却中的直连节点交给下面的分组兜底逻辑处理。
+        // 仍遵守 enabled / 熔断过滤；熔断中的直连节点交给下面的分组兜底逻辑处理。
         val directNode = groups.asSequence()
             .flatMap { it.nodes.asSequence() }
-            .firstOrNull { it.id == virtualModel || it.name == virtualModel }
+            .firstOrNull { it.id == model || it.name == model }
         if (directNode != null && directNode.enabled && !isNodeCoolingDown(directNode.id, nowMs)) {
             return listOf(directNode)
         }
@@ -147,35 +194,122 @@ internal object LocalGatewayRepository {
     }
 
     /**
-     * 标记节点失败并进入冷却。
+     * 标记节点失败并推进熔断状态。
      *
-     * [cooldownMs] 小于等于 0 等价于立即清除冷却，方便上层用配置里的
-     * `cooldownSeconds = 0` 关闭冷却机制。
+     * 连续失败次数 `n` 对应冷却 `min([baseCooldownMs] * 2^(n-1), [MAX_COOLDOWN_MS])`；
+     * 半开状态下的探测失败同样会累加失败次数，从而让退避翻倍。
+     * [baseCooldownMs] 小于等于 0 等价于立即清除熔断，方便上层用配置里的
+     * `cooldownSeconds = 0` 关闭熔断机制。
      */
-    fun markNodeFailed(nodeId: String, cooldownMs: Long) {
+    fun markNodeFailed(
+        nodeId: String,
+        baseCooldownMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
         if (nodeId.isBlank()) return
-        if (cooldownMs <= 0L) {
-            cooldownUntilMs.remove(nodeId)
-            return
+        synchronized(circuitLock) {
+            if (baseCooldownMs <= 0L) {
+                circuits.remove(nodeId)
+                return
+            }
+            val entry = circuits.getOrPut(nodeId) { CircuitEntry() }
+            refreshOpenEntry(entry, nowMs)
+            entry.consecutiveFailures += 1
+            val cooldown = backoffDelayMs(baseCooldownMs, entry.consecutiveFailures)
+            entry.state = GatewayCircuitState.OPEN
+            entry.cooldownUntilMs = nowMs + cooldown
+            entry.probeInFlight = false
         }
-        cooldownUntilMs[nodeId] = System.currentTimeMillis() + cooldownMs
     }
 
+    /** 兼容旧调用点：只给基础冷却时长时按当前时间推进熔断。 */
+    fun markNodeFailed(nodeId: String, cooldownMs: Long) {
+        markNodeFailed(nodeId, baseCooldownMs = cooldownMs)
+    }
+
+    /** 节点请求成功：熔断回到 [GatewayCircuitState.CLOSED] 并清零失败计数。 */
+    fun markNodeSucceeded(nodeId: String) {
+        if (nodeId.isBlank()) return
+        synchronized(circuitLock) {
+            circuits.remove(nodeId)
+        }
+    }
+
+    /** 查询节点熔断快照；[GatewayCircuitState.OPEN] 到期会顺手推进为半开。 */
+    fun circuitSnapshot(
+        nodeId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): GatewayNodeCircuitSnapshot {
+        synchronized(circuitLock) {
+            val entry = circuits[nodeId]
+                ?: return GatewayNodeCircuitSnapshot(GatewayCircuitState.CLOSED, 0, 0L)
+            refreshOpenEntry(entry, nowMs)
+            val remaining = if (entry.state == GatewayCircuitState.OPEN) {
+                (entry.cooldownUntilMs - nowMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            return GatewayNodeCircuitSnapshot(
+                state = entry.state,
+                consecutiveFailures = entry.consecutiveFailures,
+                cooldownRemainingMs = remaining,
+            )
+        }
+    }
+
+    /**
+     * 半开状态下抢占唯一的探测名额。
+     *
+     * 命中返回 `true`，此后同一节点在 [markNodeSucceeded] / [markNodeFailed] /
+     * [clearNodeCooldown] 之前都不会再放行探测请求。
+     */
+    fun tryAcquireProbe(
+        nodeId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (nodeId.isBlank()) return false
+        synchronized(circuitLock) {
+            val entry = circuits[nodeId] ?: return false
+            refreshOpenEntry(entry, nowMs)
+            if (entry.state != GatewayCircuitState.HALF_OPEN) return false
+            if (entry.probeInFlight) return false
+            entry.probeInFlight = true
+            return true
+        }
+    }
+
+    /**
+     * 回滚 [tryAcquireProbe] 抢占的探测名额。
+     *
+     * 半开探测在真正发往上游前若被本地限流拒绝，请求并未发出，必须归还名额；
+     * 否则节点会停留在「探测在途」而永久拒绝后续探测。仅当节点当前仍为
+     * [GatewayCircuitState.HALF_OPEN] 时清零，避免误改已转 OPEN/CLOSED 的状态。
+     */
+    fun releaseProbe(nodeId: String) {
+        if (nodeId.isBlank()) return
+        synchronized(circuitLock) {
+            val entry = circuits[nodeId] ?: return
+            if (entry.state == GatewayCircuitState.HALF_OPEN) {
+                entry.probeInFlight = false
+            }
+        }
+    }
+
+    /** 清除节点的冷却与熔断状态（UI 手动解除、或上层判定成功时调用）。 */
     fun clearNodeCooldown(nodeId: String) {
-        cooldownUntilMs.remove(nodeId)
+        markNodeSucceeded(nodeId)
     }
 
-    /** 查询节点是否仍在冷却；顺手清理已经到期的条目，避免 map 长期累积。 */
+    /** 查询节点是否仍在熔断退避期；半开状态视为可用（由 [tryAcquireProbe] 控制探测名额）。 */
     fun isNodeCoolingDown(
         nodeId: String,
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
-        val until = cooldownUntilMs[nodeId] ?: return false
-        if (until <= nowMs) {
-            cooldownUntilMs.remove(nodeId, until)
-            return false
+        synchronized(circuitLock) {
+            val entry = circuits[nodeId] ?: return false
+            refreshOpenEntry(entry, nowMs)
+            return entry.state == GatewayCircuitState.OPEN
         }
-        return true
     }
 
     /** 单测注入轻量密码器，避免依赖真实 AndroidKeyStore。 */
@@ -197,10 +331,59 @@ internal object LocalGatewayRepository {
             _config.value = LocalGatewayConfig()
             _status.value = LocalGatewayRuntimeStatus()
             _logs.value = emptyList()
-            cooldownUntilMs.clear()
+            synchronized(circuitLock) { circuits.clear() }
             roundRobinCursors.clear()
+            weightedCurrentWeights.clear()
             cipher = defaultCipher
         }
+    }
+
+    /**
+     * 顺序：`virtualModel` 精确 → `modelAliases` 精确 → 通配符最长前缀。
+     *
+     * 通配符匹配同时覆盖 [GatewayRouteGroup.virtualModel] 与 [GatewayRouteGroup.modelAliases]。
+     */
+    private fun matchGroup(
+        groups: List<GatewayRouteGroup>,
+        model: String,
+    ): GatewayRouteGroup? {
+        if (model.isEmpty()) return null
+        groups.firstOrNull { it.virtualModel == model }?.let { return it }
+        groups.firstOrNull { group -> group.modelAliases.any { it == model } }?.let { return it }
+        return wildcardGroup(groups, model)
+    }
+
+    /** 通配符匹配：`claude-*`、`openai` 斜杠前缀加 `*`、单个 `*` 兜底等；前后固定片段越长优先级越高。 */
+    private fun wildcardGroup(
+        groups: List<GatewayRouteGroup>,
+        model: String,
+    ): GatewayRouteGroup? {
+        var best: GatewayRouteGroup? = null
+        var bestScore = -1
+        groups.forEach { group ->
+            val patterns = ArrayList<String>(group.modelAliases.size + 1)
+            patterns.add(group.virtualModel)
+            patterns.addAll(group.modelAliases)
+            patterns.forEach { pattern ->
+                val score = wildcardScore(pattern, model) ?: return@forEach
+                if (score > bestScore) {
+                    bestScore = score
+                    best = group
+                }
+            }
+        }
+        return best
+    }
+
+    /** 返回匹配得分（前后固定片段长度之和），不匹配返回 `null`。 */
+    private fun wildcardScore(pattern: String, model: String): Int? {
+        val firstStar = pattern.indexOf('*')
+        if (firstStar < 0) return null
+        val prefix = pattern.substring(0, firstStar)
+        val suffix = pattern.substring(pattern.lastIndexOf('*') + 1)
+        if (!model.startsWith(prefix) || !model.endsWith(suffix)) return null
+        if (model.length < prefix.length + suffix.length) return null
+        return prefix.length + suffix.length
     }
 
     private fun candidatesFrom(
@@ -211,20 +394,22 @@ internal object LocalGatewayRepository {
         if (enabled.isEmpty()) return emptyList()
 
         val available = enabled.filterNot { isNodeCoolingDown(it.id, nowMs) }
-        val ordered = if (available.isNotEmpty()) {
+        val ordered: List<GatewayUpstreamNode> = if (available.isNotEmpty()) {
             // sortedBy 是稳定排序：同优先级时保持用户在配置里的原始顺序。
             available.sortedBy { it.priority }
         } else {
             enabled.sortedWith(
-                compareBy<GatewayUpstreamNode> { cooldownUntilMs[it.id] ?: Long.MAX_VALUE }
+                compareBy<GatewayUpstreamNode> { cooldownUntilOrMax(it.id, nowMs) }
                     .thenBy { it.priority },
             )
         }
 
-        return if (group.strategy == STRATEGY_ROUND_ROBIN) {
-            rotateForRoundRobin(group.virtualModel, ordered)
-        } else {
-            ordered
+        // 全员熔断的兜底列表只按“最早恢复”排序，不再套用轮询/加权，避免掩盖熔断状态。
+        if (available.isEmpty()) return ordered
+        return when (group.strategy) {
+            STRATEGY_ROUND_ROBIN -> rotateForRoundRobin(group.virtualModel, ordered)
+            STRATEGY_WEIGHTED -> orderByWeighted(group.virtualModel, ordered)
+            else -> ordered
         }
     }
 
@@ -238,6 +423,72 @@ internal object LocalGatewayRepository {
         val offset = Math.floorMod(cursor.getAndIncrement(), nodes.size)
         if (offset == 0) return nodes
         return nodes.subList(offset, nodes.size) + nodes.subList(0, offset)
+    }
+
+    /**
+     * 平滑加权轮询（nginx 算法）：每轮给所有可用节点加上自身权重，选当前权重最大的节点，
+     * 再让它减去总权重。多轮下来各节点被选中的次数严格按权重分配，且不会出现连续潮汐。
+     *
+     * 返回的列表把本次选中的节点放在首位，其余保持优先级顺序，方便上层顺序故障转移。
+     */
+    private fun orderByWeighted(
+        key: String,
+        nodes: List<GatewayUpstreamNode>,
+    ): List<GatewayUpstreamNode> {
+        if (nodes.size <= 1) return nodes
+        val effective = IntArray(nodes.size) { nodes[it].weight.coerceIn(0, MAX_WEIGHT) }
+        val total = effective.sum()
+        if (total <= 0) return nodes
+
+        synchronized(weightedCurrentWeights) {
+            val current = IntArray(nodes.size) { index ->
+                val cursorKey = "$key#${nodes[index].id}"
+                val next = (weightedCurrentWeights[cursorKey] ?: 0) + effective[index]
+                weightedCurrentWeights[cursorKey] = next
+                next
+            }
+            var bestIndex = -1
+            for (index in nodes.indices) {
+                if (effective[index] <= 0) continue
+                if (bestIndex < 0 || current[index] > current[bestIndex]) bestIndex = index
+            }
+            if (bestIndex < 0) return nodes
+            weightedCurrentWeights["$key#${nodes[bestIndex].id}"] = current[bestIndex] - total
+            return (0 until nodes.size)
+                .sortedWith(compareBy<Int> { if (it == bestIndex) 0 else 1 }.thenBy { it })
+                .map { nodes[it] }
+        }
+    }
+
+    /** 指数退避：`min(base * 2^(failures-1), MAX_COOLDOWN_MS)`，带溢出保护。 */
+    private fun backoffDelayMs(baseCooldownMs: Long, failures: Int): Long {
+        val base = baseCooldownMs.coerceAtLeast(1L)
+        val exponent = (failures - 1).coerceIn(0, 20)
+        val factor = 1L shl exponent
+        val delay = if (base > MAX_COOLDOWN_MS / factor) MAX_COOLDOWN_MS else base * factor
+        return delay.coerceAtMost(MAX_COOLDOWN_MS)
+    }
+
+    /** 冷却到期把 [GatewayCircuitState.OPEN] 推进为 [GatewayCircuitState.HALF_OPEN]；调用方须持 [circuitLock]。 */
+    private fun refreshOpenEntry(entry: CircuitEntry, nowMs: Long) {
+        if (entry.state == GatewayCircuitState.OPEN && nowMs >= entry.cooldownUntilMs) {
+            entry.state = GatewayCircuitState.HALF_OPEN
+            entry.cooldownUntilMs = 0L
+            entry.probeInFlight = false
+        }
+    }
+
+    /** 冷却到期时间；非熔断节点返回 [Long.MAX_VALUE]，让兜底排序把它放到最后。 */
+    private fun cooldownUntilOrMax(nodeId: String, nowMs: Long): Long {
+        synchronized(circuitLock) {
+            val entry = circuits[nodeId] ?: return Long.MAX_VALUE
+            refreshOpenEntry(entry, nowMs)
+            return if (entry.state == GatewayCircuitState.OPEN) {
+                entry.cooldownUntilMs
+            } else {
+                Long.MAX_VALUE
+            }
+        }
     }
 
     private fun readPersistedConfig(context: Context): LocalGatewayConfig? {

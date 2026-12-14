@@ -43,11 +43,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.mangi.eta.agent.gateway.GatewayCircuitState
 import io.github.mangi.eta.agent.gateway.GatewayRequestLog
 import io.github.mangi.eta.agent.gateway.GatewayRouteGroup
 import io.github.mangi.eta.agent.gateway.GatewayUpstreamNode
 import io.github.mangi.eta.agent.gateway.LocalGatewayConfig
 import io.github.mangi.eta.agent.gateway.LocalGatewayHost
+import io.github.mangi.eta.agent.gateway.LocalGatewayQuotaTracker
 import io.github.mangi.eta.agent.gateway.LocalGatewayRepository
 import io.github.mangi.eta.agent.gateway.LocalGatewayRuntimeStatus
 import io.github.mangi.eta.agent.gateway.WorkBuddyAuthClient
@@ -56,7 +58,9 @@ import io.github.mangi.eta.agent.gateway.WorkBuddyPendingAuth
 import io.github.mangi.eta.agent.gateway.WorkBuddySession
 import io.github.mangi.eta.agent.gateway.WorkBuddySite
 import io.github.mangi.eta.data.model.AnthropicProviderSetting
+import io.github.mangi.eta.data.model.GeminiProviderSetting
 import io.github.mangi.eta.data.model.Model
+import io.github.mangi.eta.data.model.ProviderAuthModes
 import io.github.mangi.eta.data.model.ProviderSetting
 import io.github.mangi.eta.data.provider.BuiltinProviders
 import io.github.mangi.eta.data.repository.ProviderRepository
@@ -87,8 +91,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val GATEWAY_STRATEGY_FAILOVER = "failover"
 private const val GATEWAY_STRATEGY_ROUND_ROBIN = "round_robin"
+private const val GATEWAY_STRATEGY_WEIGHTED = "weighted"
 private const val GATEWAY_PROTOCOL_OPENAI = "openai"
 private const val GATEWAY_PROTOCOL_ANTHROPIC = "anthropic"
+private const val GATEWAY_PROTOCOL_GEMINI = "gemini"
 private const val GATEWAY_PROTOCOL_WORKBUDDY = "workbuddy"
 private const val WORKBUDDY_AUTO_GROUP = "magpie-auto"
 private val WORKBUDDY_FALLBACK_MODELS = listOf(
@@ -96,6 +102,30 @@ private val WORKBUDDY_FALLBACK_MODELS = listOf(
     "glm-5.3-flash",
     "kimi-k2.6",
 )
+
+/** ProviderSetting 是否使用 OAuth 凭证（Codex / Grok），此时节点 apiKey 字段存 providerId。 */
+private fun ProviderSetting.isOAuth(): Boolean = ProviderAuthModes.isOAuth(authMode)
+
+/** Gemini 原生渠道：类型为 [GeminiProviderSetting] 或 BaseUrl 指向 Google Gemini 官方域名。 */
+private fun ProviderSetting.isGeminiProvider(): Boolean =
+    this is GeminiProviderSetting ||
+        baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
+
+/** 按 Provider 类型/OAuth 状态映射到网关节点协议。 */
+private fun gatewayProtocolForProvider(provider: ProviderSetting): String = when {
+    provider.isOAuth() -> GATEWAY_PROTOCOL_OPENAI
+    provider is AnthropicProviderSetting -> GATEWAY_PROTOCOL_ANTHROPIC
+    provider.isGeminiProvider() -> GATEWAY_PROTOCOL_GEMINI
+    else -> GATEWAY_PROTOCOL_OPENAI
+}
+
+/** 节点卡片上的认证方式标签：Codex/Grok OAuth 或自定义 authMode 原样展示。 */
+private fun gatewayAuthModeLabel(authMode: String): String =
+    when (authMode.trim().lowercase(Locale.ROOT)) {
+        ProviderAuthModes.OPENAI_CHATGPT -> "Codex OAuth"
+        ProviderAuthModes.XAI_GROK -> "Grok OAuth"
+        else -> authMode.trim()
+    }
 
 /**
  * 本地原生网关控制台。
@@ -153,16 +183,24 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
             LocalGatewayRepository.saveConfig(context, current.copy(groups = groups))
         }
     }
-    val saveGroup: (Int?, String, String) -> Unit = { index, virtualModel, strategy ->
+    val saveGroup: (Int?, GatewayRouteGroup) -> Unit = { index, edited ->
         val current = latestConfig()
         val groups = current.groups.toMutableList()
         if (index == null) {
-            groups += GatewayRouteGroup(virtualModel = virtualModel, strategy = strategy)
+            groups += edited.copy(nodes = emptyList())
         } else if (index in groups.indices) {
-            groups[index] = groups[index].copy(virtualModel = virtualModel, strategy = strategy)
+            val existing = groups[index]
+            groups[index] = existing.copy(
+                virtualModel = edited.virtualModel,
+                strategy = edited.strategy,
+                modelAliases = edited.modelAliases,
+                overrideTemperature = edited.overrideTemperature,
+                overrideMaxTokens = edited.overrideMaxTokens,
+                overrideReasoningEffort = edited.overrideReasoningEffort,
+            )
         }
         LocalGatewayRepository.saveConfig(context, current.copy(groups = groups))
-        Toast.makeText(context, "已保存分组「$virtualModel」", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "已保存分组「${edited.virtualModel}」", Toast.LENGTH_SHORT).show()
     }
     val deleteGroup: (Int) -> Unit = { index ->
         val current = latestConfig()
@@ -586,8 +624,8 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                 showGroupEditor = false
                 groupEditorIndex = null
             },
-            onSave = { virtualModel, strategy ->
-                saveGroup(groupEditorIndex, virtualModel, strategy)
+            onSave = { group ->
+                saveGroup(groupEditorIndex, group)
                 showGroupEditor = false
                 groupEditorIndex = null
             },
@@ -1184,11 +1222,21 @@ private fun GatewayGroupCard(
     onClearCooldown: (String) -> Unit,
     onDeleteNode: (String) -> Unit,
 ) {
-    val strategyColor = if (group.strategy == GATEWAY_STRATEGY_ROUND_ROBIN) {
-        DshPalette.purple()
-    } else {
-        DshPalette.blue()
+    val strategyLabel = when (group.strategy) {
+        GATEWAY_STRATEGY_ROUND_ROBIN -> "轮询 round_robin"
+        GATEWAY_STRATEGY_WEIGHTED -> "加权轮询 weighted"
+        else -> "故障转移 failover"
     }
+    val strategyColor = when (group.strategy) {
+        GATEWAY_STRATEGY_ROUND_ROBIN -> DshPalette.purple()
+        GATEWAY_STRATEGY_WEIGHTED -> DshPalette.green()
+        else -> DshPalette.blue()
+    }
+    val overrideSummary = buildList {
+        group.overrideTemperature?.let { add("Temperature=$it") }
+        group.overrideMaxTokens?.let { add("MaxTokens=$it") }
+        group.overrideReasoningEffort?.takeIf { it.isNotBlank() }?.let { add("ReasoningEffort=$it") }
+    }.joinToString(" · ")
     DshSurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -1199,7 +1247,7 @@ private fun GatewayGroupCard(
             title = group.virtualModel,
             trailing = {
                 DshTagBadge(
-                    text = if (group.strategy == GATEWAY_STRATEGY_ROUND_ROBIN) "轮询 round_robin" else "故障转移 failover",
+                    text = strategyLabel,
                     color = strategyColor,
                 )
             },
@@ -1209,6 +1257,28 @@ private fun GatewayGroupCard(
             fontSize = 11.5.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
+        if (group.modelAliases.isNotEmpty()) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "别名：${group.modelAliases.joinToString(", ")}",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (overrideSummary.isNotEmpty()) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = "参数覆写：$overrideSummary",
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Spacer(Modifier.height(9.dp))
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1262,16 +1332,53 @@ private fun GatewayNodeRow(
     onClearCooldown: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val coolingDown = LocalGatewayRepository.isNodeCoolingDown(node.id, nowMs)
+    val circuit = LocalGatewayRepository.circuitSnapshot(node.id, nowMs)
+    val coolingDown = circuit.state == GatewayCircuitState.OPEN
+    val halfOpen = circuit.state == GatewayCircuitState.HALF_OPEN
     val stateLabel = when {
         !node.enabled -> "已停用"
-        coolingDown -> "冷却中"
+        coolingDown -> "熔断中"
+        halfOpen -> "半开探测"
         else -> "可用"
     }
     val stateColor = when {
         !node.enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary
-        coolingDown -> DshPalette.orange()
+        coolingDown || halfOpen -> DshPalette.orange()
         else -> DshPalette.green()
+    }
+    val circuitDetail = when {
+        circuit.state == GatewayCircuitState.CLOSED -> null
+        circuit.cooldownRemainingMs > 0L ->
+            "剩余 ${(circuit.cooldownRemainingMs + 999L) / 1000L}s"
+        circuit.consecutiveFailures > 0 -> "连续失败 ${circuit.consecutiveFailures}"
+        else -> null
+    }
+    val quota = LocalGatewayQuotaTracker.snapshot(node.id)
+    val quotaExhausted = quota?.let { it.isRequestsExhausted(nowMs) || it.isTokensExhausted(nowMs) } == true
+    val retryAfterActive = quota?.isRetryAfterActive(nowMs) == true
+    val quotaDepleted = quota?.isDepleted(nowMs) == true
+    val limitSummary = buildList {
+        add("权重 ${node.weight}")
+        if (node.maxQps > 0) add("QPS≤${node.maxQps}")
+        if (node.maxConcurrent > 0) add("并发≤${node.maxConcurrent}")
+    }.joinToString(" · ")
+    val quotaSummary = quota?.let { snapshot ->
+        buildList {
+            snapshot.remainingRequests?.let { remaining ->
+                val limit = snapshot.limitRequests
+                add(if (limit != null) "请求 $remaining/$limit" else "请求剩余 $remaining")
+            }
+            snapshot.remainingTokens?.let { remaining ->
+                val limit = snapshot.limitTokens
+                add(if (limit != null) "Token $remaining/$limit" else "Token 剩余 $remaining")
+            }
+        }.joinToString(" · ")
+    }.orEmpty()
+    val quotaText = when {
+        quotaSummary.isNotBlank() && quotaDepleted -> "配额：$quotaSummary（受限）"
+        quotaSummary.isNotBlank() -> "配额：$quotaSummary"
+        quotaDepleted -> "配额：上游限流冷却中"
+        else -> null
     }
     Column(
         modifier = Modifier
@@ -1311,12 +1418,32 @@ private fun GatewayNodeRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DshTagBadge(text = stateLabel, color = stateColor, selected = coolingDown)
-            DshTagBadge(
-                text = if (node.apiKey.isBlank()) "未配置 Key" else "Key 已配置",
-                color = if (node.apiKey.isBlank()) DshPalette.red() else DshPalette.cyan(),
-            )
-            if (coolingDown) {
+            DshTagBadge(text = stateLabel, color = stateColor, selected = coolingDown || halfOpen)
+            if (circuitDetail != null) {
+                DshTagBadge(
+                    text = circuitDetail,
+                    color = DshPalette.orange(),
+                    selected = coolingDown || halfOpen,
+                )
+            }
+            if (node.authMode.isNotBlank()) {
+                DshTagBadge(
+                    text = gatewayAuthModeLabel(node.authMode),
+                    color = DshPalette.orange(),
+                    selected = true,
+                )
+            } else {
+                DshTagBadge(
+                    text = if (node.apiKey.isBlank()) "未配置 Key" else "Key 已配置",
+                    color = if (node.apiKey.isBlank()) DshPalette.red() else DshPalette.cyan(),
+                )
+            }
+            if (quotaExhausted) {
+                DshTagBadge(text = "配额已耗尽", color = DshPalette.red(), selected = true)
+            } else if (retryAfterActive) {
+                DshTagBadge(text = "限流冷却中", color = DshPalette.orange(), selected = true)
+            }
+            if (circuit.state != GatewayCircuitState.CLOSED) {
                 DshTagBadge(
                     text = "清除冷却",
                     color = DshPalette.orange(),
@@ -1330,6 +1457,28 @@ private fun GatewayNodeRow(
             )
         }
         Spacer(Modifier.height(6.dp))
+        Text(
+            text = limitSummary,
+            fontSize = 11.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (quotaText != null) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = quotaText,
+                fontSize = 11.sp,
+                color = if (quotaDepleted) {
+                    DshPalette.red()
+                } else {
+                    MiuixTheme.colorScheme.onSurfaceVariantSummary
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
         Text(
             text = node.baseUrl,
             fontSize = 11.sp,
@@ -1463,13 +1612,32 @@ private fun GatewayGroupEditorDialog(
     initial: GatewayRouteGroup?,
     existingVirtualModels: Set<String>,
     onDismiss: () -> Unit,
-    onSave: (virtualModel: String, strategy: String) -> Unit,
+    onSave: (GatewayRouteGroup) -> Unit,
 ) {
     val editing = initial != null
     var virtualModel by remember(initial) { mutableStateOf(initial?.virtualModel.orEmpty()) }
     var strategy by remember(initial) { mutableStateOf(initial?.strategy ?: GATEWAY_STRATEGY_FAILOVER) }
+    var aliasesText by remember(initial) {
+        mutableStateOf(initial?.modelAliases?.joinToString(", ").orEmpty())
+    }
+    var overrideTemperatureText by remember(initial) {
+        mutableStateOf(initial?.overrideTemperature?.let { it.toString() } ?: "")
+    }
+    var overrideMaxTokensText by remember(initial) {
+        mutableStateOf(initial?.overrideMaxTokens?.let { it.toString() } ?: "")
+    }
+    var overrideReasoningEffortText by remember(initial) {
+        mutableStateOf(initial?.overrideReasoningEffort.orEmpty())
+    }
     var validationMessage by remember(initial) { mutableStateOf<String?>(null) }
     val modelState = rememberDraftTextFieldState(virtualModel) { virtualModel = it }
+    val aliasesState = rememberDraftTextFieldState(aliasesText) { aliasesText = it }
+    val overrideTemperatureState =
+        rememberDraftTextFieldState(overrideTemperatureText) { overrideTemperatureText = it }
+    val overrideMaxTokensState =
+        rememberDraftTextFieldState(overrideMaxTokensText) { overrideMaxTokensText = it }
+    val overrideReasoningEffortState =
+        rememberDraftTextFieldState(overrideReasoningEffortText) { overrideReasoningEffortText = it }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1527,16 +1695,68 @@ private fun GatewayGroupEditorDialog(
                         selected = strategy == GATEWAY_STRATEGY_ROUND_ROBIN,
                         onClick = { strategy = GATEWAY_STRATEGY_ROUND_ROBIN },
                     )
+                    DshTagBadge(
+                        text = "加权轮询 weighted",
+                        color = DshPalette.green(),
+                        selected = strategy == GATEWAY_STRATEGY_WEIGHTED,
+                        onClick = { strategy = GATEWAY_STRATEGY_WEIGHTED },
+                    )
                 }
                 Text(
-                    text = if (strategy == GATEWAY_STRATEGY_ROUND_ROBIN) {
-                        "轮询：在可用节点之间依次轮转请求起点。"
-                    } else {
-                        "故障转移：按优先级顺序尝试，失败节点进入冷却后自动跳过。"
+                    text = when (strategy) {
+                        GATEWAY_STRATEGY_ROUND_ROBIN ->
+                            "轮询：在可用节点之间依次轮转请求起点。"
+                        GATEWAY_STRATEGY_WEIGHTED ->
+                            "加权轮询：按节点权重做平滑加权轮询，权重越大被选中的比例越高。"
+                        else ->
+                            "故障转移：按优先级顺序尝试，失败节点进入冷却后自动跳过。"
                     },
                     fontSize = 11.5.sp,
                     lineHeight = 16.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = "通配符 / 别名（逗号分隔）",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                TextField(
+                    state = aliasesState,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    label = "modelAliases（如 claude-*, gpt-4o-mini）",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = "别名与虚拟模型名一起参与路由匹配；含 * 的模式按最长前缀优先，单个 * 作为兜底。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = "参数覆写（留空表示不覆写）",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                TextField(
+                    state = overrideTemperatureState,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    label = "Temperature（0-2，如 0.7）",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextField(
+                    state = overrideMaxTokensState,
+                    inputTransformation = DecimalDigits,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    label = "MaxTokens（正整数）",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextField(
+                    state = overrideReasoningEffortState,
+                    lineLimits = TextFieldLineLimits.SingleLine,
+                    label = "ReasoningEffort（如 low / medium / high）",
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 validationMessage?.let { message ->
                     Text(
@@ -1562,18 +1782,54 @@ private fun GatewayGroupEditorDialog(
                         color = MiuixTheme.colorScheme.primary,
                         onClick = {
                             val normalized = virtualModel.trim()
+                            val aliases = aliasesText
+                                .split(',', '，')
+                                .map { it.trim() }
+                                .filter { it.isNotBlank() }
+                                .distinct()
+                            val temperatureRaw = overrideTemperatureText.trim()
+                            val maxTokensRaw = overrideMaxTokensText.trim()
+                            val effortRaw = overrideReasoningEffortText.trim()
+                            val parsedTemperature = temperatureRaw
+                                .takeIf { it.isNotEmpty() }
+                                ?.toDoubleOrNull()
+                            val parsedMaxTokens = maxTokensRaw
+                                .takeIf { it.isNotEmpty() }
+                                ?.toIntOrNull()
                             val error = when {
                                 normalized.isBlank() -> "请填写虚拟模型名"
                                 normalized.length > 80 -> "虚拟模型名最长 80 个字符"
                                 normalized.any { it.isWhitespace() } -> "虚拟模型名不能包含空白"
                                 normalized in existingVirtualModels -> "该虚拟模型名已存在"
+                                aliases.any { it.length > 80 } -> "别名最长 80 个字符"
+                                aliases.any { alias -> alias.any { it.isWhitespace() } } ->
+                                    "别名不能包含空白"
+                                temperatureRaw.isNotEmpty() &&
+                                    (parsedTemperature == null ||
+                                        !parsedTemperature.isFinite() ||
+                                        parsedTemperature !in 0.0..2.0) ->
+                                    "Temperature 需为 0-2 之间的数字"
+                                maxTokensRaw.isNotEmpty() &&
+                                    (parsedMaxTokens == null || parsedMaxTokens <= 0) ->
+                                    "MaxTokens 需为正整数"
+                                effortRaw.any { it.isWhitespace() } ->
+                                    "ReasoningEffort 不能包含空白"
                                 else -> null
                             }
                             if (error != null) {
                                 validationMessage = error
                             } else {
                                 validationMessage = null
-                                onSave(normalized, strategy)
+                                onSave(
+                                    GatewayRouteGroup(
+                                        virtualModel = normalized,
+                                        strategy = strategy,
+                                        modelAliases = aliases,
+                                        overrideTemperature = parsedTemperature,
+                                        overrideMaxTokens = parsedMaxTokens,
+                                        overrideReasoningEffort = effortRaw.ifEmpty { null },
+                                    ),
+                                )
                             }
                         },
                     )
@@ -1597,9 +1853,13 @@ private fun GatewayNodeEditorDialog(
     var name by remember { mutableStateOf("") }
     var baseUrl by remember { mutableStateOf("") }
     var apiKey by remember { mutableStateOf("") }
+    var authMode by remember { mutableStateOf("") }
     var modelId by remember { mutableStateOf("") }
     var protocol by remember { mutableStateOf(GATEWAY_PROTOCOL_OPENAI) }
     var priorityText by remember { mutableStateOf("0") }
+    var weightText by remember { mutableStateOf("1") }
+    var maxQpsText by remember { mutableStateOf("0") }
+    var maxConcurrentText by remember { mutableStateOf("0") }
     var validationMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
@@ -1607,7 +1867,7 @@ private fun GatewayNodeEditorDialog(
             runCatching { ProviderRepository.allProviders() }.getOrDefault(emptyList())
         }.filter {
             it.isEnabled &&
-                it.apiKey.isNotBlank() &&
+                (it.apiKey.isNotBlank() || it.isOAuth()) &&
                 it.id != BuiltinProviders.LOCAL_GATEWAY_ID &&
                 it.models.any { model -> model.isEnabled }
         }
@@ -1619,18 +1879,22 @@ private fun GatewayNodeEditorDialog(
     val apiKeyState = rememberDraftTextFieldState(apiKey) { apiKey = it }
     val modelIdState = rememberDraftTextFieldState(modelId) { modelId = it }
     val priorityState = rememberDraftTextFieldState(priorityText) { priorityText = it }
+    val weightState = rememberDraftTextFieldState(weightText) { weightText = it }
+    val maxQpsState = rememberDraftTextFieldState(maxQpsText) { maxQpsText = it }
+    val maxConcurrentState = rememberDraftTextFieldState(maxConcurrentText) { maxConcurrentText = it }
 
     val fillFromProvider: (ProviderSetting, Model) -> Unit = { provider, model ->
+        val oauth = provider.isOAuth()
         name = "${provider.name} · ${model.displayName.ifBlank { model.modelId }}"
         baseUrl = provider.baseUrl
-        apiKey = provider.apiKey
+        apiKey = if (oauth) provider.id else provider.apiKey
+        authMode = if (oauth) provider.authMode else ""
         modelId = model.modelId
-        protocol = if (provider is AnthropicProviderSetting) {
-            GATEWAY_PROTOCOL_ANTHROPIC
-        } else {
-            GATEWAY_PROTOCOL_OPENAI
-        }
+        protocol = gatewayProtocolForProvider(provider)
         priorityText = "0"
+        weightText = "1"
+        maxQpsText = "0"
+        maxConcurrentText = "0"
         validationMessage = null
         showImport = false
     }
@@ -1684,7 +1948,7 @@ private fun GatewayNodeEditorDialog(
                         )
                     } else if (importableProviders.isEmpty()) {
                         Text(
-                            text = "没有可导入的 Provider。请先在「模型服务」中启用一个渠道并填写 API Key。",
+                            text = "没有可导入的 Provider。请先在「模型服务」中启用一个渠道并填写 API Key 或完成 OAuth 登录。",
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -1701,7 +1965,14 @@ private fun GatewayNodeEditorDialog(
                             if (enabledModels.isNotEmpty()) {
                                 Spacer(Modifier.height(2.dp))
                                 Text(
-                                    text = provider.name,
+                                    text = buildString {
+                                        append(provider.name)
+                                        when {
+                                            provider.isOAuth() -> append(" · OAuth")
+                                            provider is AnthropicProviderSetting -> append(" · Anthropic")
+                                            provider.isGeminiProvider() -> append(" · Gemini")
+                                        }
+                                    },
                                     fontSize = 12.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MiuixTheme.colorScheme.onSurface,
@@ -1713,10 +1984,11 @@ private fun GatewayNodeEditorDialog(
                                     enabledModels.forEach { model ->
                                         DshTagBadge(
                                             text = model.displayName.ifBlank { model.modelId },
-                                            color = if (provider is AnthropicProviderSetting) {
-                                                DshPalette.purple()
-                                            } else {
-                                                DshPalette.blue()
+                                            color = when {
+                                                provider.isOAuth() -> DshPalette.orange()
+                                                provider is AnthropicProviderSetting -> DshPalette.purple()
+                                                provider.isGeminiProvider() -> DshPalette.green()
+                                                else -> DshPalette.blue()
                                             },
                                             onClick = { fillFromProvider(provider, model) },
                                         )
@@ -1758,9 +2030,36 @@ private fun GatewayNodeEditorDialog(
                     TextField(
                         state = apiKeyState,
                         lineLimits = TextFieldLineLimits.SingleLine,
-                        label = "ApiKey（仅保存在本机配置）",
+                        label = if (authMode.isNotBlank()) {
+                            "Provider ID（OAuth 凭证自动复用）"
+                        } else {
+                            "ApiKey（仅保存在本机配置）"
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (authMode.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "OAuth 导入：${gatewayAuthModeLabel(authMode)}（运行时复用登录凭证，不落盘 Token）",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = DshPalette.orange(),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            DshTagBadge(
+                                text = "改为静态 Key",
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                onClick = {
+                                    authMode = ""
+                                    apiKey = ""
+                                },
+                            )
+                        }
+                    }
                     TextField(
                         state = modelIdState,
                         lineLimits = TextFieldLineLimits.SingleLine,
@@ -1789,12 +2088,39 @@ private fun GatewayNodeEditorDialog(
                             selected = protocol == GATEWAY_PROTOCOL_ANTHROPIC,
                             onClick = { protocol = GATEWAY_PROTOCOL_ANTHROPIC },
                         )
+                        DshTagBadge(
+                            text = "Gemini",
+                            color = DshPalette.green(),
+                            selected = protocol == GATEWAY_PROTOCOL_GEMINI,
+                            onClick = { protocol = GATEWAY_PROTOCOL_GEMINI },
+                        )
                     }
                     TextField(
                         state = priorityState,
                         inputTransformation = DecimalDigits,
                         lineLimits = TextFieldLineLimits.SingleLine,
                         label = "优先级（越小越先尝试）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextField(
+                        state = weightState,
+                        inputTransformation = DecimalDigits,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        label = "权重 weight（默认 1，加权轮询下越大越常被选中）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextField(
+                        state = maxQpsState,
+                        inputTransformation = DecimalDigits,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        label = "每秒请求上限 maxQps（0=不限）",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    TextField(
+                        state = maxConcurrentState,
+                        inputTransformation = DecimalDigits,
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        label = "最大并发 maxConcurrent（0=不限）",
                         modifier = Modifier.fillMaxWidth(),
                     )
                     validationMessage?.let { message ->
@@ -1821,6 +2147,9 @@ private fun GatewayNodeEditorDialog(
                             color = MiuixTheme.colorScheme.primary,
                             onClick = {
                                 val normalizedBaseUrl = baseUrl.trim()
+                                val weight = weightText.trim().ifBlank { "1" }.toIntOrNull()
+                                val maxQps = maxQpsText.trim().ifBlank { "0" }.toIntOrNull()
+                                val maxConcurrent = maxConcurrentText.trim().ifBlank { "0" }.toIntOrNull()
                                 val error = when {
                                     name.isBlank() -> "请填写节点名称"
                                     normalizedBaseUrl.isBlank() -> "请填写 BaseUrl"
@@ -1828,6 +2157,12 @@ private fun GatewayNodeEditorDialog(
                                         !normalizedBaseUrl.startsWith("https://") ->
                                         "BaseUrl 需以 http:// 或 https:// 开头"
                                     modelId.isBlank() -> "请填写上游 ModelId"
+                                    weight == null || weight !in 0..10_000 ->
+                                        "权重需为 0-10000 的整数"
+                                    maxQps == null || maxQps < 0 ->
+                                        "maxQps 需为不小于 0 的整数（0=不限）"
+                                    maxConcurrent == null || maxConcurrent < 0 ->
+                                        "maxConcurrent 需为不小于 0 的整数（0=不限）"
                                     else -> null
                                 }
                                 if (error != null) {
@@ -1846,6 +2181,10 @@ private fun GatewayNodeEditorDialog(
                                             priority = priorityText.trim()
                                                 .ifBlank { "0" }
                                                 .toIntOrNull() ?: 0,
+                                            authMode = authMode.trim(),
+                                            weight = weight ?: 1,
+                                            maxQps = maxQps ?: 0,
+                                            maxConcurrent = maxConcurrent ?: 0,
                                         ),
                                     )
                                 }
@@ -2013,20 +2352,23 @@ private fun importableGatewayNodes(providers: List<ProviderSetting>): List<Gatew
 private fun gatewayNodeFromProvider(
     provider: ProviderSetting,
     model: Model,
-): GatewayUpstreamNode = GatewayUpstreamNode(
-    id = ProviderRepository.newId(),
-    name = "${provider.name} · ${model.displayName.ifBlank { model.modelId }}",
-    baseUrl = provider.baseUrl,
-    apiKey = provider.apiKey,
-    modelId = model.modelId,
-    protocol = if (provider is AnthropicProviderSetting) {
-        GATEWAY_PROTOCOL_ANTHROPIC
-    } else {
-        GATEWAY_PROTOCOL_OPENAI
-    },
-    enabled = true,
-    priority = 0,
-)
+): GatewayUpstreamNode {
+    val oauth = provider.isOAuth()
+    return GatewayUpstreamNode(
+        id = ProviderRepository.newId(),
+        name = "${provider.name} · ${model.displayName.ifBlank { model.modelId }}",
+        baseUrl = provider.baseUrl,
+        apiKey = if (oauth) provider.id else provider.apiKey,
+        modelId = model.modelId,
+        protocol = gatewayProtocolForProvider(provider),
+        enabled = true,
+        priority = 0,
+        authMode = if (oauth) provider.authMode else "",
+        weight = 1,
+        maxQps = 0,
+        maxConcurrent = 0,
+    )
+}
 
 private fun formatGatewayLogTime(timestampMs: Long): String =
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))

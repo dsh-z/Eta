@@ -8,6 +8,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -123,6 +124,108 @@ class LocalGatewayRoutingTest {
     }
 
     @Test
+    fun aliasAndWildcardRoutingPreferExactMatches() {
+        save(
+            GatewayRouteGroup(virtualModel = "claude-*", nodes = listOf(node("wild"))),
+            GatewayRouteGroup(virtualModel = "claude-sonnet-4", nodes = listOf(node("exact"))),
+            GatewayRouteGroup(
+                virtualModel = "openai/*",
+                modelAliases = listOf("gpt-alias"),
+                nodes = listOf(node("openai")),
+            ),
+        )
+
+        // 精确 virtualModel 优先于通配符。
+        assertEquals(listOf("exact"), candidateIds("claude-sonnet-4"))
+        // 别名精确命中，别名本身即使不含 `*` 也参与匹配。
+        assertEquals(listOf("openai"), candidateIds("gpt-alias"))
+        assertEquals(listOf("wild"), candidateIds("claude-opus-4"))
+        assertEquals(listOf("openai"), candidateIds("openai/gpt-5"))
+    }
+
+    @Test
+    fun wildcardRouteUsesLongestPrefixMatch() {
+        save(
+            GatewayRouteGroup(virtualModel = "*", nodes = listOf(node("any"))),
+            GatewayRouteGroup(virtualModel = "claude-*", nodes = listOf(node("claude"))),
+            GatewayRouteGroup(virtualModel = "claude-sonnet-*", nodes = listOf(node("sonnet"))),
+        )
+
+        assertEquals(listOf("sonnet"), candidateIds("claude-sonnet-4-20250514"))
+        assertEquals(listOf("claude"), candidateIds("claude-opus-4"))
+        assertEquals(listOf("any"), candidateIds("gpt-5"))
+    }
+
+    @Test
+    fun nodeIdAndNameCanBeAddressedDirectly() {
+        save(
+            GatewayRouteGroup(
+                virtualModel = "magpie-auto",
+                nodes = listOf(
+                    node("a", priority = 0),
+                    node("b", priority = 1),
+                ),
+            ),
+        )
+
+        assertEquals(listOf("a"), candidateIds("a"))
+        assertEquals(listOf("b"), candidateIds("节点-b"))
+        // 直连节点同样遵守熔断过滤：失败后回落到分组的其他可用节点。
+        LocalGatewayRepository.markNodeFailed("a", cooldownMs = 60_000L)
+        assertEquals(listOf("b"), candidateIds("a"))
+        assertEquals(listOf("b"), candidateIds("magpie-auto"))
+    }
+
+    @Test
+    fun resolveRouteGroupExposesAliasWildcardAndOverrides() {
+        save(
+            GatewayRouteGroup(
+                virtualModel = "claude-*",
+                modelAliases = listOf("claude-latest"),
+                overrideTemperature = 0.2,
+                overrideMaxTokens = 4096,
+                overrideReasoningEffort = "high",
+                nodes = listOf(node("claude")),
+            ),
+        )
+
+        val aliasGroup = LocalGatewayRepository.resolveRouteGroup("claude-latest")
+        assertNotNull(aliasGroup)
+        assertEquals("claude-*", aliasGroup!!.virtualModel)
+        assertEquals(0.2, aliasGroup.overrideTemperature!!, 1e-9)
+        assertEquals(4096, aliasGroup.overrideMaxTokens)
+        assertEquals("high", aliasGroup.overrideReasoningEffort)
+
+        assertEquals("claude-*", LocalGatewayRepository.resolveRouteGroup("claude-opus-4")?.virtualModel)
+        // 节点 id/name 直连时返回所属分组，便于沿用该组的参数覆写。
+        assertEquals("claude-*", LocalGatewayRepository.resolveRouteGroup("claude")?.virtualModel)
+        assertNull(LocalGatewayRepository.resolveRouteGroup("  "))
+    }
+
+    @Test
+    fun weightedStrategyFollowsSmoothWeightedRoundRobin() {
+        save(
+            GatewayRouteGroup(
+                virtualModel = "magpie-auto",
+                strategy = "weighted",
+                nodes = listOf(
+                    node("heavy", priority = 0, weight = 3),
+                    node("light", priority = 1, weight = 1),
+                ),
+            ),
+        )
+
+        val picks = List(8) { candidateIds("magpie-auto") }
+
+        // 平滑加权轮询：每 4 次严格 3:1，且不会把 light 挤到最后一次性消耗。
+        assertEquals(
+            listOf("heavy", "heavy", "light", "heavy", "heavy", "heavy", "light", "heavy"),
+            picks.map { it.first() },
+        )
+        assertTrue(picks.all { it.size == 2 && it.toSet() == setOf("heavy", "light") })
+    }
+
+    @Test
     fun markNodeFailedExcludesNodeUntilCooldownClears() {
         save(
             GatewayRouteGroup(
@@ -196,6 +299,190 @@ class LocalGatewayRoutingTest {
             listOf("a", "b"),
             LocalGatewayRepository.selectCandidateNodes("magpie-auto", afterCooldown).map { it.id },
         )
+    }
+
+    @Test
+    fun circuitBreakerBacksOffExponentiallyAndOpensHalfOpenProbe() {
+        save(
+            GatewayRouteGroup(
+                virtualModel = "magpie-auto",
+                nodes = listOf(node("a", priority = 0)),
+            ),
+        )
+        val base = 1_000L
+        val t0 = 1_000_000L
+
+        LocalGatewayRepository.markNodeFailed("a", base, t0)
+        var snapshot = LocalGatewayRepository.circuitSnapshot("a", t0)
+        assertEquals(GatewayCircuitState.OPEN, snapshot.state)
+        assertEquals(1, snapshot.consecutiveFailures)
+        assertEquals(1_000L, snapshot.cooldownRemainingMs)
+        assertTrue(LocalGatewayRepository.isNodeCoolingDown("a", t0))
+        assertTrue(LocalGatewayRepository.selectCandidateNodes("magpie-auto", t0).isNotEmpty())
+
+        // 冷却到期后再次失败：退避 1s → 2s → 4s 翻倍。
+        LocalGatewayRepository.markNodeFailed("a", base, t0 + 1_000L)
+        snapshot = LocalGatewayRepository.circuitSnapshot("a", t0 + 1_000L)
+        assertEquals(2, snapshot.consecutiveFailures)
+        assertEquals(2_000L, snapshot.cooldownRemainingMs)
+
+        LocalGatewayRepository.markNodeFailed("a", base, t0 + 3_000L)
+        snapshot = LocalGatewayRepository.circuitSnapshot("a", t0 + 3_000L)
+        assertEquals(3, snapshot.consecutiveFailures)
+        assertEquals(4_000L, snapshot.cooldownRemainingMs)
+
+        // 冷却到期自动进入 HALF_OPEN，且只放行一个探测请求。
+        val halfOpenAt = t0 + 7_000L
+        assertEquals(GatewayCircuitState.HALF_OPEN, circuitState("a", halfOpenAt))
+        assertEquals(0L, LocalGatewayRepository.circuitSnapshot("a", halfOpenAt).cooldownRemainingMs)
+        assertTrue(LocalGatewayRepository.tryAcquireProbe("a", halfOpenAt))
+        assertFalse(LocalGatewayRepository.tryAcquireProbe("a", halfOpenAt))
+
+        // 探测失败：回到 OPEN，失败次数 +1 使退避翻倍（4s → 8s）。
+        LocalGatewayRepository.markNodeFailed("a", base, halfOpenAt)
+        snapshot = LocalGatewayRepository.circuitSnapshot("a", halfOpenAt)
+        assertEquals(GatewayCircuitState.OPEN, snapshot.state)
+        assertEquals(4, snapshot.consecutiveFailures)
+        assertEquals(8_000L, snapshot.cooldownRemainingMs)
+
+        // 再次到期后探测成功：转 CLOSED 并清零失败计数。
+        val recoveredAt = halfOpenAt + 8_000L
+        assertEquals(GatewayCircuitState.HALF_OPEN, circuitState("a", recoveredAt))
+        assertTrue(LocalGatewayRepository.tryAcquireProbe("a", recoveredAt))
+        LocalGatewayRepository.markNodeSucceeded("a")
+        snapshot = LocalGatewayRepository.circuitSnapshot("a", recoveredAt)
+        assertEquals(GatewayCircuitState.CLOSED, snapshot.state)
+        assertEquals(0, snapshot.consecutiveFailures)
+        assertEquals(0L, snapshot.cooldownRemainingMs)
+        assertFalse(LocalGatewayRepository.isNodeCoolingDown("a", recoveredAt))
+    }
+
+    @Test
+    fun releaseProbeRollsBackHalfOpenSlotAfterRateLimitRejection() {
+        val base = 1_000L
+        val t0 = 1_000_000L
+        LocalGatewayRepository.markNodeFailed("probe", base, t0)
+
+        // 冷却到期进入 HALF_OPEN，唯一探测名额被抢占。
+        val halfOpenAt = t0 + base
+        assertEquals(GatewayCircuitState.HALF_OPEN, circuitState("probe", halfOpenAt))
+        assertTrue(LocalGatewayRepository.tryAcquireProbe("probe", halfOpenAt))
+        assertFalse(LocalGatewayRepository.tryAcquireProbe("probe", halfOpenAt))
+
+        // 模拟限流拒绝后的名额回滚：名额归还后仍处于 HALF_OPEN，可再次抢占且仍限 1 个。
+        LocalGatewayRepository.releaseProbe("probe")
+        assertEquals(GatewayCircuitState.HALF_OPEN, circuitState("probe", halfOpenAt))
+        assertTrue(LocalGatewayRepository.tryAcquireProbe("probe", halfOpenAt))
+        assertFalse(LocalGatewayRepository.tryAcquireProbe("probe", halfOpenAt))
+
+        // 回滚不影响探测失败后的 OPEN 状态；未知节点释放为安全空操作。
+        LocalGatewayRepository.markNodeFailed("probe", base, halfOpenAt)
+        LocalGatewayRepository.releaseProbe("probe")
+        LocalGatewayRepository.releaseProbe("missing")
+        assertEquals(GatewayCircuitState.OPEN, circuitState("probe", halfOpenAt))
+
+        // 探测最终成功：回到 CLOSED 并清零失败计数。
+        val recoveredAt = halfOpenAt + 2_000L
+        assertEquals(GatewayCircuitState.HALF_OPEN, circuitState("probe", recoveredAt))
+        assertTrue(LocalGatewayRepository.tryAcquireProbe("probe", recoveredAt))
+        LocalGatewayRepository.markNodeSucceeded("probe")
+        val snapshot = LocalGatewayRepository.circuitSnapshot("probe", recoveredAt)
+        assertEquals(GatewayCircuitState.CLOSED, snapshot.state)
+        assertEquals(0, snapshot.consecutiveFailures)
+        assertEquals(0L, snapshot.cooldownRemainingMs)
+    }
+
+    @Test
+    fun circuitCooldownIsCappedAtTenMinutes() {
+        val base = 300_000L
+        LocalGatewayRepository.markNodeFailed("cap", base, 0L)
+        assertEquals(300_000L, LocalGatewayRepository.circuitSnapshot("cap", 0L).cooldownRemainingMs)
+
+        LocalGatewayRepository.markNodeFailed("cap", base, 300_000L)
+        assertEquals(600_000L, LocalGatewayRepository.circuitSnapshot("cap", 300_000L).cooldownRemainingMs)
+
+        // base * 4 = 20 分钟，必须被 10 分钟上限截断。
+        LocalGatewayRepository.markNodeFailed("cap", base, 900_000L)
+        assertEquals(600_000L, LocalGatewayRepository.circuitSnapshot("cap", 900_000L).cooldownRemainingMs)
+        assertEquals(LocalGatewayRepository.MAX_COOLDOWN_MS, 600_000L)
+    }
+
+    @Test
+    fun legacyJsonWithoutNewFieldsLoadsWithDefaults() {
+        val legacy = """
+            {
+              "virtualModel": "magpie-auto",
+              "nodes": [
+                {
+                  "id": "n1",
+                  "name": "n",
+                  "baseUrl": "https://example.com/v1",
+                  "apiKey": "k",
+                  "modelId": "m"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val group = Json { ignoreUnknownKeys = true }
+            .decodeFromString(GatewayRouteGroup.serializer(), legacy)
+
+        val node = group.nodes.single()
+        assertEquals(1, node.weight)
+        assertEquals(0, node.maxQps)
+        assertEquals(0, node.maxConcurrent)
+        assertTrue(group.modelAliases.isEmpty())
+        assertNull(group.overrideTemperature)
+        assertNull(group.overrideMaxTokens)
+        assertNull(group.overrideReasoningEffort)
+    }
+
+    @Test
+    fun rateLimiterEnforcesSlidingWindowQps() {
+        val limiter = LocalGatewayRateLimiter(windowMs = 1_000L)
+        val limited = node("limited", maxQps = 2)
+
+        assertTrue(limiter.tryAcquire(limited, 0L))
+        assertTrue(limiter.tryAcquire(limited, 100L))
+        // 窗口内已满，第三次必须被拒绝。
+        assertFalse(limiter.tryAcquire(limited, 900L))
+        assertEquals(2, limiter.currentQps("limited", 900L))
+
+        // 时间推进到 1000ms，0ms 的放行记录滑出窗口，重新可用。
+        assertTrue(limiter.tryAcquire(limited, 1_000L))
+        assertFalse(limiter.tryAcquire(limited, 1_050L))
+        assertEquals(2, limiter.currentQps("limited", 1_050L))
+    }
+
+    @Test
+    fun rateLimiterEnforcesConcurrentSlotsAndRelease() {
+        val limiter = LocalGatewayRateLimiter()
+        val limited = node("slots", maxConcurrent = 2)
+
+        assertTrue(limiter.tryAcquire(limited, 0L))
+        assertTrue(limiter.tryAcquire(limited, 0L))
+        assertFalse(limiter.tryAcquire(limited, 0L))
+        assertEquals(2, limiter.currentConcurrent("slots"))
+
+        limiter.release("slots")
+        assertEquals(1, limiter.currentConcurrent("slots"))
+        assertTrue(limiter.tryAcquire(limited, 0L))
+
+        // 重复归还不会把槽位计数减成负数。
+        limiter.release("slots")
+        limiter.release("slots")
+        limiter.release("slots")
+        assertEquals(0, limiter.currentConcurrent("slots"))
+    }
+
+    @Test
+    fun rateLimiterAllowsNodesWithoutLimits() {
+        val limiter = LocalGatewayRateLimiter()
+        val unlimited = node("unlimited")
+
+        repeat(20) { index -> assertTrue(limiter.tryAcquire(unlimited, index.toLong())) }
+        assertEquals(20, limiter.currentConcurrent("unlimited"))
+        assertEquals(0, limiter.currentQps("missing"))
     }
 
     @Test
@@ -388,10 +675,19 @@ class LocalGatewayRoutingTest {
         )
     }
 
+    private fun candidateIds(virtualModel: String): List<String> =
+        LocalGatewayRepository.selectCandidateNodes(virtualModel).map { it.id }
+
+    private fun circuitState(nodeId: String, nowMs: Long): GatewayCircuitState =
+        LocalGatewayRepository.circuitSnapshot(nodeId, nowMs).state
+
     private fun node(
         id: String,
         priority: Int = 0,
         enabled: Boolean = true,
+        weight: Int = 1,
+        maxQps: Int = 0,
+        maxConcurrent: Int = 0,
     ): GatewayUpstreamNode = GatewayUpstreamNode(
         id = id,
         name = "节点-$id",
@@ -401,6 +697,9 @@ class LocalGatewayRoutingTest {
         protocol = "openai",
         enabled = enabled,
         priority = priority,
+        weight = weight,
+        maxQps = maxQps,
+        maxConcurrent = maxConcurrent,
     )
 
     private fun log(index: Int): GatewayRequestLog = GatewayRequestLog(

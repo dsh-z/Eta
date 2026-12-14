@@ -583,9 +583,502 @@ class LocalGatewayServerTest {
         assertTrue(JSONObject(sent.body).getBoolean("stream"))
     }
 
+    @Test
+    fun codexOAuthNodeInjectsBearerAccountIdOriginatorAndOpenAiBetaHeaders() {
+        val accountId = "acct-codex-123"
+        val token = fakeJwt(accountId = accountId)
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val calls = CopyOnWriteArrayList<Triple<String, String, String?>>()
+        val codexNode = GatewayUpstreamNode(
+            id = "codex",
+            name = "node-codex",
+            baseUrl = upstream.baseUrl,
+            apiKey = "provider-codex",
+            modelId = "gpt-5-codex",
+            protocol = "openai",
+            authMode = "openai_chatgpt",
+        )
+        startGateway(
+            oauthTokenProvider = { providerId, authMode, rejectedToken ->
+                calls += Triple(providerId, authMode, rejectedToken)
+                token
+            },
+        ) { listOf(codexNode) }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("gateway should return upstream body: $body", body.contains("hello from backup"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        assertEquals("Bearer $token", sent.headers["authorization"])
+        assertEquals(accountId, sent.headers["chatgpt-account-id"])
+        assertEquals("eta", sent.headers["originator"])
+        assertEquals("responses=experimental", sent.headers["openai-beta"])
+        assertEquals("gpt-5-codex", JSONObject(sent.body).getString("model"))
+        assertEquals(listOf(Triple("provider-codex", "openai_chatgpt", null)), calls)
+    }
+
+    @Test
+    fun codexBackendBaseUrlSendsResponsesRequestWithConvertedBody() {
+        val token = fakeJwt(accountId = "acct-responses")
+        val upstream = FakeUpstream(basePath = "/backend-api/codex") {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val codexNode = GatewayUpstreamNode(
+            id = "codex-responses",
+            name = "node-codex",
+            baseUrl = upstream.baseUrl,
+            apiKey = "provider-codex",
+            modelId = "gpt-5-codex",
+            protocol = "openai",
+            authMode = "openai_chatgpt",
+        )
+        startGateway(oauthTokenProvider = { _, _, _ -> token }) { listOf(codexNode) }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("gateway should return upstream body: $body", body.contains("hello from backup"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/backend-api/codex/responses", sent.path)
+        assertEquals("Bearer $token", sent.headers["authorization"])
+        assertEquals("acct-responses", sent.headers["chatgpt-account-id"])
+        assertEquals("eta", sent.headers["originator"])
+        assertEquals("responses=experimental", sent.headers["openai-beta"])
+        val sentBody = JSONObject(sent.body)
+        assertEquals("gpt-5-codex", sentBody.getString("model"))
+        assertTrue("Responses body must contain input: $sentBody", sentBody.has("input"))
+        assertFalse("Responses body must not contain chat messages: $sentBody", sentBody.has("messages"))
+        assertEquals(false, sentBody.getBoolean("store"))
+    }
+
+    @Test
+    fun grokOAuthNodeInjectsXaiTokenAuthClientVersionAndModelOverrideHeaders() {
+        val token = "grok-access-token-1"
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val calls = CopyOnWriteArrayList<Triple<String, String, String?>>()
+        val grokNode = GatewayUpstreamNode(
+            id = "grok",
+            name = "node-grok",
+            baseUrl = upstream.baseUrl,
+            apiKey = "provider-grok",
+            modelId = "grok-4",
+            protocol = "openai",
+            authMode = "xai_grok",
+        )
+        startGateway(
+            oauthTokenProvider = { providerId, authMode, rejectedToken ->
+                calls += Triple(providerId, authMode, rejectedToken)
+                token
+            },
+        ) { listOf(grokNode) }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("gateway should return upstream body: $body", body.contains("hello from backup"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        assertEquals("Bearer $token", sent.headers["authorization"])
+        assertEquals("xai-grok-cli", sent.headers["x-xai-token-auth"])
+        assertEquals("1.0.77", sent.headers["x-grok-client-version"])
+        assertEquals("grok-4", sent.headers["x-grok-model-override"])
+        assertEquals("grok-4", JSONObject(sent.body).getString("model"))
+        assertEquals(listOf(Triple("provider-grok", "xai_grok", null)), calls)
+    }
+
+    @Test
+    fun oauthNodeOn401RefreshesWithRejectedTokenAndRetriesOnce() {
+        val oldToken = fakeJwt(accountId = "acct-old")
+        val newToken = fakeJwt(accountId = "acct-new")
+        val upstream = FakeUpstream { request ->
+            if (request.headers["authorization"] == "Bearer $oldToken") {
+                FakeResponse(
+                    status = 401,
+                    contentType = JSON_CONTENT_TYPE,
+                    chunks = listOf("""{"error":{"message":"token expired"}}"""),
+                )
+            } else {
+                FakeResponse(
+                    status = 200,
+                    contentType = JSON_CONTENT_TYPE,
+                    chunks = listOf(CHAT_COMPLETION_BODY),
+                )
+            }
+        }
+        upstreams += upstream
+        val rejectedTokens = CopyOnWriteArrayList<String?>()
+        val codexNode = GatewayUpstreamNode(
+            id = "codex-auth",
+            name = "node-codex",
+            baseUrl = upstream.baseUrl,
+            apiKey = "provider-codex",
+            modelId = "upstream-model",
+            protocol = "openai",
+            authMode = "openai_chatgpt",
+        )
+        startGateway(
+            oauthTokenProvider = { _, _, rejectedToken ->
+                rejectedTokens += rejectedToken
+                if (rejectedToken == null) oldToken else newToken
+            },
+        ) { listOf(codexNode) }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("retry should succeed: $body", body.contains("hello from backup"))
+
+        assertEquals(2, upstream.requests.size)
+        assertEquals("Bearer $oldToken", upstream.requests[0].headers["authorization"])
+        assertEquals("acct-old", upstream.requests[0].headers["chatgpt-account-id"])
+        assertEquals("Bearer $newToken", upstream.requests[1].headers["authorization"])
+        assertEquals("acct-new", upstream.requests[1].headers["chatgpt-account-id"])
+        assertEquals(listOf(null, oldToken), rejectedTokens.toList())
+    }
+
+    @Test
+    fun oauthNode401RetryIsBoundedToOnceThenFailsOver() {
+        val token = "grok-token"
+        val primary = FakeUpstream {
+            FakeResponse(
+                status = 401,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf("""{"error":{"message":"unauthorized"}}"""),
+            )
+        }
+        val secondary = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += primary
+        upstreams += secondary
+        var providerCalls = 0
+        val grokNode = GatewayUpstreamNode(
+            id = "grok-401",
+            name = "node-grok",
+            baseUrl = primary.baseUrl,
+            apiKey = "provider-grok",
+            modelId = "upstream-model",
+            protocol = "openai",
+            authMode = "xai_grok",
+        )
+        startGateway(
+            oauthTokenProvider = { _, _, rejectedToken ->
+                providerCalls += 1
+                if (rejectedToken == null) token else "$token-refreshed"
+            },
+        ) {
+            listOf(
+                grokNode,
+                node(id = "backup", baseUrl = secondary.baseUrl, priority = 1),
+            )
+        }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("failover backup body expected: $body", body.contains("hello from backup"))
+        assertEquals("OAuth node should retry exactly once after 401", 2, primary.requests.size)
+        assertEquals(1, secondary.requests.size)
+        assertEquals(2, providerCalls)
+    }
+
+    @Test
+    fun upstreamQuotaHeadersAreExtractedAndReportedToCallback() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+                headers = mapOf(
+                    "x-ratelimit-remaining-requests" to "9",
+                    "x-ratelimit-remaining-tokens" to "1234",
+                    "x-ratelimit-reset-requests" to "1s",
+                    "x-ratelimit-reset-tokens" to "6m0s",
+                    "retry-after" to "3",
+                    "x-other-header" to "ignored",
+                ),
+            )
+        }
+        upstreams += upstream
+        val observations = CopyOnWriteArrayList<Pair<String, Map<String, String>>>()
+        startGateway(
+            onQuotaObserved = { nodeId, headers -> observations += nodeId to headers },
+        ) { listOf(node(id = "quota-node", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, _) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+
+        val (nodeId, headers) = observations.single()
+        assertEquals("quota-node", nodeId)
+        assertEquals("9", headers["x-ratelimit-remaining-requests"])
+        assertEquals("1234", headers["x-ratelimit-remaining-tokens"])
+        assertEquals("1s", headers["x-ratelimit-reset-requests"])
+        assertEquals("6m0s", headers["x-ratelimit-reset-tokens"])
+        assertEquals("3", headers["retry-after"])
+        assertFalse("non-quota headers should be filtered out", headers.containsKey("x-other-header"))
+    }
+
+    @Test
+    fun quotaTrackerParsesQuotaHeadersAndTracksDepletionWindow() {
+        LocalGatewayQuotaTracker.clear()
+        try {
+            val now = 1_000_000L
+            val state = LocalGatewayQuotaTracker.observe(
+                nodeId = "quota-node",
+                headers = mapOf(
+                    "x-ratelimit-remaining-requests" to "0",
+                    "x-ratelimit-remaining-tokens" to "500",
+                    "x-ratelimit-limit-requests" to "60",
+                    "x-ratelimit-limit-tokens" to "10000",
+                    "x-ratelimit-reset-requests" to "1s",
+                    "x-ratelimit-reset-tokens" to "6m0s",
+                    "retry-after" to "3",
+                ),
+                nowMs = now,
+            )!!
+            assertEquals(0L, state.remainingRequests)
+            assertEquals(500L, state.remainingTokens)
+            assertEquals(60L, state.limitRequests)
+            assertEquals(10_000L, state.limitTokens)
+            assertEquals(now + 1_000L, state.resetRequestsAtMs)
+            assertEquals(now + 360_000L, state.resetTokensAtMs)
+            assertEquals(now + 3_000L, state.retryAfterAtMs)
+            assertTrue(LocalGatewayQuotaTracker.isDepleted("quota-node", now + 1_500L))
+            assertEquals(3_000L, LocalGatewayQuotaTracker.snapshot("quota-node")!!.cooldownRemainingMs(now))
+            assertEquals(1_500L, LocalGatewayQuotaTracker.cooldownRemainingMs("quota-node", now + 1_500L))
+
+            val recovered = LocalGatewayQuotaTracker.observe(
+                nodeId = "quota-node",
+                headers = mapOf(
+                    "x-ratelimit-remaining-requests" to "59",
+                    "x-ratelimit-remaining-tokens" to "9000",
+                    "x-ratelimit-reset-requests" to "1m",
+                    "x-ratelimit-reset-tokens" to "6m0s",
+                ),
+                nowMs = now + 3_500L,
+            )!!
+            assertEquals(59L, recovered.remainingRequests)
+            assertEquals(null, recovered.retryAfterAtMs)
+            assertFalse(LocalGatewayQuotaTracker.isDepleted("quota-node", now + 3_500L))
+        } finally {
+            LocalGatewayQuotaTracker.clear()
+        }
+    }
+
+    @Test
+    fun routeGroupParameterOverridesAreAppliedToUpstreamRequest() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        startGateway(
+            routeGroupProvider = { model ->
+                if (model == "magpie-auto") {
+                    GatewayRouteGroup(
+                        virtualModel = "magpie-auto",
+                        overrideTemperature = 0.2,
+                        overrideMaxTokens = 4096,
+                        overrideReasoningEffort = "high",
+                    )
+                } else {
+                    null
+                }
+            },
+        ) { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, _) = post(
+            "/v1/chat/completions",
+            """{"model":"magpie-auto","temperature":0.9,"max_tokens":100,"max_completion_tokens":100,"messages":[{"role":"user","content":"hello"}]}""",
+        )
+        assertEquals(200, code)
+
+        val sentBody = JSONObject(upstream.requests.single().body)
+        assertEquals(0.2, sentBody.getDouble("temperature"), 1e-9)
+        assertEquals(4096, sentBody.getInt("max_tokens"))
+        assertFalse(
+            "max_completion_tokens should be removed when max_tokens is overridden: $sentBody",
+            sentBody.has("max_completion_tokens"),
+        )
+        assertEquals("high", sentBody.getString("reasoning_effort"))
+    }
+
+    @Test
+    fun tryAcquireNodeRejectionSkipsNodeAndFailsOverToNext() {
+        val primary = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        val secondary = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += primary
+        upstreams += secondary
+        val released = CopyOnWriteArrayList<String>()
+        startGateway(
+            tryAcquireNode = { node -> node.id != "primary" },
+            releaseNode = { nodeId -> released += nodeId },
+        ) {
+            listOf(
+                node(id = "primary", baseUrl = primary.baseUrl, priority = 0),
+                node(id = "secondary", baseUrl = secondary.baseUrl, priority = 1),
+            )
+        }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertTrue("secondary upstream response expected: $body", body.contains("hello from backup"))
+        assertEquals("rejected node must not be called", 0, primary.requests.size)
+        assertEquals(1, secondary.requests.size)
+        assertFalse("rejected node must not be released", released.contains("primary"))
+        assertTrue("attempted node must be released: $released", released.contains("secondary"))
+    }
+
+    @Test
+    fun allNodesRejectedByTryAcquireNodeReturn429Json() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        val released = CopyOnWriteArrayList<String>()
+        startGateway(
+            tryAcquireNode = { false },
+            releaseNode = { nodeId -> released += nodeId },
+        ) { listOf(node(id = "limited", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(429, code)
+        assertTrue("429 body should be a JSON error: $body", body.contains("\"error\""))
+        assertTrue("error message should mention rate limit: $body", body.contains("rate limited"))
+        assertEquals("no upstream should be called when all nodes are rejected", 0, upstream.requests.size)
+        assertTrue("rejected node must not be released: $released", released.isEmpty())
+    }
+
+    @Test
+    fun releaseNodeIsInvokedAfterStreamingRequestCompletes() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"chunk-1","object":"chat.completion.chunk",""" +
+                        """"choices":[{"index":0,"delta":{"content":"Hel"}}]}""" + "\n\n",
+                    """data: {"id":"chunk-2","object":"chat.completion.chunk",""" +
+                        """"choices":[{"index":0,"delta":{"content":"lo"}}]}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += upstream
+        val released = CountDownLatch(1)
+        val releasedNodes = CopyOnWriteArrayList<String>()
+        startGateway(
+            tryAcquireNode = { true },
+            releaseNode = { nodeId ->
+                releasedNodes += nodeId
+                released.countDown()
+            },
+        ) { listOf(node(id = "stream", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post("/v1/chat/completions", STREAM_REQUEST)
+        assertEquals(200, code)
+        assertTrue(body.contains("chunk-2"))
+        assertTrue("releaseNode must be called after stream ends", released.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf("stream"), releasedNodes.toList())
+    }
+
+    @Test
+    fun releaseNodeIsInvokedForBothFailedAndSuccessfulNodes() {
+        val primary = FakeUpstream {
+            FakeResponse(
+                status = 429,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf("""{"error":{"message":"rate limited"}}"""),
+            )
+        }
+        val secondary = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += primary
+        upstreams += secondary
+        val released = CopyOnWriteArrayList<String>()
+        startGateway(
+            tryAcquireNode = { true },
+            releaseNode = { nodeId -> released += nodeId },
+        ) {
+            listOf(
+                node(id = "primary", baseUrl = primary.baseUrl, priority = 0),
+                node(id = "secondary", baseUrl = secondary.baseUrl, priority = 1),
+            )
+        }
+
+        val (code, _) = post("/v1/chat/completions", CHAT_REQUEST)
+        assertEquals(200, code)
+        assertEquals(1, primary.requests.size)
+        assertEquals(1, secondary.requests.size)
+        assertEquals(listOf("primary", "secondary"), released.toList())
+    }
+
+    private fun fakeJwt(accountId: String): String {
+        fun encode(value: String): String = java.util.Base64.getUrlEncoder()
+            .withoutPadding()
+            .encodeToString(value.toByteArray(Charsets.UTF_8))
+        val header = encode("""{"alg":"RS256","typ":"JWT"}""")
+        val payload = encode(
+            """{"https://api.openai.com/auth":{"chatgpt_account_id":"$accountId"}}""",
+        )
+        return "$header.$payload.signature"
+    }
+
     private fun startGateway(
         workBuddySessionProvider: ((String) -> WorkBuddySession?)? = null,
         onWorkBuddyRefresh: ((WorkBuddySession) -> WorkBuddySession?)? = null,
+        oauthTokenProvider: ((providerId: String, authMode: String, rejectedToken: String?) -> String?)? = null,
+        onQuotaObserved: ((nodeId: String, headers: Map<String, String>) -> Unit)? = null,
+        routeGroupProvider: ((virtualModel: String) -> GatewayRouteGroup?)? = null,
+        tryAcquireNode: ((node: GatewayUpstreamNode) -> Boolean)? = null,
+        releaseNode: ((nodeId: String) -> Unit)? = null,
         candidates: (String) -> List<GatewayUpstreamNode>,
     ): LocalGatewayServer {
         val gateway = LocalGatewayServer(
@@ -601,6 +1094,11 @@ class LocalGatewayServerTest {
             httpClient = httpClient,
             workBuddySessionProvider = workBuddySessionProvider,
             onWorkBuddyRefresh = onWorkBuddyRefresh,
+            oauthTokenProvider = oauthTokenProvider,
+            onQuotaObserved = onQuotaObserved,
+            routeGroupProvider = routeGroupProvider,
+            tryAcquireNode = tryAcquireNode,
+            releaseNode = releaseNode,
         )
         server = gateway
         val port = gateway.start()
@@ -696,6 +1194,7 @@ class LocalGatewayServerTest {
         val contentType: String,
         val chunks: List<String>,
         val gateAfterFirstChunk: StreamGate? = null,
+        val headers: Map<String, String> = emptyMap(),
     )
 
     /**
@@ -782,6 +1281,9 @@ class LocalGatewayServerTest {
                 append("Content-Type: ").append(response.contentType).append("\r\n")
                 append("Cache-Control: no-cache\r\n")
                 append("Connection: close\r\n")
+                response.headers.forEach { (name, value) ->
+                    append(name).append(": ").append(value).append("\r\n")
+                }
                 if (response.chunks.size == 1) {
                     append("Content-Length: ")
                         .append(response.chunks.single().toByteArray(Charsets.UTF_8).size)
@@ -801,6 +1303,7 @@ class LocalGatewayServerTest {
 
         private fun reason(status: Int): String = when (status) {
             200 -> "OK"
+            401 -> "Unauthorized"
             429 -> "Too Many Requests"
             else -> "Error"
         }

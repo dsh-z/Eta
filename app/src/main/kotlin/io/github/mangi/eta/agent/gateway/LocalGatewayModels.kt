@@ -28,6 +28,19 @@ internal data class GatewayUpstreamNode(
     val enabled: Boolean = true,
     /** 越小越优先。 */
     val priority: Int = 0,
+    /**
+     * 认证方式：
+     * - `""`：静态 Key（或 WorkBuddy 等由 `protocol` 决定）；
+     * - `"openai_chatgpt"`：复用 `ProviderCredentialRepository` 的 Codex OAuth 凭证，此时 [apiKey] 存 `providerId`；
+     * - `"xai_grok"`：复用 `ProviderCredentialRepository` 的 Grok OAuth 凭证，此时 [apiKey] 存 `providerId`。
+     */
+    val authMode: String = "",
+    /** 加权调度（`strategy = "weighted"`）时的相对权重，越大越常被选中。 */
+    val weight: Int = 1,
+    /** 每节点 QPS 上限；`0` 表示不限制。 */
+    val maxQps: Int = 0,
+    /** 每节点并发上限；`0` 表示不限制。 */
+    val maxConcurrent: Int = 0,
 )
 
 /**
@@ -35,14 +48,44 @@ internal data class GatewayUpstreamNode(
  *
  * [strategy] 支持：
  * - `"failover"`：按 [GatewayUpstreamNode.priority] 顺序做故障转移；
- * - `"round_robin"`：在候选节点间轮询，原子计数器决定本次的首节点。
+ * - `"round_robin"`：在候选节点间轮询，原子计数器决定本次的首节点；
+ * - `"weighted"`：按 [GatewayUpstreamNode.weight] 做平滑加权轮询。
+ *
+ * 匹配优先级：`virtualModel` 精确匹配 → `modelAliases` 精确匹配 → 通配符
+ * （`virtualModel` / `modelAliases` 中的 `*`，最长前缀优先）→ 节点 id/name 直连 → 首个可用分组兜底。
  */
 @Serializable
 internal data class GatewayRouteGroup(
-    /** 对外暴露的虚拟模型名，例如 `"magpie-auto"`。 */
+    /** 对外暴露的虚拟模型名，例如 `"magpie-auto"`；可含 `*` 作为通配符。 */
     val virtualModel: String,
     val strategy: String = "failover",
     val nodes: List<GatewayUpstreamNode> = emptyList(),
+    /** 对外暴露的别名列表，与 [virtualModel] 一样支持精确匹配与 `*` 通配符。 */
+    val modelAliases: List<String> = emptyList(),
+    /** 命中该分组时透传给上游的 temperature 覆写；`null` 表示沿用请求原值。 */
+    val overrideTemperature: Double? = null,
+    /** 命中该分组时透传给上游的 max_tokens 覆写；`null` 表示沿用请求原值。 */
+    val overrideMaxTokens: Int? = null,
+    /** 命中该分组时透传给上游的 reasoning_effort 覆写；`null` 表示沿用请求原值。 */
+    val overrideReasoningEffort: String? = null,
+)
+
+/**
+ * 节点熔断状态。
+ *
+ * - [CLOSED]：正常放行；
+ * - [OPEN]：连续失败后进入退避期，候选列表会剔除该节点；
+ * - [HALF_OPEN]：退避到期，仅放行 1 个探测请求，成功转 [CLOSED]，失败重回 [OPEN] 并翻倍退避。
+ */
+internal enum class GatewayCircuitState { CLOSED, OPEN, HALF_OPEN }
+
+/** 节点熔断快照，供 UI 与探测逻辑读取。 */
+internal data class GatewayNodeCircuitSnapshot(
+    val state: GatewayCircuitState,
+    /** 当前连续失败次数；进入 [GatewayCircuitState.CLOSED] 后清零。 */
+    val consecutiveFailures: Int,
+    /** 距离冷却到期的剩余毫秒数；非 [GatewayCircuitState.OPEN] 状态为 `0`。 */
+    val cooldownRemainingMs: Long,
 )
 
 /** 网关的完整可持久化配置。 */
