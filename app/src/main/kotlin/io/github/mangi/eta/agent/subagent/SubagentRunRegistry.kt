@@ -105,6 +105,10 @@ internal object SubagentRunRegistry {
 
     private val prefsLock = ReentrantLock()
 
+    /** 最近一次打开的历史存储，供 [deleteHistoryBatch] 在无 Context 参数时落盘。 */
+    @Volatile
+    private var boundPrefs: SharedPreferences? = null
+
     @Volatile
     private var historyLoaded = false
 
@@ -267,14 +271,33 @@ internal object SubagentRunRegistry {
     }
 
     fun deleteHistory(context: Context, subagentId: String) {
+        // 先绑定磁盘句柄，再复用批量删除路径，避免两条删除逻辑分叉。
+        prefsLock.withLock { preferences(context.applicationContext) }
+        deleteHistoryBatch(setOf(subagentId))
+    }
+
+    /**
+     * 批量删除历史记录并持久化。
+     *
+     * [runIds] 为 `subagentId` 集合（与 [deleteHistory] 的 id 语义一致），命中多条时一次性
+     * 落盘，避免逐条删除引发的 N 次读写。只移除终态记录，同 id 的活跃任务不会被误删；
+     * 空集合直接返回，不触发磁盘写入。
+     *
+     * 磁盘句柄来自最近一次 [preferences] 调用（[init] / [recordFinished] / [listHistory]
+     * 都会触发）；尚未绑定时只清理内存态，等下次写入再补齐磁盘一致性。
+     */
+    fun deleteHistoryBatch(runIds: Set<String>) {
+        if (runIds.isEmpty()) return
         prefsLock.withLock {
-            val prefs = preferences(context.applicationContext)
-            val remaining = readHistoryLocked(prefs).filterNot { it.subagentId == subagentId }
-            writeHistoryLocked(prefs, remaining)
+            val prefs = boundPrefs
+            if (prefs != null) {
+                val remaining = readHistoryLocked(prefs).filterNot { it.subagentId in runIds }
+                writeHistoryLocked(prefs, remaining)
+            }
         }
         recordsLock.withLock {
             _records.value = _records.value.filterNot {
-                it.subagentId == subagentId && it.status.isTerminal
+                it.subagentId in runIds && it.status.isTerminal
             }
         }
     }
@@ -303,7 +326,7 @@ internal object SubagentRunRegistry {
     }
 
     private fun preferences(context: Context): SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).also { boundPrefs = it }
 
     private fun persist(context: Context, record: SubagentRunRecord) {
         prefsLock.withLock {

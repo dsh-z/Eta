@@ -1,8 +1,10 @@
 package io.github.mangi.eta.ui.screens.subagent
 
 import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -49,7 +52,9 @@ import io.github.mangi.eta.agent.subagent.SubagentProfileCatalog
 import io.github.mangi.eta.agent.subagent.SubagentRunRecord
 import io.github.mangi.eta.agent.subagent.SubagentRunRegistry
 import io.github.mangi.eta.agent.subagent.SubagentRunStatus
+import io.github.mangi.eta.agent.subagent.SubagentSessionStore
 import io.github.mangi.eta.agent.subagent.SubagentStepSnapshot
+import io.github.mangi.eta.agent.subagent.SubagentUsageSnapshot
 import io.github.mangi.eta.ui.components.ChoiceChip
 import io.github.mangi.eta.ui.components.DialogActions
 import io.github.mangi.eta.ui.components.ListEmptyState
@@ -57,6 +62,7 @@ import io.github.mangi.eta.ui.components.ScaffoldPage
 import io.github.mangi.eta.ui.components.StatusError
 import io.github.mangi.eta.ui.components.StatusSuccess
 import io.github.mangi.eta.ui.components.TopBarActionButton
+import io.github.mangi.eta.ui.components.chat.formatExactTokenCount
 import io.github.mangi.eta.ui.components.chat.formatStatDuration
 import io.github.mangi.eta.ui.components.currentGlassOverlayBackdrop
 import io.github.mangi.eta.ui.components.rememberDraftTextFieldState
@@ -69,6 +75,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
@@ -88,6 +95,17 @@ private const val CUSTOM_TYPE_OPTION = "__custom_subagent_type__"
 
 /** 简述留空时自动截取任务指令前多少个字符。 */
 private const val QUICK_DISPATCH_DESCRIPTION_CHARS = 40
+
+/** 活跃卡片展示的最近步骤快照条数。 */
+private const val ACTIVE_STEP_PREVIEW_COUNT = 2
+
+/** 历史区状态筛选项顺序（与「全部」并列展示）。 */
+private val HISTORY_STATUS_FILTERS = listOf(
+    SubagentRunStatus.COMPLETED,
+    SubagentRunStatus.FAILED,
+    SubagentRunStatus.TIMED_OUT,
+    SubagentRunStatus.CANCELLED,
+)
 
 /**
  * 子代理调度看板：实时并发监控、单实例停止、历史归档详情与快捷可视化派发。
@@ -113,6 +131,12 @@ internal fun SubagentDashboardScreen(
     var showClearConfirm by remember { mutableStateOf(false) }
     var detailRecord by remember { mutableStateOf<SubagentRunRecord?>(null) }
 
+    var historyStatusFilter by remember { mutableStateOf<SubagentRunStatus?>(null) }
+    var historyTypeFilter by remember { mutableStateOf<String?>(null) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedRunIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+
     var quickType by remember { mutableStateOf(SubagentProfile.TYPE_EXPLORE) }
     var quickCustomType by remember { mutableStateOf("") }
     var quickDescription by remember { mutableStateOf("") }
@@ -129,12 +153,33 @@ internal fun SubagentDashboardScreen(
         }
     }
 
-    val active = records.filterNot { it.status.isTerminal }
-    val history = records.filter { it.status.isTerminal }
+    val active = remember(records) { records.filterNot { it.status.isTerminal } }
+    val history = remember(records) { records.filter { it.status.isTerminal } }
     val runningCount = active.count { it.status == SubagentRunStatus.RUNNING }
     val queuedCount = active.count { it.status == SubagentRunStatus.QUEUED }
     val totalTokens = records.sumOf { it.inputTokens.toLong() + it.outputTokens.toLong() }
     val hasActive = active.isNotEmpty()
+
+    val statusCounts = remember(history) { history.groupingBy { it.status }.eachCount() }
+    val historyTypes = remember(history) {
+        history.map { it.dashboardTypeLabel() }.distinct().sorted()
+    }
+    val filteredHistory = remember(history, historyStatusFilter, historyTypeFilter) {
+        history.filter { record ->
+            (historyStatusFilter == null || record.status == historyStatusFilter) &&
+                (historyTypeFilter == null || record.dashboardTypeLabel() == historyTypeFilter)
+        }
+    }
+    val selectedCount = selectedRunIds.size
+
+    // 筛选条件变化后只保留仍可见的选中项，避免批量删除误删当前筛选范围之外的记录。
+    LaunchedEffect(filteredHistory, selectionMode) {
+        if (!selectionMode) return@LaunchedEffect
+        val visibleIds = filteredHistory.map { it.subagentId }.toSet()
+        if (selectedRunIds.any { it !in visibleIds }) {
+            selectedRunIds = selectedRunIds.filter { it in visibleIds }.toSet()
+        }
+    }
 
     // 仅在有活跃任务时按秒刷新，避免看板空闲时持续触发重组。
     LaunchedEffect(hasActive) {
@@ -256,12 +301,62 @@ internal fun SubagentDashboardScreen(
                             detailRecord = null
                             onSendToChat(summaryText)
                         },
+                        onResume = {
+                            val profile = SubagentProfile.resolve(
+                                name = detail.subagentType,
+                                catalog = profiles,
+                            )
+                            val restored = runCatching {
+                                SubagentSessionStore.restoreSeed(
+                                    conversationKey = detail.conversationKey,
+                                    record = detail,
+                                    profile = profile,
+                                )
+                            }.getOrNull()
+                            if (restored == null) {
+                                Toast.makeText(context, "续接种子恢复失败", Toast.LENGTH_SHORT).show()
+                            } else {
+                                detailRecord = null
+                                onSendToChat(detail.dashboardResumePrompt())
+                            }
+                        },
                         onDelete = {
                             SubagentRunRegistry.deleteHistory(context, detail.subagentId)
                             detailRecord = null
                             Toast.makeText(context, "已删除记录", Toast.LENGTH_SHORT).show()
                         },
                         onClose = { detailRecord = null },
+                    )
+                }
+            }
+
+            GlassDialog(
+                show = showBatchDeleteConfirm,
+                backdrop = overlayBackdrop,
+                title = "批量删除历史",
+                summary = "将删除已选中的 $selectedCount 条历史记录，活跃任务不受影响。",
+                onDismissRequest = { showBatchDeleteConfirm = false },
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "此操作不可撤销。",
+                        style = MiuixTheme.textStyles.footnote1,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    DialogActions(
+                        confirmText = "删除",
+                        destructive = true,
+                        confirmEnabled = selectedCount > 0,
+                        onCancel = { showBatchDeleteConfirm = false },
+                        onConfirm = {
+                            val targets = selectedRunIds.toSet()
+                            SubagentRunRegistry.deleteHistoryBatch(targets)
+                            selectedRunIds = emptySet()
+                            selectionMode = false
+                            showBatchDeleteConfirm = false
+                            Toast.makeText(context, "已删除 ${targets.size} 条记录", Toast.LENGTH_SHORT).show()
+                        },
                     )
                 }
             }
@@ -367,12 +462,65 @@ internal fun SubagentDashboardScreen(
                 }
             }
         } else {
-            history.forEachIndexed { index, record ->
-                item(key = "history_${index}_${record.subagentId}") {
-                    HistoryRunCard(
-                        record = record,
-                        onClick = { detailRecord = record },
-                    )
+            item(key = "subagent_history_filters") {
+                HistoryFilterCard(
+                    statusCounts = statusCounts,
+                    totalCount = history.size,
+                    selectedStatus = historyStatusFilter,
+                    onSelectStatus = { historyStatusFilter = it },
+                    types = historyTypes,
+                    selectedType = historyTypeFilter,
+                    onSelectType = { historyTypeFilter = it },
+                    selectionMode = selectionMode,
+                    selectedCount = selectedCount,
+                    canSelect = filteredHistory.isNotEmpty(),
+                    onEnterSelection = {
+                        selectionMode = true
+                        selectedRunIds = emptySet()
+                    },
+                    onExitSelection = {
+                        selectionMode = false
+                        selectedRunIds = emptySet()
+                    },
+                    onSelectAll = { selectedRunIds = filteredHistory.map { it.subagentId }.toSet() },
+                    onClearSelection = { selectedRunIds = emptySet() },
+                    onBatchDelete = { showBatchDeleteConfirm = true },
+                )
+            }
+            if (filteredHistory.isEmpty()) {
+                item(key = "subagent_history_filtered_empty") {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .padding(bottom = 10.dp),
+                    ) {
+                        ListEmptyState(
+                            title = "没有符合筛选条件的历史记录",
+                            summary = "调整状态或子代理类型筛选后再试。",
+                        )
+                    }
+                }
+            } else {
+                filteredHistory.forEachIndexed { index, record ->
+                    item(key = "history_${index}_${record.subagentId}") {
+                        HistoryRunCard(
+                            record = record,
+                            selectionMode = selectionMode,
+                            selected = record.subagentId in selectedRunIds,
+                            onClick = {
+                                if (selectionMode) {
+                                    selectedRunIds = selectedRunIds.toggle(record.subagentId)
+                                } else {
+                                    detailRecord = record
+                                }
+                            },
+                            onLongClick = {
+                                selectionMode = true
+                                selectedRunIds = selectedRunIds.toggle(record.subagentId)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -504,6 +652,12 @@ private fun ActiveRunCard(
 ) {
     val running = record.status == SubagentRunStatus.RUNNING
     val elapsed = activeElapsedMs(record, nowMs)
+    val recentSteps = remember(record.snapshotJson) {
+        SubagentActivitySnapshot.decode(record.snapshotJson)
+            ?.steps
+            .orEmpty()
+            .takeLast(ACTIVE_STEP_PREVIEW_COUNT)
+    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -559,6 +713,27 @@ private fun ActiveRunCard(
                     maxLines = 1,
                 )
             }
+            if (recentSteps.isNotEmpty()) {
+                Text(
+                    text = "最近步骤",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .squircleSurface(
+                            color = MiuixTheme.colorScheme.surfaceContainer,
+                            cornerRadius = 10.dp,
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    recentSteps.forEach { step ->
+                        ActiveStepRow(step = step)
+                    }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -576,9 +751,192 @@ private fun ActiveRunCard(
 }
 
 @Composable
+private fun ActiveStepRow(step: SubagentStepSnapshot) {
+    val running = step.status == SubagentStepSnapshot.STATUS_RUNNING
+    val failed = step.status == SubagentStepSnapshot.STATUS_FAILED
+    val dotColor = when {
+        running -> MiuixTheme.colorScheme.primary
+        failed -> StatusError
+        else -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.55f)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = step.title.ifBlank { step.toolName.ifBlank { "步骤" } },
+            style = MiuixTheme.textStyles.footnote2,
+            color = when {
+                running -> MiuixTheme.colorScheme.onSurface
+                failed -> StatusError
+                else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = when {
+                running -> "进行中"
+                failed -> "失败"
+                else -> "完成"
+            },
+            style = MiuixTheme.textStyles.footnote2.copy(fontFamily = FontFamily.Monospace),
+            color = if (running) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HistoryFilterCard(
+    statusCounts: Map<SubagentRunStatus, Int>,
+    totalCount: Int,
+    selectedStatus: SubagentRunStatus?,
+    onSelectStatus: (SubagentRunStatus?) -> Unit,
+    types: List<String>,
+    selectedType: String?,
+    onSelectType: (String?) -> Unit,
+    selectionMode: Boolean,
+    selectedCount: Int,
+    canSelect: Boolean,
+    onEnterSelection: () -> Unit,
+    onExitSelection: () -> Unit,
+    onSelectAll: () -> Unit,
+    onClearSelection: () -> Unit,
+    onBatchDelete: () -> Unit,
+) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 10.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "按状态筛选",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = if (selectionMode) "已选 $selectedCount 条" else "共 $totalCount 条",
+                    style = MiuixTheme.textStyles.footnote2.copy(fontFamily = FontFamily.Monospace),
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ChoiceChip(
+                    text = "全部 ${totalCount}",
+                    selected = selectedStatus == null,
+                    onClick = { onSelectStatus(null) },
+                )
+                HISTORY_STATUS_FILTERS.forEach { status ->
+                    ChoiceChip(
+                        text = "${status.dashboardLabel()} ${statusCounts[status] ?: 0}",
+                        selected = selectedStatus == status,
+                        onClick = { onSelectStatus(status) },
+                    )
+                }
+            }
+            if (types.isNotEmpty()) {
+                Text(
+                    text = "按子代理类型筛选",
+                    style = MiuixTheme.textStyles.footnote2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ChoiceChip(
+                        text = "全部类型",
+                        selected = selectedType == null,
+                        onClick = { onSelectType(null) },
+                    )
+                    types.forEach { type ->
+                        ChoiceChip(
+                            text = type,
+                            selected = selectedType == type,
+                            onClick = { onSelectType(type) },
+                        )
+                    }
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (selectionMode) {
+                    TextButton(
+                        text = "全选",
+                        onClick = onSelectAll,
+                        enabled = canSelect,
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                    TextButton(
+                        text = "取消全选",
+                        onClick = onClearSelection,
+                        enabled = selectedCount > 0,
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                    TextButton(
+                        text = "批量删除",
+                        onClick = onBatchDelete,
+                        enabled = selectedCount > 0,
+                        colors = ButtonDefaults.textButtonColors(textColor = StatusError),
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                    TextButton(
+                        text = "退出多选",
+                        onClick = onExitSelection,
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                } else {
+                    TextButton(
+                        text = "多选管理",
+                        onClick = onEnterSelection,
+                        enabled = canSelect,
+                        minHeight = 32.dp,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun HistoryRunCard(
     record: SubagentRunRecord,
+    selectionMode: Boolean,
+    selected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val elapsed = record.dashboardElapsedMs()
     val tokens = record.inputTokens.toLong() + record.outputTokens.toLong()
@@ -590,7 +948,11 @@ private fun HistoryRunCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(role = Role.Button, onClick = onClick)
+                .combinedClickable(
+                    role = Role.Button,
+                    onClick = onClick,
+                    onLongClick = onLongClick,
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
@@ -598,6 +960,12 @@ private fun HistoryRunCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                if (selectionMode) {
+                    Checkbox(
+                        state = if (selected) ToggleableState.On else ToggleableState.Off,
+                        onClick = onClick,
+                    )
+                }
                 DashboardTypeBadge(type = record.subagentType, active = false)
                 DashboardStatusPill(status = record.status)
                 Spacer(modifier = Modifier.weight(1f))
@@ -632,7 +1000,11 @@ private fun HistoryRunCard(
                 )
             }
             Text(
-                text = "查看摘要与步骤明细",
+                text = if (selectionMode) {
+                    if (selected) "已选中，点击取消选择" else "点击选择该记录"
+                } else {
+                    "查看摘要与步骤明细"
+                },
                 style = MiuixTheme.textStyles.footnote2,
                 color = MiuixTheme.colorScheme.primary,
             )
@@ -646,11 +1018,18 @@ private fun HistoryDetailDialogContent(
     record: SubagentRunRecord,
     onCopy: () -> Unit,
     onSendToChat: () -> Unit,
+    onResume: () -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit,
 ) {
     val snapshot = remember(record.snapshotJson) {
         SubagentActivitySnapshot.decode(record.snapshotJson)
+    }
+    val usage = remember(snapshot, record) {
+        snapshot?.usage ?: SubagentUsageSnapshot(
+            inputTokens = record.inputTokens,
+            outputTokens = record.outputTokens,
+        )
     }
     val tokens = record.inputTokens.toLong() + record.outputTokens.toLong()
 
@@ -687,6 +1066,28 @@ private fun HistoryDetailDialogContent(
             style = MiuixTheme.textStyles.footnote2,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
+
+        Text(
+            text = "用量细分",
+            style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.SemiBold),
+            color = MiuixTheme.colorScheme.onSurface,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .squircleSurface(
+                    color = MiuixTheme.colorScheme.surfaceContainer,
+                    cornerRadius = 10.dp,
+                )
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            DashboardUsageRow(label = "输入 Token", value = formatExactTokenCount(usage.inputTokens))
+            DashboardUsageRow(label = "缓存命中", value = formatExactTokenCount(usage.cachedTokens))
+            DashboardUsageRow(label = "输出 Token", value = formatExactTokenCount(usage.outputTokens))
+            DashboardUsageRow(label = "推理 Token", value = formatExactTokenCount(usage.reasoningTokens))
+            DashboardUsageRow(label = "模型耗时", value = formatStatDuration(usage.llmMs))
+        }
 
         Text(
             text = "执行摘要",
@@ -792,6 +1193,13 @@ private fun HistoryDetailDialogContent(
             insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
         )
         TextButton(
+            text = "续接 / 重跑",
+            onClick = onResume,
+            colors = ButtonDefaults.textButtonColorsPrimary(),
+            minHeight = 36.dp,
+            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+        )
+        TextButton(
             text = "删除记录",
             onClick = onDelete,
             colors = ButtonDefaults.textButtonColors(textColor = StatusError),
@@ -809,6 +1217,25 @@ private fun HistoryDetailDialogContent(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+@Composable
+private fun DashboardUsageRow(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.footnote2,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = value,
+            style = MiuixTheme.textStyles.footnote2.copy(fontFamily = FontFamily.Monospace),
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
     }
 }
 
@@ -1095,6 +1522,46 @@ private fun SubagentRunRecord.dashboardElapsedMs(): Long {
     if (elapsedMs > 0L) return elapsedMs
     val start = startedAtMs.takeIf { it > 0L } ?: return 0L
     return ((finishedAtMs ?: start) - start).coerceAtLeast(0L)
+}
+
+/** 历史筛选与批量多选的类型展示名：空类型统一归并，避免出现空白 Chip。 */
+private fun SubagentRunRecord.dashboardTypeLabel(): String =
+    subagentType.ifBlank { "subagent" }
+
+private fun Set<String>.toggle(id: String): Set<String> =
+    if (id in this) this - id else this + id
+
+/**
+ * 构造结构化 `subagent` 续接提示词。
+ *
+ * 先由调用方通过 [SubagentSessionStore.restoreSeed] 把「原始任务 + 上次结论」写回会话缓存，
+ * 这里只负责把 resume 所需的字段以稳定格式交给主 Agent，避免它自行猜测 id 或重复派发新实例。
+ */
+private fun SubagentRunRecord.dashboardResumePrompt(): String = buildString {
+    val typeLabel = dashboardTypeLabel()
+    append("请调用 subagent 工具续接一个已有子代理任务（不要新建实例）：\n")
+    append("- resume: ").append(subagentId).append('\n')
+    append("- description: ").append(description.ifBlank { "续接 $typeLabel 任务" }).append('\n')
+    append("- prompt: 继续完成上一次未竟的工作。上次任务：")
+    append(description.ifBlank { "未命名子代理任务" })
+    append("；上次状态：").append(status.dashboardLabel()).append("。")
+    append('\n')
+    append('\n')
+    if (outputSummary.isNotBlank()) {
+        append("上次结论摘要：\n")
+        append(outputSummary.trim()).append('\n')
+        append('\n')
+    }
+    errorMessage?.takeIf { it.isNotBlank() }?.let { error ->
+        append("上次失败原因：\n")
+        append(error.trim()).append('\n')
+        append('\n')
+    }
+    append("要求：主 Agent 必须实际调用 subagent 工具并传入上述 resume 参数，")
+    append("在该子代理已有上下文基础上继续；结束时把它的最终结论汇总给用户。\n")
+    append("若返回 SUBAGENT_NOT_FOUND（该记录不属于当前会话或缓存已过期），")
+    append("则改用 subagent_type=").append(typeLabel)
+    append(" 重新派发同一任务，并在结论里说明这是重跑而非续接。")
 }
 
 private fun activeElapsedMs(record: SubagentRunRecord, nowMs: Long): Long {
