@@ -56,6 +56,11 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
 .toast.on{opacity:1}
 .barwrap{margin:6px 0}
 .barwrap .lbl{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:3px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+code{font-family:ui-monospace,Consolas,monospace;background:var(--chip);border-radius:6px;padding:1px 6px;font-size:12px;word-break:break-all}
+.connbox{margin-top:10px;border:1px solid var(--bd);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.connbox .row{gap:6px}
+.warnbox{background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.35);color:var(--warn);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5}
 @media(max-width:640px){main{padding:10px}header{padding:8px 10px}}
 </style>
 </head>
@@ -66,6 +71,7 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
   <input id="apiKeyInput" type="password" placeholder="入站密钥" style="width:180px" title="留空表示未设置">
   <button class="btn ghost sm" id="saveKey">保存密钥</button>
   <button class="btn ghost sm" id="btnRefresh">刷新</button>
+  <button class="btn ghost sm" id="btnConnGuide" title="查看局域网连接地址、Bearer 鉴权用法与安全提示">连接说明</button>
 </header>
 
 <nav id="nav">
@@ -86,7 +92,18 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
   <div class="grid g2" id="ovKpis"></div>
   <div class="card" style="margin-top:12px" id="ovStatus"></div>
   <div class="card" style="margin-top:12px"><h3>节点状态</h3><div class="tblwrap"><table id="ovNodes"></table></div></div>
-  <div class="card" style="margin-top:12px"><h3>探测结果</h3><div class="tblwrap"><table id="probeTbl"></table></div></div>
+  <div class="card" style="margin-top:12px">
+    <div class="row">
+      <h3 style="margin-right:auto">探测结果</h3>
+      <select id="probeSort" title="探测结果排序方式">
+        <option value="latency_asc">延迟升序（失败排后）</option>
+        <option value="latency_desc">延迟降序（失败排后）</option>
+        <option value="name_asc">按节点名称</option>
+      </select>
+    </div>
+    <div id="probeSummary" class="mut" style="font-size:12px;margin:6px 0"></div>
+    <div class="tblwrap"><table id="probeTbl"></table></div>
+  </div>
 </section>
 
 <section class="tab" id="tab-providers">
@@ -136,13 +153,34 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
     <div class="card"><h3>节点（当前分组）</h3>
       <div class="tblwrap"><table id="grpNodes"></table></div>
       <h3 style="margin-top:12px;font-size:13px">添加/编辑节点</h3>
-      <div class="field"><label>节点 ID</label><input id="nId"></div>
+      <div class="mut" id="nEditState" style="font-size:12px;margin-bottom:8px">新建节点</div>
+      <div class="field"><label>节点 ID（留空自动生成）</label><input id="nId"></div>
       <div class="field"><label>节点名称</label><input id="nName"></div>
       <div class="field"><label>Base URL</label><input id="nUrl" placeholder="https://api.example.com/v1"></div>
-      <div class="field"><label>API Key（留空保持 *** 不变）</label><input id="nKey" type="password" placeholder="***"></div>
+      <div class="field"><label>协议</label><select id="nProtocol">
+        <option value="openai">openai（OpenAI 兼容）</option>
+        <option value="anthropic">anthropic（Anthropic Messages）</option>
+        <option value="gemini">gemini（Gemini）</option>
+        <option value="workbuddy">workbuddy（WorkBuddy 会话）</option>
+      </select></div>
+      <div class="field"><label>鉴权方式</label><select id="nAuthMode">
+        <option value="api_key">api_key（静态密钥）</option>
+        <option value="codex_oauth">codex_oauth（Codex OAuth 凭证）</option>
+        <option value="grok_sso">grok_sso（Grok SSO 凭证）</option>
+        <option value="workbuddy">workbuddy（WorkBuddy 登录会话）</option>
+      </select></div>
+      <div class="mut" id="nAuthHint" style="font-size:12px;margin:-4px 0 10px;line-height:1.5"></div>
+      <div class="field"><label id="nKeyLabel">API Key（留空保持原值不变）</label><input id="nKey" type="password" placeholder="sk-..."></div>
       <div class="field"><label>模型 ID（该节点上的真实模型）</label><input id="nModel"></div>
-      <div class="field"><label>权重 (weighted 用)</label><input id="nWeight" type="number" value="1"></div>
-      <button class="btn" id="btnNodeSave">保存节点</button>
+      <div class="field"><label>优先级 priority（越小越优先，默认 0）</label><input id="nPriority" type="number" step="1" value="0"></div>
+      <div class="field"><label>权重 weight（weighted 用，默认 1）</label><input id="nWeight" type="number" min="0" step="1" value="1"></div>
+      <div class="field"><label>QPS 上限 maxQps（0 = 不限）</label><input id="nMaxQps" type="number" min="0" step="1" value="0"></div>
+      <div class="field"><label>并发上限 maxConcurrent（0 = 不限）</label><input id="nMaxConcurrent" type="number" min="0" step="1" value="0"></div>
+      <div class="field"><label><input type="checkbox" id="nEnabled" checked> 启用该节点</label></div>
+      <div class="row">
+        <button class="btn" id="btnNodeSave">保存节点</button>
+        <button class="btn ghost" id="btnNodeReset">清空 / 新建</button>
+      </div>
     </div>
     <div class="card"><h3>🧪 路由命中模拟 (Dry-Run)</h3>
       <div class="row"><input id="dryModel" placeholder="虚拟模型名" style="flex:1"><button class="btn sm" id="btnDry">模拟</button></div>
@@ -199,6 +237,10 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
       <input type="file" id="cfgFile" accept=".json" style="display:none">
     </div>
   </div>
+  <div class="card" style="margin-top:12px">
+    <h3>🌐 局域网连接与鉴权</h3>
+    <div id="lanBody" class="mut">加载中…</div>
+  </div>
 </section>
 </main>
 
@@ -206,6 +248,14 @@ pre{background:var(--chip);border-radius:8px;padding:10px;overflow-x:auto;font-s
   <h3>需要入站密钥</h3>
   <div class="field"><label>API Key</label><input id="kmKey" type="password"></div>
   <div class="row"><button class="btn" id="kmSave">保存并重试</button><button class="btn ghost" id="kmCancel">取消</button></div>
+</div></div>
+
+<div class="modal" id="connModal"><div class="box">
+  <h3>局域网连接说明</h3>
+  <div class="mut" style="font-size:12px;margin-bottom:8px">把下面的地址与鉴权方式填写到局域网内其他设备（手机 / 电脑客户端）；也可以直接复制整段说明。</div>
+  <textarea id="connText" rows="13" readonly style="width:100%"></textarea>
+  <div class="row" style="margin-top:10px"><button class="btn" id="connCopy">复制说明</button><button class="btn ghost" id="connClose">关闭</button></div>
+  <div class="warnbox" style="margin-top:10px">⚠️ 局域网 HTTP 为明文传输，同一网络中的设备可能嗅探入站密钥与对话内容；请仅在可信网络开启「绑定局域网」，务必设置入站密钥，用完即关闭。</div>
 </div></div>
 
 <div class="toast" id="toast"></div>
@@ -256,6 +306,151 @@ function statusChip(s){
   return '<span class="chip '+cls+'">'+esc(label)+'</span>';
 }
 
+/* ===================== 局域网连接与鉴权 / 剪贴板 ===================== */
+var configInfo=null, configInfoPromise=null, authRequiredFlag=null;
+function rememberConfigInfo(s){
+  s=s||{};
+  var hasKey=!!s.hasInboundApiKey || (typeof s.inboundApiKey==="string" && s.inboundApiKey.trim()!=="");
+  configInfo={
+    bindLan:!!s.bindLan,
+    hasInboundApiKey:hasKey,
+    preferredPort:s.preferredPort==null?null:Number(s.preferredPort)
+  };
+  return configInfo;
+}
+function fetchConfigInfo(){
+  if(configInfo) return Promise.resolve(configInfo);
+  if(configInfoPromise) return configInfoPromise;
+  configInfoPromise=apiFetch("/admin/config").then(function(d){
+    return rememberConfigInfo(d.settings||d);
+  }).catch(function(e){ configInfoPromise=null; throw e; });
+  return configInfoPromise;
+}
+function isLoopbackHost(h){
+  h=String(h||"").trim().toLowerCase();
+  return h===""||h==="localhost"||h==="127.0.0.1"||h==="::1"||h==="[::1]"||h==="0.0.0.0";
+}
+function safeHost(u){
+  try{ return new URL(u).hostname; }catch(e){ return ""; }
+}
+function normalizeBaseUrl(v){
+  v=String(v||"").trim();
+  if(!v) return "";
+  if(!/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) v="http://"+v;
+  try{
+    var u=new URL(v);
+    var path=u.pathname||"";
+    if(!path||path==="/") path="/v1";
+    return u.origin+path.replace(/\/+$/,"")+(u.search||"");
+  }catch(e){ return v; }
+}
+function localBaseUrl(){
+  var s=(lastOverview&&lastOverview.status)||{};
+  if(s.baseUrl) return s.baseUrl;
+  var port=s.port||(configInfo&&configInfo.preferredPort)||3425;
+  return "http://127.0.0.1:"+port+"/v1";
+}
+function currentAuthRequired(){
+  if(typeof authRequiredFlag==="boolean") return authRequiredFlag;
+  if(lastOverview && typeof lastOverview.authRequired==="boolean") return lastOverview.authRequired;
+  return !!(configInfo && configInfo.hasInboundApiKey);
+}
+function connectionState(){
+  var s=(lastOverview&&lastOverview.status)||{};
+  var base=normalizeBaseUrl(s.baseUrl||localBaseUrl());
+  var port=s.port||(configInfo&&configInfo.preferredPort)||3425;
+  var local="http://127.0.0.1:"+port+"/v1";
+  var bindLan=!!(configInfo&&configInfo.bindLan);
+  var needAuth=currentAuthRequired();
+  var host=safeHost(base);
+  var lanUrl=(host && !isLoopbackHost(host))?base:"";
+  var lanWarn="";
+  if(bindLan && !lanUrl){
+    lanWarn="已开启「绑定局域网」，但未解析到本机局域网 IPv4，网关当前回退到 127.0.0.1；请确认设备已连接 WLAN 后重启网关。";
+  }
+  return {
+    baseUrl:base||local,
+    localUrl:local,
+    lanUrl:lanUrl,
+    lanWarn:lanWarn,
+    bindLan:bindLan,
+    needAuth:needAuth,
+    port:port,
+    running:!!s.running,
+    hasStatus:!!(lastOverview&&lastOverview.status)
+  };
+}
+function buildConnectionText(){
+  var st=connectionState();
+  var primary=st.lanUrl||st.baseUrl;
+  var origin="";
+  try{ origin=new URL(primary).origin+"/"; }catch(e){}
+  var keyPh="<你的入站密钥>";
+  var lines=[
+    "Eta 原生网关 · 连接说明",
+    "运行状态: "+(st.hasStatus?(st.running?"运行中":"未运行"):"未知（打开仪表盘刷新）")+" · 端口 "+st.port,
+    "连接地址: "+primary
+  ];
+  if(st.localUrl && st.localUrl!==primary) lines.push("本机地址: "+st.localUrl);
+  if(origin) lines.push("管理后台: "+origin);
+  lines.push("鉴权: "+(st.needAuth?"需要 · 请求头 Authorization: Bearer "+keyPh:"未设置入站密钥（任何设备可直接调用，建议到系统设置配置）"));
+  lines.push("");
+  lines.push("OpenAI 兼容客户端:");
+  lines.push("  base_url = \""+primary+"\"");
+  lines.push("  api_key  = \""+(st.needAuth?keyPh:"任意占位（未设置密钥）")+"\"");
+  lines.push("");
+  lines.push("curl 示例:");
+  lines.push("  curl \""+primary+"/chat/completions\" \\");
+  lines.push("    -H \"Content-Type: application/json\" \\");
+  if(st.needAuth) lines.push("    -H \"Authorization: Bearer "+keyPh+"\" \\");
+  lines.push("    -d '{\"model\":\"<虚拟模型名>\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}'");
+  lines.push("");
+  lines.push("安全提示: 局域网使用 HTTP 明文传输，同网段设备可能嗅探入站密钥与对话内容；请仅在可信网络开启「绑定局域网」，务必设置入站密钥，用完即关闭。");
+  return lines.join("\n");
+}
+function openConnModal(text){
+  var ta=$("connText");
+  ta.value=text||buildConnectionText();
+  $("connModal").classList.add("on");
+  try{ ta.focus(); ta.select(); }catch(e){}
+}
+function copyText(text, okMsg){
+  text=String(text==null?"":text);
+  var done=function(){ toast(okMsg||"已复制"); };
+  var fallback=function(){
+    var ok=false;
+    try{
+      var ta=document.createElement("textarea");
+      ta.value=text;
+      ta.setAttribute("readonly","");
+      ta.style.position="fixed"; ta.style.top="-1000px"; ta.style.opacity="0";
+      document.body.appendChild(ta);
+      ta.select(); ta.setSelectionRange(0,text.length);
+      ok=!!(document.execCommand && document.execCommand("copy"));
+      document.body.removeChild(ta);
+    }catch(e){ ok=false; }
+    if(ok){ done(); }
+    else { openConnModal(text); toast("浏览器限制自动复制，已选中文本，请手动复制"); }
+  };
+  if(typeof navigator!=="undefined" && navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+function handleConnClick(e){
+  var cp=e.target.closest("button[data-conncopy]");
+  if(cp){ copyText(cp.dataset.conncopy,"地址已复制"); return; }
+  var b=e.target.closest("button[data-conn]"); if(!b) return;
+  if(b.dataset.conn==="copy") copyText(buildConnectionText(),"连接说明已复制");
+  else openConnModal(buildConnectionText());
+}
+["ovStatus","lanBody"].forEach(function(id){ var el=$(id); if(el) el.addEventListener("click", handleConnClick); });
+$("btnConnGuide").addEventListener("click", function(){ openConnModal(buildConnectionText()); });
+$("connClose").addEventListener("click", function(){ $("connModal").classList.remove("on"); });
+$("connCopy").addEventListener("click", function(){ copyText($("connText").value,"连接说明已复制"); });
+$("connModal").addEventListener("click", function(e){ if(e.target===this) this.classList.remove("on"); });
+
 /* ===================== Tab 导航 ===================== */
 var curTab="overview";
 $("nav").addEventListener("click", function(e){
@@ -285,9 +480,70 @@ $("btnRefresh").addEventListener("click", loadAll);
 
 /* ===================== 1 仪表盘 ===================== */
 var lastOverview=null;
+var probeResults=[], probeSortMode="latency_asc", probeMap={};
+function findOverviewNode(id){
+  var nodes=(lastOverview&&lastOverview.nodes)||[];
+  for(var i=0;i<nodes.length;i++){ if(nodes[i].id===id) return nodes[i]; }
+  return null;
+}
+function latencyChip(ms, ok){
+  if(ok===false) return '<span class="chip err">失败</span>';
+  if(ms==null||!isFinite(ms)) return '<span class="chip mut">-</span>';
+  var cls=ms<=800?"ok":(ms<=2000?"warn":"err");
+  return '<span class="chip '+cls+'">'+esc(Math.round(ms))+' ms</span>';
+}
+function renderOverviewStatus(d){
+  var s=d.status||{};
+  var needAuth=currentAuthRequired();
+  var bindLan=!!(configInfo&&configInfo.bindLan);
+  var local=normalizeBaseUrl(s.baseUrl||localBaseUrl());
+  var host=safeHost(local);
+  var isLanAddr=!!host && !isLoopbackHost(host);
+  var st='<h3>网关状态</h3><div class="row">'+
+    '<span class="chip '+(s.running?'ok':'err')+'">'+(s.running?'运行中':'已停止')+'</span>'+
+    '<span class="chip">端口: '+esc(s.port||"-")+'</span>'+
+    '<span class="chip '+(needAuth?'warn':'err')+'">'+(needAuth?'需要鉴权':'无鉴权')+'</span>'+
+    '<span class="chip '+(bindLan?'warn':'mut')+'">'+(configInfo?(bindLan?'已绑定局域网':'仅本机'):'局域网: 未读取')+'</span>'+
+    '</div>';
+  st+='<div class="connbox">';
+  st+='<div class="row"><span class="mut">'+(isLanAddr?'局域网地址':'本机地址')+'</span><code>'+esc(local||"-")+'</code>'+
+    (local?'<button class="btn ghost sm" data-conncopy="'+esc(local)+'">复制</button>':'')+'</div>';
+  if(bindLan && !isLanAddr){
+    st+='<div class="warnbox">已开启「绑定局域网」，但未解析到本机局域网 IPv4，网关已回退到 127.0.0.1；请确认设备已连接 WLAN 后重启网关。</div>';
+  }
+  st+='<div class="row"><span class="mut">鉴权</span><code>'+esc('Authorization: Bearer <你的入站密钥>')+'</code>'+
+    (needAuth?'<span class="chip warn">已启用</span>':'<span class="chip err">当前未设置密钥，人人可调用</span>')+'</div>';
+  st+='<div class="row"><button class="btn sm" data-conn="copy">复制连接说明</button><button class="btn ghost sm" data-conn="guide">查看完整说明</button></div>';
+  if(!needAuth) st+='<div class="warnbox">未启用入站鉴权：同一网络内任何设备都能调用网关并消耗你的额度，建议到「系统设置」设置入站密钥。</div>';
+  if(bindLan) st+='<div class="warnbox">⚠️ 局域网 HTTP 为明文传输，同网段设备可能嗅探密钥与对话内容；仅在可信网络开启「绑定局域网」，用完即关。</div>';
+  if(s.lastError) st+='<div class="mut" style="margin-top:8px">最近错误: <code>'+esc(s.lastError)+'</code></div>';
+  $("ovStatus").innerHTML=st;
+}
+function renderOverviewNodes(d){
+  var nodes=(d&&d.nodes)||[];
+  var rows='<tr><th>节点</th><th>协议</th><th>优先级</th><th>启用</th><th>最近延迟</th><th>熔断</th><th>配额</th><th>限流</th><th>操作</th></tr>';
+  nodes.forEach(function(n){
+    var c=n.circuit||{}, q=n.quota||{}, r=n.rateLimiter||{};
+    var pr=probeMap[n.id];
+    var latNode=pr?latencyChip(pr.ok&&typeof pr.latencyMs==="number"?pr.latencyMs:null, pr.ok):'<span class="chip mut">未探测</span>';
+    var quotaTxt = q.depleted ? '<span class="chip err">已耗尽'+(q.cooldownRemainingMs>0?' 冷却'+Math.ceil(q.cooldownRemainingMs/1000)+'s':'')+'</span>'
+      : '<span class="chip ok">'+esc(q.remainingRequests==null?"∞":q.remainingRequests)+'/'+esc(q.limitRequests==null?"∞":q.limitRequests)+' 次 · '+esc(q.remainingTokens==null?"∞":q.remainingTokens)+' tok</span>';
+    rows+='<tr><td>'+esc(n.name||n.id)+'</td><td>'+esc(n.protocol||"")+'</td><td>'+esc(n.priority==null?"-":n.priority)+'</td>'+
+      '<td>'+(n.enabled?'<span class="chip ok">开</span>':'<span class="chip mut">关</span>')+'</td>'+
+      '<td>'+latNode+'</td>'+
+      '<td>'+statusChip(c.state)+'<span class="chip mut">失败 '+esc(c.consecutiveFailures||0)+'</span>'+(c.cooldownRemainingMs>0?'<span class="chip warn">冷却'+Math.ceil(c.cooldownRemainingMs/1000)+'s</span>':'')+'</td>'+
+      '<td>'+quotaTxt+'</td>'+
+      '<td><span class="chip mut">QPS '+esc(r.currentQps||0)+'/'+esc(r.maxQps||"-")+'</span><span class="chip mut">并发 '+esc(r.currentConcurrent||0)+'/'+esc(r.maxConcurrent||"-")+'</span></td>'+
+      '<td><button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="probe">探测</button> <button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="clearcd">清冷却</button></td></tr>';
+  });
+  $("ovNodes").innerHTML=rows;
+}
 function loadOverview(){
   return apiFetch("/admin/overview").then(function(d){
     lastOverview=d;
+    authRequiredFlag=typeof d.authRequired==="boolean"
+      ? d.authRequired
+      : (configInfo ? !!configInfo.hasInboundApiKey : null);
     var s=d.status||{}, u=d.usage||{};
     $("ovKpis").innerHTML =
       '<div class="card kpi"><b>'+esc(s.totalRequests||0)+'</b><span>总请求数</span></div>'+
@@ -296,27 +552,13 @@ function loadOverview(){
       '<div class="card kpi"><b>'+esc(u.totalCompletionTokens||0)+'</b><span>输出 Token</span></div>'+
       '<div class="card kpi"><b>$'+esc(Number(u.totalEstimatedUsd||0).toFixed(4))+'</b><span>预估费用</span></div>'+
       '<div class="card kpi"><b>'+(u.byModel?u.byModel.length:0)+'</b><span>模型数</span></div>';
-    var st='<h3>网关状态</h3><div class="row">'+
-      '<span class="chip '+(s.running?'ok':'err')+'">'+(s.running?'运行中':'已停止')+'</span>'+
-      '<span class="chip">端口: '+esc(s.port||"-")+'</span>'+
-      '<span class="chip">BaseURL: '+esc(s.baseUrl||"-")+'</span>'+
-      '<span class="chip '+(d.authRequired?'warn':'ok')+'">'+(d.authRequired?'需要鉴权':'无鉴权')+'</span></div>';
-    if(s.lastError) st+='<div class="mut" style="margin-top:8px">最近错误: <code>'+esc(s.lastError)+'</code></div>';
-    $("ovStatus").innerHTML=st;
-    var nodes=d.nodes||[];
-    var rows='<tr><th>节点</th><th>协议</th><th>优先级</th><th>启用</th><th>熔断</th><th>配额</th><th>限流</th><th>操作</th></tr>';
-    nodes.forEach(function(n){
-      var c=n.circuit||{}, q=n.quota||{}, r=n.rateLimiter||{};
-      var quotaTxt = q.depleted ? '<span class="chip err">已耗尽'+(q.cooldownRemainingMs>0?' 冷却'+Math.ceil(q.cooldownRemainingMs/1000)+'s':'')+'</span>'
-        : '<span class="chip ok">'+esc(q.remainingRequests==null?"∞":q.remainingRequests)+'/'+esc(q.limitRequests==null?"∞":q.limitRequests)+' 次 · '+esc(q.remainingTokens==null?"∞":q.remainingTokens)+' tok</span>';
-      rows+='<tr><td>'+esc(n.name||n.id)+'</td><td>'+esc(n.protocol||"")+'</td><td>'+esc(n.priority==null?"-":n.priority)+'</td>'+
-        '<td>'+(n.enabled?'<span class="chip ok">开</span>':'<span class="chip mut">关</span>')+'</td>'+
-        '<td>'+statusChip(c.state)+'<span class="chip mut">失败 '+esc(c.consecutiveFailures||0)+'</span>'+(c.cooldownRemainingMs>0?'<span class="chip warn">冷却'+Math.ceil(c.cooldownRemainingMs/1000)+'s</span>':'')+'</td>'+
-        '<td>'+quotaTxt+'</td>'+
-        '<td><span class="chip mut">QPS '+esc(r.currentQps||0)+'/'+esc(r.maxQps||"-")+'</span><span class="chip mut">并发 '+esc(r.currentConcurrent||0)+'/'+esc(r.maxConcurrent||"-")+'</span></td>'+
-        '<td><button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="probe">探测</button> <button class="btn ghost sm" data-nodeid="'+esc(n.id)+'" data-act="clearcd">清冷却</button></td></tr>';
-    });
-    $("ovNodes").innerHTML=rows;
+    renderOverviewStatus(d);
+    renderOverviewNodes(d);
+    if(!configInfo){
+      fetchConfigInfo().then(function(){ renderOverviewStatus(d); renderLanCard(); }).catch(function(){});
+    } else {
+      renderLanCard();
+    }
   }).catch(function(e){ if(e.message!=="401 未授权") toast("加载概览失败: "+e.message); });
 }
 $("ovNodes").addEventListener("click", function(e){
@@ -337,20 +579,76 @@ $("btnSyncEta").addEventListener("click", function(){
     toast("同步完成，已同步 "+((d&&d.syncedModels)||0)+" 个虚拟模型"); 
   }).catch(function(e){ if(e.message!=="401 未授权") toast("同步失败: "+e.message); }).finally(function(){ $("btnSyncEta").disabled=false; });
 });
+function probeSortLabel(){
+  if(probeSortMode==="latency_desc") return "延迟降序（失败排后）";
+  if(probeSortMode==="name_asc") return "节点名称";
+  return "延迟升序（失败排后）";
+}
+function sortProbeResults(list){
+  var mode=probeSortMode;
+  return (list||[]).slice().sort(function(a,b){
+    if(mode==="name_asc"){
+      return String(a.nodeName||a.nodeId||"").localeCompare(String(b.nodeName||b.nodeId||""));
+    }
+    var af=a.ok?0:1, bf=b.ok?0:1;
+    if(af!==bf) return af-bf; // 失败节点始终排后
+    var al=(typeof a.latencyMs==="number"&&isFinite(a.latencyMs))?a.latencyMs:Number.MAX_SAFE_INTEGER;
+    var bl=(typeof b.latencyMs==="number"&&isFinite(b.latencyMs))?b.latencyMs:Number.MAX_SAFE_INTEGER;
+    if(al!==bl) return mode==="latency_desc"?(bl-al):(al-bl);
+    return String(a.nodeName||a.nodeId||"").localeCompare(String(b.nodeName||b.nodeId||""));
+  });
+}
+function renderProbeTable(){
+  var all=(probeResults||[]).slice();
+  probeMap={};
+  all.forEach(function(r){ if(r&&r.nodeId) probeMap[r.nodeId]=r; });
+  var okCount=0, failCount=0, sum=0;
+  all.forEach(function(r){
+    if(r.ok){ okCount++; sum+=(Number(r.latencyMs)||0); } else failCount++;
+  });
+  var summary=$("probeSummary");
+  if(summary){
+    summary.textContent=all.length
+      ? ("共 "+all.length+" 个 · 成功 "+okCount+" · 失败 "+failCount+(okCount?(" · 平均延迟 "+Math.round(sum/okCount)+" ms"):"")+" · 排序: "+probeSortLabel())
+      : "";
+  }
+  if(lastOverview) renderOverviewNodes(lastOverview);
+  if(!all.length){
+    $("probeTbl").innerHTML='<tr><td class="mut">暂无探测结果，点击「探测全部节点」开始。</td></tr>';
+    return;
+  }
+  var list=sortProbeResults(all);
+  var maxLat=1;
+  list.forEach(function(r){
+    if(r.ok&&typeof r.latencyMs==="number"&&isFinite(r.latencyMs)) maxLat=Math.max(maxLat,r.latencyMs);
+  });
+  var rows='<tr><th>#</th><th>节点</th><th>协议</th><th>结果</th><th>状态码</th><th>延迟</th><th>延迟对比</th><th>消息</th></tr>';
+  list.forEach(function(r,i){
+    var node=findOverviewNode(r.nodeId);
+    var protocol=r.protocol||(node&&node.protocol)||"";
+    var lat=(typeof r.latencyMs==="number"&&isFinite(r.latencyMs))?r.latencyMs:null;
+    var w=(r.ok&&lat!=null)?Math.max(3,Math.round(lat/maxLat*100)):0;
+    var barColor=!r.ok?"var(--err)":(lat==null?"var(--muted)":(lat<=800?"var(--ok)":(lat<=2000?"var(--warn)":"var(--err)")));
+    rows+='<tr><td class="mut">'+(i+1)+'</td><td>'+esc(r.nodeName||r.nodeId||"-")+'</td><td>'+esc(protocol)+'</td>'+
+      '<td>'+(r.ok?'<span class="chip ok">OK</span>':'<span class="chip err">失败</span>')+'</td>'+
+      '<td>'+esc(r.statusCode==null||r.statusCode===0?"-":r.statusCode)+'</td>'+
+      '<td>'+latencyChip(lat,r.ok)+'</td>'+
+      '<td><div class="bar" style="min-width:80px"><i style="width:'+w+'%;background:'+barColor+'"></i></div></td>'+
+      '<td class="mut" style="white-space:normal;max-width:320px">'+esc(r.message||r.errorMessage||r.error||"")+'</td></tr>';
+  });
+  $("probeTbl").innerHTML=rows;
+}
 function doProbe(nodeId){
+  probeResults=[];
+  if($("probeSummary")) $("probeSummary").textContent="";
   $("probeTbl").innerHTML='<tr><td class="mut">探测中…</td></tr>';
   apiFetch("/gateway/probe",{method:"POST",body: nodeId?{nodeId:nodeId}:{}}).then(function(d){
-    var rows='<tr><th>节点</th><th>协议</th><th>结果</th><th>状态码</th><th>延迟</th><th>消息</th></tr>';
-    var list=Array.isArray(d)?d:(d.results||[]);
-    list.forEach(function(r){
-      rows+='<tr><td>'+esc(r.nodeName||r.nodeId)+'</td><td>'+esc(r.protocol||"")+'</td>'+
-        '<td>'+(r.ok?'<span class="chip ok">OK</span>':'<span class="chip err">失败</span>')+'</td>'+
-        '<td>'+esc(r.statusCode==null?"-":r.statusCode)+'</td><td>'+esc(r.latencyMs==null?"-":r.latencyMs+'ms')+'</td><td>'+esc(r.message||r.error||"")+'</td></tr>';
-    });
-    $("probeTbl").innerHTML=rows;
+    probeResults=Array.isArray(d)?d:((d&&d.results)||[]);
+    renderProbeTable();
   }).catch(function(e){ $("probeTbl").innerHTML='<tr><td class="mut">探测失败: '+esc(e.message)+'</td></tr>'; });
 }
 $("btnProbeAll").addEventListener("click", function(){ doProbe(""); });
+$("probeSort").addEventListener("change", function(){ probeSortMode=this.value; renderProbeTable(); });
 
 /* ===================== 2 渠道与账号 ===================== */
 var presets=[], existingProviders=[];
@@ -480,11 +778,119 @@ function fillGroupForm(){
   $("grpEffort").value=g.overrideReasoningEffort||"";
   renderGroupNodes();
 }
+/* ---- 节点表单字段映射 ----
+ * 后端 GatewayUpstreamNode.authMode 契约（LocalGatewayModels.kt / LocalGatewayServer.kt）：
+ *   "" / "api_key"  → 静态密钥（Bearer / x-api-key / x-goog-api-key）
+ *   "openai_chatgpt" → 复用 Codex OAuth 凭证（apiKey 字段填 Provider ID）
+ *   "xai_grok"       → 复用 Grok SSO 凭证（apiKey 字段填 Provider ID）
+ * workbuddy 协议由 protocol 决定凭据，authMode 统一存空串。
+ * 界面按需求使用 api_key / codex_oauth / grok_sso / workbuddy 作为选项值，保存时换算为后端取值；
+ * 编辑旧节点且未改动鉴权方式时，原样保留后端字段，保证读写回填无损。 */
+var NODE_PROTOCOLS=["openai","anthropic","gemini","workbuddy"];
+var AUTH_BACKEND_TO_UI={api_key:"api_key",openai_chatgpt:"codex_oauth",xai_grok:"grok_sso"};
+function normalizeNodeProtocol(p){
+  p=String(p||"").trim().toLowerCase();
+  return NODE_PROTOCOLS.indexOf(p)>=0?p:"openai";
+}
+function authModeToUi(node){
+  var raw=String((node&&node.authMode)||"").trim().toLowerCase();
+  if(AUTH_BACKEND_TO_UI[raw]) return AUTH_BACKEND_TO_UI[raw];
+  if(raw==="codex_oauth"||raw==="grok_sso"||raw==="workbuddy") return raw;
+  if(raw==="") return normalizeNodeProtocol(node&&node.protocol)==="workbuddy"?"workbuddy":"api_key";
+  return "api_key";
+}
+function resolveAuthModeForSave(protocol, uiMode, old){
+  if(protocol==="workbuddy") return "";
+  if(old && authModeToUi(old)===uiMode && normalizeNodeProtocol(old.protocol)===protocol){
+    return old.authMode==null?"":old.authMode;
+  }
+  if(uiMode==="codex_oauth") return "openai_chatgpt";
+  if(uiMode==="grok_sso") return "xai_grok";
+  return "api_key";
+}
+function intFromInput(id, fallback){
+  var el=$(id);
+  var raw=String(el&&el.value!=null?el.value:"").trim();
+  if(raw==="") return fallback;
+  var num=Number(raw);
+  if(!isFinite(num)) return fallback;
+  return Math.round(num);
+}
+function isRedactedSecret(v){
+  var t=String(v==null?"":v).trim();
+  if(t==="") return false;
+  if(t==="***") return true;
+  return /^\*+$/.test(t);
+}
+function refreshNodeAuthHint(){
+  var proto=$("nProtocol").value, mode=$("nAuthMode").value;
+  var label="API Key（留空保持原值不变）", ph="sk-...", type="password";
+  var hint="静态密钥会以 Authorization: Bearer / x-api-key / x-goog-api-key 发给上游；编辑时留空保持原密钥。";
+  if(proto==="workbuddy"||mode==="workbuddy"){
+    label="WorkBuddy 渠道标识（通常留空）"; ph="workbuddy"; type="text";
+    hint="WorkBuddy 节点由已登录的 WorkBuddy 会话提供凭据与模型列表，无需填写 API Key。";
+  } else if(mode==="codex_oauth"){
+    label="Provider ID（Codex OAuth 凭证来源）"; ph="Eta 中的 Provider ID"; type="text";
+    hint="OAuth 模式：这里填 Eta 里的 Provider ID（不是 API Key），运行时复用 Codex 登录凭证，不落盘 Token。";
+  } else if(mode==="grok_sso"){
+    label="Provider ID（Grok SSO 凭证来源）"; ph="Eta 中的 Provider ID"; type="text";
+    hint="OAuth 模式：这里填 Eta 里的 Provider ID（不是 API Key），运行时复用 Grok 登录凭证，不落盘 Token。";
+  }
+  $("nKeyLabel").textContent=label;
+  $("nKey").placeholder=ph;
+  $("nKey").type=type;
+  $("nAuthHint").textContent=hint;
+  $("nAuthMode").disabled=(proto==="workbuddy");
+}
+function syncNodeAuthWithProtocol(){
+  var proto=$("nProtocol").value;
+  if(proto==="workbuddy") $("nAuthMode").value="workbuddy";
+  else if($("nAuthMode").value==="workbuddy") $("nAuthMode").value="api_key";
+  refreshNodeAuthHint();
+}
+function resetNodeForm(){
+  editingNodeIdx=-1;
+  $("nId").value=""; $("nName").value=""; $("nUrl").value=""; $("nKey").value="";
+  $("nModel").value=""; $("nWeight").value="1";
+  $("nProtocol").value="openai";
+  $("nAuthMode").disabled=false; $("nAuthMode").value="api_key";
+  $("nEnabled").checked=true;
+  $("nPriority").value="0"; $("nMaxQps").value="0"; $("nMaxConcurrent").value="0";
+  $("nEditState").textContent="新建节点";
+  refreshNodeAuthHint();
+}
+function fillNodeForm(n, idx){
+  n=n||{};
+  editingNodeIdx=(typeof idx==="number")?idx:-1;
+  $("nId").value=n.id||"";
+  $("nName").value=n.name||"";
+  $("nUrl").value=n.baseUrl||"";
+  $("nKey").value=(n.apiKey && n.apiKey!=="***")?n.apiKey:"";
+  $("nModel").value=n.modelId||"";
+  $("nProtocol").value=normalizeNodeProtocol(n.protocol);
+  $("nAuthMode").value=authModeToUi(n);
+  $("nEnabled").checked=n.enabled!==false;
+  $("nPriority").value=n.priority==null?0:n.priority;
+  $("nWeight").value=n.weight==null?1:n.weight;
+  $("nMaxQps").value=n.maxQps==null?0:n.maxQps;
+  $("nMaxConcurrent").value=n.maxConcurrent==null?0:n.maxConcurrent;
+  $("nEditState").textContent = editingNodeIdx>=0 ? ("正在编辑："+(n.name||n.id||("节点 #"+(idx+1)))) : "新建节点";
+  refreshNodeAuthHint();
+}
+$("nProtocol").addEventListener("change", syncNodeAuthWithProtocol);
+$("nAuthMode").addEventListener("change", refreshNodeAuthHint);
+$("btnNodeReset").addEventListener("click", function(){ resetNodeForm(); });
+
 function renderGroupNodes(){
   var g=curGroupObj(); if(!g) return;
-  var rows='<tr><th>节点ID</th><th>模型</th><th>Key</th><th>权重</th><th>操作</th></tr>';
+  var rows='<tr><th>节点ID</th><th>名称</th><th>协议</th><th>模型</th><th>Key</th><th>启用</th><th>优先级</th><th>权重</th><th>限流 QPS/并发</th><th>操作</th></tr>';
   (g.nodes||[]).forEach(function(n,i){
-    rows+='<tr><td>'+esc(n.id||("-"+i))+'</td><td>'+esc(n.modelId||"")+'</td><td>'+esc(n.apiKey||"***")+'</td><td>'+esc(n.weight==null?1:n.weight)+'</td>'+
+    var uiMode=authModeToUi(n);
+    var keyTxt=!n.apiKey?"-":((uiMode==="codex_oauth"||uiMode==="grok_sso")?"Provider: "+n.apiKey:n.apiKey);
+    var lim=(n.maxQps?n.maxQps:"∞")+" / "+(n.maxConcurrent?n.maxConcurrent:"∞");
+    rows+='<tr><td>'+esc(n.id||("-"+i))+'</td><td>'+esc(n.name||"")+'</td><td>'+esc(normalizeNodeProtocol(n.protocol))+'</td><td>'+esc(n.modelId||"")+'</td><td>'+esc(keyTxt)+'</td>'+
+      '<td>'+(n.enabled!==false?'<span class="chip ok">开</span>':'<span class="chip mut">关</span>')+'</td>'+
+      '<td>'+esc(n.priority==null?0:n.priority)+'</td><td>'+esc(n.weight==null?1:n.weight)+'</td><td>'+esc(lim)+'</td>'+
       '<td><button class="btn ghost sm" data-ni="'+i+'" data-na="edit">编辑</button> <button class="btn danger sm" data-ni="'+i+'" data-na="del">删除</button></td></tr>';
   });
   $("grpNodes").innerHTML=rows||( '<tr><td class="mut">暂无节点</td></tr>');
@@ -493,45 +899,87 @@ $("grpNodes").addEventListener("click", function(e){
   var b=e.target.closest("button[data-na]"); if(!b) return;
   var i=parseInt(b.dataset.ni,10), g=curGroupObj(); if(!g||!g.nodes) return;
   if(b.dataset.na==="edit"){
-    var n=g.nodes[i];
-    $("nId").value=n.id||""; $("nName").value=n.name||""; $("nUrl").value=n.baseUrl||"";
-    $("nModel").value=n.modelId||""; $("nWeight").value=n.weight==null?1:n.weight;
-    $("nKey").value=n.apiKey==="***"?"":n.apiKey;
-    editingNodeIdx=i;
+    fillNodeForm(g.nodes[i], i);
   } else if(b.dataset.na==="del"){
-    g.nodes.splice(i,1); saveConfig("节点已删除");
+    var target=g.nodes[i];
+    if(!confirm("确认删除节点「"+((target&&(target.name||target.id))||i)+"」？")) return;
+    g.nodes.splice(i,1);
+    if(editingNodeIdx===i) resetNodeForm();
+    else if(editingNodeIdx>i) editingNodeIdx-=1;
+    saveConfig("节点已删除");
   }
 });
 $("btnNodeSave").addEventListener("click", function(){
   var g=curGroupObj(); if(!g){ toast("请先创建/选择分组"); return; }
   var old = (editingNodeIdx>=0 && g.nodes && g.nodes[editingNodeIdx]) ? g.nodes[editingNodeIdx] : null;
-  var id=$("nId").value.trim() || (old && old.id) || ('node_' + Date.now() + '_' + Math.random().toString(36).slice(2,6));
+  var protocol=normalizeNodeProtocol($("nProtocol").value);
+  var uiMode=protocol==="workbuddy"?"workbuddy":$("nAuthMode").value;
+  var authMode=resolveAuthModeForSave(protocol, uiMode, old);
+  var baseUrl=$("nUrl").value.trim() || (old && old.baseUrl) || "";
+  var modelId=$("nModel").value.trim() || (old && old.modelId) || "";
+  if(!baseUrl){ toast("请填写 Base URL"); return; }
+  if(!/^https?:\/\//i.test(baseUrl)){ toast("Base URL 需以 http:// 或 https:// 开头"); return; }
+  if(!modelId){ toast("请填写上游模型 ID"); return; }
+  var keyInput=$("nKey").value;
+  var keyTrimmed=String(keyInput||"").trim();
+  var oldUiMode=old?authModeToUi(old):"";
+  var isOAuthUi=uiMode==="codex_oauth"||uiMode==="grok_sso";
+  var isOAuthLike=uiMode==="codex_oauth"||uiMode==="grok_sso"||uiMode==="workbuddy";
+  if(isRedactedSecret(keyTrimmed)){
+    toast("不能提交脱敏占位符 ***，请填写真实密钥或 Provider ID"); return;
+  }
+  var typedId=$("nId").value.trim();
+  var oldId=(old&&old.id!=null)?String(old.id).trim():"";
+  var idChanged=!!old && typedId!=="" && typedId!==oldId;
+  if(idChanged && keyTrimmed==="" && uiMode!=="workbuddy"){
+    toast("修改节点 ID 后需重新填写"+(isOAuthLike?"有效的 Provider ID":" API Key")); return;
+  }
+  var oldKeyTrimmed=(old&&old.apiKey!=null)?String(old.apiKey).trim():"";
+  var apiKey=keyInput!==""?keyInput:((old&&old.apiKey!=null)?old.apiKey:"");
+  var switchingToApiKey=!!old && oldUiMode!=="api_key" && uiMode==="api_key";
+  var switchingToWorkbuddy=!!old && oldUiMode!=="workbuddy" && uiMode==="workbuddy";
+  if(switchingToWorkbuddy){
+    // 切入 WorkBuddy 时清空旧静态 API Key / Provider ID / 旧会话标识，避免残留
+    apiKey="";
+  } else if(switchingToApiKey && oldKeyTrimmed!=="" && (keyTrimmed==="" || keyTrimmed===oldKeyTrimmed)){
+    toast("从 OAuth/SSO/WorkBuddy 切换为 api_key 需重新填写新的 API Key（不能沿用原 Provider ID / 会话标识）"); return;
+  }
+  var reusingOldStaticKey=oldKeyTrimmed!=="" && keyTrimmed===oldKeyTrimmed;
+  if(old && oldUiMode==="api_key" && isOAuthUi && (keyTrimmed==="" || isRedactedSecret(apiKey) || reusingOldStaticKey)){
+    toast("切换为 OAuth 模式需填写有效的 Provider ID（不能沿用原 API Key 或脱敏占位符 ***）"); return;
+  }
+  if((authMode==="openai_chatgpt"||authMode==="xai_grok") && (!String(apiKey).trim() || isRedactedSecret(apiKey))){
+    toast("OAuth 鉴权需填写有效的 Eta Provider ID（不能使用脱敏占位符 ***）"); return;
+  }
+  var id=typedId || (old && old.id) || ("node_"+Date.now()+"_"+Math.random().toString(36).slice(2,6));
+  var dupIdx=-1;
+  (g.nodes||[]).forEach(function(x,xi){ if(x&&x.id===id) dupIdx=xi; });
+  if(dupIdx>=0 && dupIdx!==editingNodeIdx){ toast("节点 ID 已存在："+id); return; }
   var n={
     id: id,
     name: $("nName").value.trim() || (old && old.name) || id,
-    baseUrl: $("nUrl").value.trim() || (old && old.baseUrl) || "",
-    apiKey: old && old.apiKey ? old.apiKey : "***",
-    modelId: $("nModel").value.trim(),
-    protocol: (old && old.protocol) || "openai",
-    enabled: old ? (old.enabled!==false) : true,
-    priority: old && old.priority!=null ? old.priority : 0,
-    authMode: (old && old.authMode) || "api_key",
-    weight: Number($("nWeight").value) || (old && old.weight!=null ? old.weight : 1)
+    baseUrl: baseUrl,
+    apiKey: apiKey,
+    modelId: modelId,
+    protocol: protocol,
+    enabled: $("nEnabled").checked,
+    priority: intFromInput("nPriority", old && old.priority!=null ? old.priority : 0),
+    authMode: authMode,
+    weight: Math.max(0, intFromInput("nWeight", old && old.weight!=null ? old.weight : 1)),
+    maxQps: Math.max(0, intFromInput("nMaxQps", old && old.maxQps!=null ? old.maxQps : 0)),
+    maxConcurrent: Math.max(0, intFromInput("nMaxConcurrent", old && old.maxConcurrent!=null ? old.maxConcurrent : 0))
   };
   if(old){
-    if(old.maxQps!=null) n.maxQps=old.maxQps;
-    if(old.maxConcurrent!=null) n.maxConcurrent=old.maxConcurrent;
-  }
-  if(!n.baseUrl){ toast("请填写 Base URL"); return; }
-  var k=$("nKey").value;
-  if(old){
-    if(k!=="") n.apiKey=k;
+    // 保留后端未来新增的未知字段，避免前端保存时丢字段
+    Object.keys(old).forEach(function(k){ if(!(k in n)) n[k]=old[k]; });
     g.nodes[editingNodeIdx]=n;
   } else {
+    g.nodes=g.nodes||[];
     g.nodes.push(n);
   }
-  editingNodeIdx=-1; $("nKey").value=""; $("nName").value=""; $("nUrl").value=""; $("nModel").value=""; $("nId").value="";
-  saveConfig("节点已保存");
+  var wasEdit=!!old;
+  resetNodeForm();
+  saveConfig(wasEdit?"节点已更新":"节点已添加");
 });
 function parseGroupForm(){
   var g=curGroupObj(); if(!g) return null;
@@ -577,7 +1025,7 @@ function saveConfig(msg){
   apiFetch("/admin/config",{method:"POST",body:cfg}).then(function(){ toast(msg); loadRouting(); })
   .catch(function(e){ if(e.message!=="401 未授权") toast("保存失败: "+e.message); });
 }
-$("grpSel").addEventListener("change", function(){ curGroup=this.value; editingNodeIdx=-1; $("nKey").value=""; fillGroupForm(); });
+$("grpSel").addEventListener("change", function(){ curGroup=this.value; resetNodeForm(); fillGroupForm(); });
 
 /* Dry-Run */
 $("btnDry").addEventListener("click", function(){
@@ -738,10 +1186,34 @@ $("btnLogClear").addEventListener("click", function(){
 });
 
 /* ===================== 5 系统设置 ===================== */
+function renderLanCard(){
+  var box=$("lanBody"); if(!box) return;
+  var st=connectionState();
+  var html='<div class="row">'+
+    '<span class="chip '+(st.bindLan?'warn':'mut')+'">'+(st.bindLan?'已绑定局域网 (0.0.0.0)':'仅本机 127.0.0.1')+'</span>'+
+    '<span class="chip '+(st.needAuth?'ok':'err')+'">'+(st.needAuth?'需要入站密钥':'未设置入站密钥')+'</span>'+
+    '<span class="chip mut">端口: '+esc(st.port)+'</span>'+
+    '<span class="chip '+(st.hasStatus?(st.running?'ok':'err'):'mut')+'">'+(st.hasStatus?(st.running?'运行中':'已停止'):'网关状态未知')+'</span>'+
+    '</div>';
+  html+='<div class="connbox">';
+  if(st.lanUrl) html+='<div class="row"><span class="mut">局域网地址</span><code>'+esc(st.lanUrl)+'</code><button class="btn ghost sm" data-conncopy="'+esc(st.lanUrl)+'">复制</button></div>';
+  html+='<div class="row"><span class="mut">本机地址</span><code>'+esc(st.localUrl)+'</code><button class="btn ghost sm" data-conncopy="'+esc(st.localUrl)+'">复制</button></div>';
+  if(st.lanWarn) html+='<div class="warnbox">'+esc(st.lanWarn)+'</div>';
+  html+='<div class="row"><span class="mut">鉴权用法</span><code>'+esc('Authorization: Bearer <你的入站密钥>')+'</code>'+
+    (st.needAuth?'<span class="chip warn">当前已启用</span>':'<span class="chip err">当前未启用，人人可调用</span>')+'</div>';
+  html+='<div class="row"><button class="btn sm" data-conn="copy">复制连接说明</button><button class="btn ghost sm" data-conn="guide">查看完整说明</button></div>';
+  html+='</div>';
+  if(!st.bindLan) html+='<div class="mut" style="font-size:12px;margin-top:8px">勾选上方「绑定局域网 (0.0.0.0)」并保存后，同一 Wi-Fi 下的手机/电脑即可通过局域网地址访问；若地址仍显示 127.0.0.1，请确认设备已连接 WLAN 后重启网关。</div>';
+  if(!st.needAuth) html+='<div class="warnbox" style="margin-top:8px">尚未设置入站密钥：局域网内任何设备都能直接调用网关并消耗额度，建议在上方填写「入站密钥」并保存。</div>';
+  html+='<div class="warnbox" style="margin-top:8px">⚠️ 局域网 HTTP 为明文传输，入站密钥与对话内容可能被同一网络中的设备嗅探；仅在可信网络开启「绑定局域网」，用完即关闭。</div>';
+  box.innerHTML=html;
+}
 function loadSettings(){
   return apiFetch("/admin/config").then(function(d){
     stateConfig=d;
     var s=d.settings||d;
+    rememberConfigInfo(s);
+    authRequiredFlag=!!configInfo.hasInboundApiKey;
     $("setAutoStart").checked=!!s.autoStart;
     $("setBindLan").checked=!!s.bindLan;
     $("setAudit").checked=!!s.captureAuditBody;
@@ -749,6 +1221,7 @@ function loadSettings(){
     $("setCooldown").value=s.cooldownSeconds==null?"":s.cooldownSeconds;
     $("setKey").value="";
     $("setKey").placeholder = s.inboundApiKey==="***"||s.inboundApiKey ? "***（已设置）" : "***";
+    renderLanCard();
   }).catch(function(e){ if(e.message!=="401 未授权") toast("加载设置失败: "+e.message); });
 }
 $("btnSetSave").addEventListener("click", function(){
@@ -761,9 +1234,18 @@ $("btnSetSave").addEventListener("click", function(){
     if($("setCooldown").value) body.cooldownSeconds=Number($("setCooldown").value);
     var k=$("setKey").value;
     if(k) body.inboundApiKey=k;
-    return apiFetch("/admin/config",{method:"POST",body:body}).then(function(){ stateConfig=body; toast("设置已保存"); });
+    return apiFetch("/admin/config",{method:"POST",body:body}).then(function(){
+      stateConfig=body;
+      var prevHasKey=!!(configInfo&&configInfo.hasInboundApiKey);
+      var bodyHasKey=typeof body.inboundApiKey==="string" && body.inboundApiKey.trim()!=="";
+      rememberConfigInfo({bindLan:body.bindLan, hasInboundApiKey:bodyHasKey||prevHasKey, preferredPort:body.preferredPort});
+      authRequiredFlag=bodyHasKey||prevHasKey;
+      toast("设置已保存");
+      renderLanCard();
+      loadOverview().then(function(){ if(curTab==="settings") renderLanCard(); }).catch(function(){});
+    });
   };
-  var p = stateConfig ? Promise.resolve() : apiFetch("/admin/config").then(function(d){ stateConfig=d; });
+  var p = stateConfig ? Promise.resolve() : apiFetch("/admin/config").then(function(d){ stateConfig=d; rememberConfigInfo(d.settings||d); });
   p.then(function(){ return doSave(stateConfig); })
   .catch(function(e){ if(e.message!=="401 未授权") toast("保存失败: "+e.message); });
 });
@@ -785,6 +1267,7 @@ $("cfgFile").addEventListener("change", function(){
 
 /* ===================== 启动 ===================== */
 $("apiKeyInput").value=getKey();
+resetNodeForm();
 loadOverview();
 loadWbSessions();
 </script>
