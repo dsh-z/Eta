@@ -18,6 +18,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import io.github.mangi.eta.agent.gateway.LocalGatewayHost
 import io.github.mangi.eta.agent.mcp.server.EtaMcpServerHost
 import io.github.mangi.eta.agent.runtime.AgentRuntimeService
 import io.github.mangi.eta.agent.voice.EtaAssistantOverlayService
@@ -144,9 +145,10 @@ class MainActivity : ComponentActivity() {
         startedInstances.add(this)
         isInForeground = true
         AgentRuntimeService.onEtaUiVisibilityChanged()
-        // 已启用的 Eta MCP 服务在进程重建后于前台恢复；前台服务不能从后台启动
+        // 已启用的 Eta MCP 服务与本地网关在进程重建后于前台恢复；前台服务不能从后台启动
         lifecycleScope.launch(Dispatchers.IO) {
             EtaMcpServerHost.applySettings(applicationContext)
+            runCatching { LocalGatewayHost.ensureStarted(applicationContext) }
         }
     }
 

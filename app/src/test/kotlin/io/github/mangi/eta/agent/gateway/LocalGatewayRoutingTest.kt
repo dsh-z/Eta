@@ -1,10 +1,13 @@
 package io.github.mangi.eta.agent.gateway
 
 import android.content.Context
+import io.github.mangi.eta.data.repository.SecretVaultCipher
+import java.util.Base64
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -255,6 +258,82 @@ class LocalGatewayRoutingTest {
     }
 
     @Test
+    fun saveConfigEncryptsApiKeyAtRest() {
+        val testCipher = TestSecretVaultCipher()
+        LocalGatewayRepository.setCipherForTests(testCipher)
+        val config = LocalGatewayConfig(
+            autoStart = false,
+            preferredPort = 4567,
+            groups = listOf(
+                GatewayRouteGroup(
+                    virtualModel = "magpie-auto",
+                    nodes = listOf(
+                        node("secret", priority = 1).copy(apiKey = "sk-super-secret-key"),
+                    ),
+                ),
+            ),
+            cooldownSeconds = 12,
+        )
+
+        LocalGatewayRepository.saveConfig(context, config)
+
+        val stored = prefs().getString("config", null)
+        assertNotNull(stored)
+        // 落盘内容必须是密文：不能出现明文 apiKey 或原始 JSON 结构。
+        assertFalse(stored!!.contains("sk-super-secret-key"))
+        assertFalse(stored.trimStart().startsWith("{"))
+        assertTrue(stored.startsWith(TestSecretVaultCipher.PREFIX))
+        assertEquals(
+            config,
+            Json { ignoreUnknownKeys = true; encodeDefaults = true }.decodeFromString(
+                LocalGatewayConfig.serializer(),
+                testCipher.decrypt(stored)!!,
+            ),
+        )
+    }
+
+    @Test
+    fun legacyPlaintextConfigIsLoadedAndMigratedToCiphertext() {
+        val testCipher = TestSecretVaultCipher()
+        val legacyJson = Json { encodeDefaults = true }.encodeToString(
+            LocalGatewayConfig.serializer(),
+            LocalGatewayConfig(
+                autoStart = false,
+                preferredPort = 4321,
+                groups = listOf(
+                    GatewayRouteGroup(
+                        virtualModel = "magpie-auto",
+                        nodes = listOf(
+                            node("legacy", priority = 3).copy(apiKey = "sk-legacy-plaintext"),
+                        ),
+                    ),
+                ),
+                cooldownSeconds = 30,
+            ),
+        )
+        // 模拟旧版本：KEY_CONFIG 中直接存明文 JSON。
+        prefs().edit().putString("config", legacyJson).commit()
+
+        LocalGatewayRepository.resetForTests()
+        LocalGatewayRepository.setCipherForTests(testCipher)
+        LocalGatewayRepository.init(context)
+
+        val loaded = LocalGatewayRepository.currentConfig()
+        assertEquals(
+            legacyJson,
+            Json { encodeDefaults = true }
+                .encodeToString(LocalGatewayConfig.serializer(), loaded),
+        )
+
+        // 读取后应顺手迁移为密文，并且密文可被当前密码器还原为同一份配置 JSON。
+        val migrated = prefs().getString("config", null)
+        assertNotNull(migrated)
+        assertFalse(migrated!!.trimStart().startsWith("{"))
+        assertFalse(migrated.contains("sk-legacy-plaintext"))
+        assertEquals(legacyJson, testCipher.decrypt(migrated))
+    }
+
+    @Test
     fun appendLogKeepsOnlyMostRecentFiftyEntries() {
         repeat(60) { index -> LocalGatewayRepository.appendLog(log(index)) }
 
@@ -282,6 +361,24 @@ class LocalGatewayRoutingTest {
         LocalGatewayRepository.updateStatus(status)
 
         assertEquals(status, LocalGatewayRepository.statusFlow.value)
+    }
+
+    private fun prefs() = context.getSharedPreferences("eta_local_gateway_v1", Context.MODE_PRIVATE)
+
+    private class TestSecretVaultCipher : SecretVaultCipher {
+        override fun encrypt(plain: String): String =
+            PREFIX + Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+
+        override fun decrypt(encoded: String): String? {
+            if (!encoded.startsWith(PREFIX)) return null
+            return runCatching {
+                String(Base64.getDecoder().decode(encoded.removePrefix(PREFIX)), Charsets.UTF_8)
+            }.getOrNull()
+        }
+
+        companion object {
+            const val PREFIX = "test-enc:"
+        }
     }
 
     private fun save(vararg groups: GatewayRouteGroup) {

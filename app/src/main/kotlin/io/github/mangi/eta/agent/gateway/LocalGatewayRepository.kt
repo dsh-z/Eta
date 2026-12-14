@@ -3,6 +3,8 @@ package io.github.mangi.eta.agent.gateway
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.annotation.VisibleForTesting
+import io.github.mangi.eta.data.repository.DefaultSecretVaultCipher
+import io.github.mangi.eta.data.repository.SecretVaultCipher
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +25,18 @@ import kotlinx.serialization.json.Json
 internal object LocalGatewayRepository {
     private const val PREFS_NAME = "eta_local_gateway_v1"
     private const val KEY_CONFIG = "config"
+
+    /**
+     * 默认密码器：与秘钥保险箱同款 AES-GCM 实现，密钥别名独立为 [PREFS_NAME]。
+     *
+     * 单独持有同一个默认实例，确保 [resetForTests] 恢复默认后仍能解密同一进程内已写入的密文
+     * （无 AndroidKeyStore 时 [DefaultSecretVaultCipher] 会兜底到进程内随机密钥的实现）。
+     */
+    private val defaultCipher: SecretVaultCipher = DefaultSecretVaultCipher(PREFS_NAME)
+
+    /** 持久化配置（含 `apiKey`）的加解密器；单测可经 [setCipherForTests] 注入轻量实现。 */
+    @Volatile
+    private var cipher: SecretVaultCipher = defaultCipher
 
     /** 请求日志只保留最近 [MAX_LOG_ENTRIES] 条，防止长期运行时无限增长。 */
     internal const val MAX_LOG_ENTRIES = 50
@@ -77,8 +91,10 @@ internal object LocalGatewayRepository {
             _config.value = config
             initialized = true
             runCatching {
+                val rawJson = json.encodeToString(LocalGatewayConfig.serializer(), config)
+                val encrypted = cipher.encrypt(rawJson)
                 preferences(context).edit()
-                    .putString(KEY_CONFIG, json.encodeToString(LocalGatewayConfig.serializer(), config))
+                    .putString(KEY_CONFIG, encrypted)
                     .apply()
             }
         }
@@ -162,10 +178,17 @@ internal object LocalGatewayRepository {
         return true
     }
 
+    /** 单测注入轻量密码器，避免依赖真实 AndroidKeyStore。 */
+    @VisibleForTesting
+    internal fun setCipherForTests(testCipher: SecretVaultCipher) {
+        cipher = testCipher
+    }
+
     /**
      * 仅供单元测试重置内存态。
      *
      * 刻意不删除磁盘配置：这样测试可以先 [saveConfig]、再重置内存、最后 [init] 验证持久化 round-trip。
+     * 同时把注入的测试密码器恢复为默认实例，避免用例之间互相污染。
      */
     @VisibleForTesting
     fun resetForTests() {
@@ -176,6 +199,7 @@ internal object LocalGatewayRepository {
             _logs.value = emptyList()
             cooldownUntilMs.clear()
             roundRobinCursors.clear()
+            cipher = defaultCipher
         }
     }
 
@@ -220,8 +244,23 @@ internal object LocalGatewayRepository {
         val raw = preferences(context).getString(KEY_CONFIG, null)
             ?.takeIf { it.isNotBlank() }
             ?: return null
+
+        // 兼容旧版明文 JSON：历史版本直接把 JSON 写入 KEY_CONFIG，读取时顺手迁移为密文。
+        if (raw.trimStart().startsWith("{")) {
+            val legacy = runCatching {
+                json.decodeFromString(LocalGatewayConfig.serializer(), raw)
+            }.getOrNull() ?: return null
+            runCatching {
+                preferences(context).edit()
+                    .putString(KEY_CONFIG, cipher.encrypt(raw))
+                    .apply()
+            }
+            return legacy
+        }
+
+        val plain = runCatching { cipher.decrypt(raw) }.getOrNull() ?: return LocalGatewayConfig()
         return runCatching {
-            json.decodeFromString(LocalGatewayConfig.serializer(), raw)
+            json.decodeFromString(LocalGatewayConfig.serializer(), plain)
         }.getOrNull()
     }
 

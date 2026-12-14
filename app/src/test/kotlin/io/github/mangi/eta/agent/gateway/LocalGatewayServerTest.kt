@@ -261,6 +261,328 @@ class LocalGatewayServerTest {
         assertTrue("user message must be preserved: $roles", roles.contains("user"))
     }
 
+    @Test
+    fun messagesStreamFromOpenAiUpstreamReturnsAnthropicSseWithToolUseAndThinking() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"chatcmpl-m1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Let me think"},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-m1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"content":"Calling tool"},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-m1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-m1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-m1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += upstream
+        startGateway { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post(
+            "/v1/messages",
+            """{"model":"magpie-auto","stream":true,"max_tokens":256,"messages":[{"role":"user","content":"What is the weather?"}]}""",
+        )
+        assertEquals(200, code)
+        assertTrue("Anthropic SSE event framing expected: $body", body.contains("event: message_start\ndata: "))
+        assertTrue(body.contains("event: content_block_delta\ndata: "))
+
+        val eventNames = sseEventNames(body)
+        val payloads = sseDataObjects(body)
+        assertEquals(
+            "every Anthropic event must carry its type as the SSE event name",
+            payloads.map { it.getString("type") },
+            eventNames,
+        )
+        assertEquals("message_start", eventNames.first())
+        assertEquals("message_stop", eventNames.last())
+        assertTrue(
+            "thinking block missing: $body",
+            payloads.any {
+                it.optString("type") == "content_block_start" &&
+                    it.getJSONObject("content_block").optString("type") == "thinking"
+            },
+        )
+        assertTrue(
+            "thinking_delta missing: $body",
+            payloads.any {
+                it.optString("type") == "content_block_delta" &&
+                    it.getJSONObject("delta").optString("type") == "thinking_delta"
+            },
+        )
+        val toolStart = payloads.first {
+            it.optString("type") == "content_block_start" &&
+                it.getJSONObject("content_block").optString("type") == "tool_use"
+        }.getJSONObject("content_block")
+        assertEquals("call_1", toolStart.getString("id"))
+        assertEquals("weather", toolStart.getString("name"))
+        assertTrue(
+            "tool input_json_delta missing: $body",
+            payloads.any {
+                it.optString("type") == "content_block_delta" &&
+                    it.getJSONObject("delta").optString("type") == "input_json_delta" &&
+                    it.getJSONObject("delta").getString("partial_json").contains("Paris")
+            },
+        )
+        val messageDelta = payloads.first { it.optString("type") == "message_delta" }
+        assertEquals("tool_use", messageDelta.getJSONObject("delta").getString("stop_reason"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        val sentBody = JSONObject(sent.body)
+        assertEquals("upstream-model", sentBody.getString("model"))
+        assertTrue("stream flag must be forwarded: $sentBody", sentBody.getBoolean("stream"))
+        assertEquals("user", sentBody.getJSONArray("messages").getJSONObject(0).getString("role"))
+    }
+
+    @Test
+    fun messagesFailsOverToSecondOpenAiNodeOn429() {
+        val primary = FakeUpstream {
+            FakeResponse(
+                status = 429,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf("""{"error":{"message":"rate limited"}}"""),
+            )
+        }
+        val secondary = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"chatcmpl-m2","object":"chat.completion.chunk","model":"upstream-model","choices":[{"index":0,"delta":{"role":"assistant","content":"from backup"},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-m2","object":"chat.completion.chunk","model":"upstream-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += primary
+        upstreams += secondary
+        startGateway {
+            listOf(
+                node(id = "primary", baseUrl = primary.baseUrl, priority = 0),
+                node(id = "secondary", baseUrl = secondary.baseUrl, priority = 1),
+            )
+        }
+
+        val (code, body) = post(
+            "/v1/messages",
+            """{"model":"magpie-auto","stream":true,"messages":[{"role":"user","content":"hello"}]}""",
+        )
+        assertEquals(200, code)
+        assertTrue("failover backup content missing: $body", body.contains("from backup"))
+        assertTrue(body.contains("event: message_stop"))
+        assertEquals(1, primary.requests.size)
+        assertEquals(1, secondary.requests.size)
+        assertTrue("expected a failover request log", failoverLog.await(2, TimeUnit.SECONDS))
+        assertTrue(logs.any { it.path == "/v1/messages" && it.isFailover && it.statusCode == 200 })
+    }
+
+    @Test
+    fun responsesNonStreamConvertsOpenAiChatCompletion() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        startGateway { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post(
+            "/v1/responses",
+            """{"model":"magpie-auto","instructions":"be brief","input":"hello"}""",
+        )
+        assertEquals(200, code)
+        val json = JSONObject(body)
+        assertEquals("response", json.getString("object"))
+        assertEquals("completed", json.getString("status"))
+        assertEquals("magpie-auto", json.getString("model"))
+        val output = json.getJSONArray("output")
+        assertEquals(1, output.length())
+        val message = output.getJSONObject(0)
+        assertEquals("message", message.getString("type"))
+        val content = message.getJSONArray("content").getJSONObject(0)
+        assertEquals("output_text", content.getString("type"))
+        assertEquals("hello from backup", content.getString("text"))
+        assertEquals(1, json.getJSONObject("usage").getInt("input_tokens"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        val sentBody = JSONObject(sent.body)
+        assertEquals("upstream-model", sentBody.getString("model"))
+        val messages = sentBody.getJSONArray("messages")
+        assertEquals("system", messages.getJSONObject(0).getString("role"))
+        assertEquals("be brief", messages.getJSONObject(0).getString("content"))
+        assertEquals("user", messages.getJSONObject(1).getString("role"))
+        assertEquals("hello", messages.getJSONObject(1).getString("content"))
+    }
+
+    @Test
+    fun responsesStreamEmitsResponsesEvents() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"chatcmpl-r1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-r1","object":"chat.completion.chunk","created":1700000000,"model":"upstream-model","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += upstream
+        startGateway { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post(
+            "/v1/responses",
+            """{"model":"magpie-auto","stream":true,"input":"hello"}""",
+        )
+        assertEquals(200, code)
+        val eventNames = sseEventNames(body)
+        val payloads = sseDataObjects(body)
+        assertEquals(
+            "each Responses event must carry its type",
+            payloads.map { it.getString("type") },
+            eventNames,
+        )
+        assertTrue("response.created missing: $body", eventNames.contains("response.created"))
+        assertTrue(eventNames.contains("response.output_item.added"))
+        assertTrue(eventNames.contains("response.output_text.delta"))
+        assertTrue(eventNames.contains("response.completed"))
+        val deltas = payloads.filter { it.optString("type") == "response.output_text.delta" }
+        assertEquals(listOf("Hel", "lo"), deltas.map { it.getString("delta") })
+        val completed = payloads.last { it.optString("type") == "response.completed" }
+        val response = completed.getJSONObject("response")
+        assertEquals("completed", response.getString("status"))
+        assertEquals("magpie-auto", response.getString("model"))
+        val content = response.getJSONArray("output").getJSONObject(0)
+            .getJSONArray("content").getJSONObject(0)
+        assertEquals("output_text", content.getString("type"))
+        assertEquals("Hello", content.getString("text"))
+        assertFalse("Responses stream should not emit [DONE]", body.contains("[DONE]"))
+    }
+
+    @Test
+    fun geminiGenerateContentWithOpenAiUpstreamTranslatesRequestAndResponse() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(CHAT_COMPLETION_BODY),
+            )
+        }
+        upstreams += upstream
+        startGateway { model ->
+            if (model == "magpie-auto") {
+                listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0))
+            } else {
+                emptyList()
+            }
+        }
+
+        val (code, body) = post(
+            "/v1beta/models/magpie%2Dauto:generateContent",
+            """{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"maxOutputTokens":64}}""",
+        )
+        assertEquals(200, code)
+        val json = JSONObject(body)
+        val candidate = json.getJSONArray("candidates").getJSONObject(0)
+        assertEquals("STOP", candidate.getString("finishReason"))
+        val part = candidate.getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+        assertEquals("hello from backup", part.getString("text"))
+        assertEquals("magpie-auto", json.getString("modelVersion"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        val sentBody = JSONObject(sent.body)
+        assertEquals("upstream-model", sentBody.getString("model"))
+        assertEquals(64, sentBody.getInt("max_tokens"))
+        val messages = sentBody.getJSONArray("messages")
+        assertEquals("hello", messages.getJSONObject(0).getString("content"))
+    }
+
+    @Test
+    fun geminiUpstreamNodeUsesGeminiEndpointAndPassesThrough() {
+        val geminiResponse = """{"candidates":[{"content":{"role":"model","parts":[{"text":"from real gemini"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5},"modelVersion":"upstream-model"}"""
+        val upstream = FakeUpstream(basePath = "/v1beta") {
+            FakeResponse(
+                status = 200,
+                contentType = JSON_CONTENT_TYPE,
+                chunks = listOf(geminiResponse),
+            )
+        }
+        upstreams += upstream
+        val geminiNode = GatewayUpstreamNode(
+            id = "gemini",
+            name = "node-gemini",
+            baseUrl = upstream.baseUrl,
+            apiKey = "gemini-key",
+            modelId = "upstream-model",
+            protocol = "gemini",
+            enabled = true,
+            priority = 0,
+        )
+        startGateway { listOf(geminiNode) }
+
+        val (code, body) = post(
+            "/v1beta/models/magpie-auto:generateContent",
+            """{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}""",
+        )
+        assertEquals(200, code)
+        assertTrue("gemini upstream response should pass through: $body", body.contains("from real gemini"))
+        val sent = upstream.requests.single()
+        assertEquals("/v1beta/models/upstream-model:generateContent", sent.path)
+        assertEquals("gemini-key", sent.headers["x-goog-api-key"])
+        val sentBody = JSONObject(sent.body)
+        assertEquals("user", sentBody.getJSONArray("contents").getJSONObject(0).getString("role"))
+    }
+
+    @Test
+    fun geminiStreamGenerateContentWithOpenAiUpstreamEmitsGeminiSse() {
+        val upstream = FakeUpstream {
+            FakeResponse(
+                status = 200,
+                contentType = "text/event-stream",
+                chunks = listOf(
+                    """data: {"id":"chatcmpl-g1","object":"chat.completion.chunk","model":"upstream-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"},"finish_reason":null}]}""" + "\n\n",
+                    """data: {"id":"chatcmpl-g1","object":"chat.completion.chunk","model":"upstream-model","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}""" + "\n\n" +
+                        "data: [DONE]\n\n",
+                ),
+            )
+        }
+        upstreams += upstream
+        startGateway { listOf(node(id = "openai", baseUrl = upstream.baseUrl, priority = 0)) }
+
+        val (code, body) = post(
+            "/v1beta/models/magpie-auto:streamGenerateContent?alt=sse",
+            """{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}""",
+        )
+        assertEquals(200, code)
+        assertFalse("Gemini SSE must not contain [DONE]", body.contains("[DONE]"))
+        val payloads = sseDataObjects(body)
+        val texts = payloads.flatMap { event ->
+            val candidates = event.optJSONArray("candidates") ?: return@flatMap emptyList()
+            (0 until candidates.length()).flatMap { index ->
+                val parts = candidates.getJSONObject(index).optJSONObject("content")
+                    ?.optJSONArray("parts") ?: return@flatMap emptyList()
+                (0 until parts.length()).mapNotNull { partIndex ->
+                    parts.getJSONObject(partIndex).optString("text").takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+        assertEquals(listOf("Hel", "lo"), texts)
+        val last = payloads.last()
+        val candidate = last.getJSONArray("candidates").getJSONObject(0)
+        assertEquals("STOP", candidate.getString("finishReason"))
+        assertEquals("magpie-auto", last.getString("modelVersion"))
+
+        val sent = upstream.requests.single()
+        assertEquals("/v1/chat/completions", sent.path)
+        assertTrue(JSONObject(sent.body).getBoolean("stream"))
+    }
+
     private fun startGateway(
         workBuddySessionProvider: ((String) -> WorkBuddySession?)? = null,
         onWorkBuddyRefresh: ((WorkBuddySession) -> WorkBuddySession?)? = null,
@@ -292,6 +614,35 @@ class LocalGatewayServerTest {
             response.code to response.body?.string().orEmpty()
         }
     }
+
+    private fun post(path: String, body: String): Pair<Int, String> {
+        val request = Request.Builder()
+            .url("$baseUrl$path")
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return httpClient.newCall(request).execute().use { response ->
+            response.code to response.body?.string().orEmpty()
+        }
+    }
+
+    private fun sseEventNames(body: String): List<String> =
+        body.lineSequence()
+            .filter { it.startsWith("event:") }
+            .map { it.removePrefix("event:").trim() }
+            .toList()
+
+    private fun sseDataObjects(body: String): List<JSONObject> =
+        body.lineSequence()
+            .filter { it.startsWith("data:") }
+            .mapNotNull { line ->
+                val data = line.removePrefix("data:").trim()
+                if (data.isEmpty() || data == "[DONE]") {
+                    null
+                } else {
+                    runCatching { JSONObject(data) }.getOrNull()
+                }
+            }
+            .toList()
 
     private fun readNextDataLine(source: BufferedSource): String {
         while (true) {

@@ -23,7 +23,7 @@ internal data class GatewayUpstreamNode(
     val baseUrl: String,
     val apiKey: String,
     val modelId: String,
-    /** `"openai"` 或 `"anthropic"`。 */
+    /** `"openai"` / `"anthropic"` / `"workbuddy"` / `"gemini"`。 */
     val protocol: String = "openai",
     val enabled: Boolean = true,
     /** 越小越优先。 */

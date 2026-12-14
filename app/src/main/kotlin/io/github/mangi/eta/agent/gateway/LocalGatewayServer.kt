@@ -1,17 +1,13 @@
 package io.github.mangi.eta.agent.gateway
 
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -25,6 +21,7 @@ import java.net.BindException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.RejectedExecutionException
@@ -139,11 +136,21 @@ internal class LocalGatewayServer(
                     writeSimpleResponse(output, 400, errorJson("bad request"), keepAlive = false)
                     return
                 }
-                when (parsed.request.method to parsed.request.path) {
-                    "GET" to "/health" -> writeSimpleResponse(output, 200, healthBody(), parsed.keepAlive)
-                    "GET" to "/v1/models" -> writeSimpleResponse(output, 200, modelsBody(), parsed.keepAlive)
-                    "POST" to "/v1/chat/completions" -> handleChatCompletions(parsed.request, output, parsed.keepAlive)
-                    "POST" to "/v1/messages" -> handleMessages(parsed.request, output, parsed.keepAlive)
+                val path = parsed.request.path
+                val geminiRoute = if (parsed.request.method == "POST") parseGeminiModelRoute(path) else null
+                when {
+                    parsed.request.method == "GET" && path == "/health" ->
+                        writeSimpleResponse(output, 200, healthBody(), parsed.keepAlive)
+                    parsed.request.method == "GET" && path == "/v1/models" ->
+                        writeSimpleResponse(output, 200, modelsBody(), parsed.keepAlive)
+                    parsed.request.method == "POST" && path == "/v1/chat/completions" ->
+                        handleChatCompletions(parsed.request, output, parsed.keepAlive)
+                    parsed.request.method == "POST" && path == "/v1/messages" ->
+                        handleMessages(parsed.request, output, parsed.keepAlive)
+                    parsed.request.method == "POST" && path == "/v1/responses" ->
+                        handleResponses(parsed.request, output, parsed.keepAlive)
+                    geminiRoute != null ->
+                        handleGemini(parsed.request, geminiRoute.first, geminiRoute.second, output, parsed.keepAlive)
                     else -> writeSimpleResponse(output, 404, errorJson("not found"), parsed.keepAlive)
                 }
                 if (!parsed.keepAlive) return
@@ -175,14 +182,90 @@ internal class LocalGatewayServer(
     }
 
     private fun handleChatCompletions(request: HttpRequest, output: OutputStream, keepAlive: Boolean) {
+        val payload = parseJsonBody(request, output, keepAlive) ?: return
+        val virtualModel = (payload["model"] as? JsonPrimitive)?.contentOrNull ?: ""
+        handleInbound(
+            kind = InboundKind.CHAT,
+            payload = payload,
+            virtualModel = virtualModel,
+            stream = streamFlag(payload),
+            path = "/v1/chat/completions",
+            output = output,
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun handleMessages(request: HttpRequest, output: OutputStream, keepAlive: Boolean) {
+        val payload = parseJsonBody(request, output, keepAlive) ?: return
+        val virtualModel = (payload["model"] as? JsonPrimitive)?.contentOrNull ?: ""
+        handleInbound(
+            kind = InboundKind.MESSAGES,
+            payload = payload,
+            virtualModel = virtualModel,
+            stream = streamFlag(payload),
+            path = "/v1/messages",
+            output = output,
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun handleResponses(request: HttpRequest, output: OutputStream, keepAlive: Boolean) {
+        val payload = parseJsonBody(request, output, keepAlive) ?: return
+        val virtualModel = (payload["model"] as? JsonPrimitive)?.contentOrNull ?: ""
+        handleInbound(
+            kind = InboundKind.RESPONSES,
+            payload = payload,
+            virtualModel = virtualModel,
+            stream = streamFlag(payload),
+            path = "/v1/responses",
+            output = output,
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun handleGemini(
+        request: HttpRequest,
+        virtualModel: String,
+        stream: Boolean,
+        output: OutputStream,
+        keepAlive: Boolean,
+    ) {
+        val payload = parseJsonBody(request, output, keepAlive) ?: return
+        handleInbound(
+            kind = InboundKind.GEMINI,
+            payload = payload,
+            virtualModel = virtualModel,
+            stream = stream,
+            path = request.path,
+            output = output,
+            keepAlive = keepAlive,
+        )
+    }
+
+    private fun parseJsonBody(request: HttpRequest, output: OutputStream, keepAlive: Boolean): JsonObject? {
         val bodyText = request.body.toString(Charsets.UTF_8)
         val payload = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
         if (payload == null) {
             writeSimpleResponse(output, 400, errorJson("invalid JSON body"), keepAlive)
-            return
         }
-        val virtualModel = payload["model"]?.jsonPrimitive?.contentOrNull ?: ""
-        val stream = payload["stream"]?.jsonPrimitive?.takeIf { it !is JsonNull }?.content?.toBooleanStrictOrNull() ?: false
+        return payload
+    }
+
+    private fun streamFlag(payload: JsonObject): Boolean {
+        val primitive = payload["stream"] as? JsonPrimitive
+        if (primitive == null || primitive is JsonNull) return false
+        return primitive.content.toBooleanStrictOrNull() ?: false
+    }
+
+    private fun handleInbound(
+        kind: InboundKind,
+        payload: JsonObject,
+        virtualModel: String,
+        stream: Boolean,
+        path: String,
+        output: OutputStream,
+        keepAlive: Boolean,
+    ) {
         val candidates = candidateProvider(virtualModel)
         if (candidates.isEmpty()) {
             writeSimpleResponse(output, 502, errorJson("no upstream node available for model '$virtualModel'"), keepAlive)
@@ -195,9 +278,19 @@ internal class LocalGatewayServer(
         var clientCommitted = false
         candidates.forEachIndexed { attemptIndex, node ->
             try {
+                val chatPayload = toOpenAiChatPayload(kind, payload, node.modelId, stream)
                 if (node.protocol.equals(PROTOCOL_WORKBUDDY, ignoreCase = true)) {
                     when (val outcome = executeWorkBuddy(
-                        node, payload, stream, output, keepAlive, virtualModel, startedAt, attemptIndex,
+                        node = node,
+                        chatPayload = chatPayload,
+                        stream = stream,
+                        output = output,
+                        keepAlive = keepAlive,
+                        virtualModel = virtualModel,
+                        startedAt = startedAt,
+                        attemptIndex = attemptIndex,
+                        kind = kind,
+                        path = path,
                         onHeadersCommitted = { clientCommitted = true },
                     )) {
                         is WorkBuddyOutcome.Done -> return
@@ -205,14 +298,11 @@ internal class LocalGatewayServer(
                     }
                     return@forEachIndexed
                 }
-                val upstreamBody = if (node.protocol == PROTOCOL_ANTHROPIC) {
-                    openAiToAnthropicRequest(payload, node.modelId).toString()
-                } else {
-                    JsonObject(payload + ("model" to JsonPrimitive(node.modelId))).toString()
-                }
-                val call = when (node.protocol) {
-                    PROTOCOL_ANTHROPIC -> buildAnthropicRequest(node, upstreamBody, stream)
-                    else -> buildOpenAiRequest(node, upstreamBody, stream)
+                val upstreamPayload = buildUpstreamPayload(kind, node, chatPayload, payload, stream)
+                val call = when (node.protocol.lowercase(Locale.ROOT)) {
+                    PROTOCOL_ANTHROPIC -> buildAnthropicRequest(node, upstreamPayload.toString(), stream)
+                    PROTOCOL_GEMINI -> buildGeminiRequest(node, upstreamPayload, stream)
+                    else -> buildOpenAiRequest(node, upstreamPayload.toString(), stream)
                 }
                 httpClient.newCall(call).execute().use { response ->
                     val code = response.code
@@ -230,24 +320,20 @@ internal class LocalGatewayServer(
                     val elapsed = System.currentTimeMillis() - startedAt
                     if (stream) {
                         relayStream(
-                            response, output, node, virtualModel, attemptIndex, elapsed, keepAlive,
+                            response, output, node, kind, virtualModel, attemptIndex, elapsed, keepAlive, path,
                             onHeadersCommitted = { clientCommitted = true },
                         )
                         // 流完整结束才算节点成功；中途断流由 catch 统一标记失败一次。
                         onNodeResult(node.id, true)
                     } else {
-                        onNodeResult(node.id, true)
                         val text = response.body?.string().orEmpty()
-                        val finalBody = if (node.protocol == PROTOCOL_ANTHROPIC) {
-                            anthropicToOpenAiResponse(text, virtualModel).toString()
-                        } else {
-                            text
-                        }
-                        logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0)
+                        val finalBody = convertNonStreamResponse(kind, node.protocol, text, virtualModel)
+                        onNodeResult(node.id, true)
+                        logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
                         clientCommitted = true
                         writeSimpleResponse(output, 200, finalBody, keepAlive)
                     }
-                    return // 请求已完成：不再尝试后续节点
+                    return
                 }
             } catch (failure: IOException) {
                 lastError = "node '${node.name}' failed: ${failure.message}"
@@ -257,6 +343,7 @@ internal class LocalGatewayServer(
                     // 绝不再尝试下一个节点。把异常抛给 serve()，由其关闭这条连接。
                     logRequest(
                         virtualModel, node, 200, System.currentTimeMillis() - startedAt, attemptIndex > 0,
+                        path = path,
                         errorMessage = "stream aborted after response committed: ${failure.message}",
                     )
                     throw failure
@@ -270,73 +357,69 @@ internal class LocalGatewayServer(
         )
     }
 
-    private fun handleMessages(request: HttpRequest, output: OutputStream, keepAlive: Boolean) {
-        val bodyText = request.body.toString(Charsets.UTF_8)
-        val payload = runCatching { Json.parseToJsonElement(bodyText).jsonObject }.getOrNull()
-        if (payload == null) {
-            writeSimpleResponse(output, 400, errorJson("invalid JSON body"), keepAlive)
-            return
+    private fun parseGeminiModelRoute(path: String): Pair<String, Boolean>? {
+        val prefix = "/v1beta/models/"
+        if (!path.startsWith(prefix)) return null
+        val rest = path.substring(prefix.length)
+        val streamSuffix = ":streamGenerateContent"
+        val generateSuffix = ":generateContent"
+        val parsed = when {
+            rest.endsWith(streamSuffix) -> rest.removeSuffix(streamSuffix) to true
+            rest.endsWith(generateSuffix) -> rest.removeSuffix(generateSuffix) to false
+            else -> return null
         }
-        val virtualModel = payload["model"]?.jsonPrimitive?.contentOrNull ?: ""
-        val stream = payload["stream"]?.jsonPrimitive?.takeIf { it !is JsonNull }?.content?.toBooleanStrictOrNull() ?: false
-        val node = candidateProvider(virtualModel).firstOrNull()
-        if (node == null) {
-            writeSimpleResponse(output, 502, errorJson("no upstream node available for model '$virtualModel'"), keepAlive)
-            return
+        val rawModel = parsed.first
+        if (rawModel.isEmpty()) return null
+        val decoded = runCatching { URLDecoder.decode(rawModel, Charsets.UTF_8) }.getOrDefault(rawModel)
+        if (decoded.isEmpty()) return null
+        return decoded to parsed.second
+    }
+
+    private fun toOpenAiChatPayload(
+        kind: InboundKind,
+        payload: JsonObject,
+        modelId: String,
+        stream: Boolean,
+    ): JsonObject {
+        val base = when (kind) {
+            InboundKind.CHAT -> JsonObject(payload + ("model" to JsonPrimitive(modelId)))
+            InboundKind.MESSAGES ->
+                LocalGatewayProtocolTranslator.anthropicToOpenAiChatRequest(payload, modelId)
+            InboundKind.RESPONSES ->
+                LocalGatewayExtraProtocolTranslator.openAiResponsesToChatRequest(payload, modelId)
+            InboundKind.GEMINI ->
+                LocalGatewayExtraProtocolTranslator.geminiToOpenAiChatRequest(payload, modelId)
         }
-        val startedAt = System.currentTimeMillis()
-        val upstreamBody = if (node.protocol == PROTOCOL_ANTHROPIC) {
-            bodyText
-        } else {
-            anthropicToOpenAiRequest(payload, node.modelId).toString()
-        }
-        val call = if (node.protocol == PROTOCOL_ANTHROPIC) {
-            buildAnthropicRequest(node, upstreamBody, stream)
-        } else {
-            buildOpenAiRequest(node, upstreamBody, stream)
-        }
-        // 与 /v1/chat/completions 相同：响应头提交后不得再写第二个响应（此处不 failover）。
-        var clientCommitted = false
-        try {
-            httpClient.newCall(call).execute().use { response ->
-                val code = response.code
-                if (code == 429 || code >= 500) {
-                    onNodeResult(node.id, false)
-                    writeSimpleResponse(output, 502, errorJson("node '${node.name}' returned HTTP $code"), keepAlive)
-                    return
-                }
-                val elapsed = System.currentTimeMillis() - startedAt
-                if (stream) {
-                    relayStream(
-                        response, output, node, virtualModel, 0, elapsed, keepAlive,
-                        path = "/v1/messages",
-                        onHeadersCommitted = { clientCommitted = true },
+        return JsonObject(base + ("stream" to JsonPrimitive(stream)))
+    }
+
+    private fun buildUpstreamPayload(
+        kind: InboundKind,
+        node: GatewayUpstreamNode,
+        chatPayload: JsonObject,
+        inboundPayload: JsonObject,
+        stream: Boolean,
+    ): JsonObject {
+        return when (node.protocol.lowercase(Locale.ROOT)) {
+            PROTOCOL_ANTHROPIC -> {
+                if (kind == InboundKind.MESSAGES) {
+                    JsonObject(
+                        inboundPayload +
+                            ("model" to JsonPrimitive(node.modelId)) +
+                            ("stream" to JsonPrimitive(stream)),
                     )
-                    onNodeResult(node.id, code == 200)
                 } else {
-                    onNodeResult(node.id, code == 200)
-                    val text = response.body?.string().orEmpty()
-                    val finalBody = if (node.protocol == PROTOCOL_OPENAI && code == 200) {
-                        openAiToAnthropicResponse(text, virtualModel).toString()
-                    } else {
-                        text
-                    }
-                    logRequest(virtualModel, node, code, elapsed, isFailover = false, path = "/v1/messages")
-                    clientCommitted = true
-                    writeSimpleResponse(output, code, finalBody, keepAlive)
+                    LocalGatewayProtocolTranslator.openAiChatToAnthropicRequest(chatPayload, node.modelId)
                 }
             }
-        } catch (failure: IOException) {
-            onNodeResult(node.id, false)
-            if (clientCommitted) {
-                logRequest(
-                    virtualModel, node, 200, System.currentTimeMillis() - startedAt, isFailover = false,
-                    path = "/v1/messages",
-                    errorMessage = "stream aborted after response committed: ${failure.message}",
-                )
-                throw failure
+            PROTOCOL_GEMINI -> {
+                if (kind == InboundKind.GEMINI) {
+                    inboundPayload
+                } else {
+                    LocalGatewayExtraProtocolTranslator.openAiChatToGeminiRequest(chatPayload, node.modelId)
+                }
             }
-            writeSimpleResponse(output, 502, errorJson("node '${node.name}' failed: ${failure.message}"), keepAlive)
+            else -> chatPayload
         }
     }
 
@@ -357,13 +440,15 @@ internal class LocalGatewayServer(
      */
     private fun executeWorkBuddy(
         node: GatewayUpstreamNode,
-        payload: JsonObject,
+        chatPayload: JsonObject,
         stream: Boolean,
         output: OutputStream,
         keepAlive: Boolean,
         virtualModel: String,
         startedAt: Long,
         attemptIndex: Int,
+        kind: InboundKind,
+        path: String,
         onHeadersCommitted: () -> Unit,
     ): WorkBuddyOutcome {
         var session: WorkBuddySession = workBuddySessionProvider?.invoke(node.apiKey)
@@ -378,7 +463,7 @@ internal class LocalGatewayServer(
             onWorkBuddyRefresh?.invoke(session)?.let { session = it }
         }
         val upstreamBody = WorkBuddyAuthClient.rewriteChatRequestBody(
-            JsonObject(payload + ("model" to JsonPrimitive(node.modelId))).toString(),
+            JsonObject(chatPayload + ("model" to JsonPrimitive(node.modelId))).toString(),
         )
         var refreshedFor401 = false
         while (true) {
@@ -405,16 +490,17 @@ internal class LocalGatewayServer(
                 val elapsed = System.currentTimeMillis() - startedAt
                 if (stream) {
                     relayStream(
-                        response, output, node, virtualModel, attemptIndex, elapsed, keepAlive,
+                        response, output, node, kind, virtualModel, attemptIndex, elapsed, keepAlive, path,
                         onHeadersCommitted = onHeadersCommitted,
                     )
                     onNodeResult(node.id, true)
                 } else {
-                    onNodeResult(node.id, true)
                     val text = response.body?.string().orEmpty()
-                    logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0)
+                    val finalBody = convertNonStreamResponse(kind, node.protocol, text, virtualModel)
+                    onNodeResult(node.id, true)
+                    logRequest(virtualModel, node, 200, elapsed, attemptIndex > 0, path = path)
                     onHeadersCommitted()
-                    writeSimpleResponse(output, 200, text, keepAlive)
+                    writeSimpleResponse(output, 200, finalBody, keepAlive)
                 }
                 return WorkBuddyOutcome.Done
             }
@@ -463,24 +549,40 @@ internal class LocalGatewayServer(
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
 
+    private fun buildGeminiRequest(node: GatewayUpstreamNode, payload: JsonObject, stream: Boolean): Request {
+        val base = node.baseUrl.trimEnd('/')
+        val root = if (base.endsWith("/v1beta", ignoreCase = true)) base else "$base/v1beta"
+        val action = if (stream) "streamGenerateContent?alt=sse" else "generateContent"
+        return Request.Builder()
+            .url("$root/models/${node.modelId}:$action")
+            .header("x-goog-api-key", node.apiKey)
+            .header("Content-Type", "application/json")
+            .header("Accept", if (stream) "text/event-stream" else "application/json")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+    }
+
+    private enum class InboundKind { CHAT, MESSAGES, RESPONSES, GEMINI }
+
     /**
-     * OpenAI 流式响应逐块透传（chunked + SSE），遇到 Anthropic 上游时把
-     * `content_block_delta` 的文本增量转成 OpenAI chat.completion.chunk 事件。
+     * SSE 流式响应转发：直接透传 Anthropic→Messages 与 Gemini→Gemini 的原始 SSE 行，
+     * 其余组合统一经过“上游协议 → OpenAI Chat chunk → 入站协议”转换管线。
      *
      * 响应头写出后立即回调 [onHeadersCommitted]，调用方据此判断“已提交、禁止 failover”。
-     * 仅在流正常结束（读到上游 `[DONE]` 或上游 EOF 且网关未关闭）时补发一次
-     * `data: [DONE]`；中途读取出错直接抛出，不伪造结束事件。
+     * 仅在流正常结束（读到上游 `[DONE]` 或上游 EOF 且网关未关闭）时补发收尾事件；
+     * 中途读取出错直接抛出，不伪造结束事件。
      */
     private fun relayStream(
         response: okhttp3.Response,
         output: OutputStream,
         node: GatewayUpstreamNode,
+        kind: InboundKind,
         virtualModel: String,
         attemptIndex: Int,
         elapsedMs: Long,
         keepAlive: Boolean,
-        path: String = "/v1/chat/completions",
-        onHeadersCommitted: () -> Unit = {},
+        path: String,
+        onHeadersCommitted: () -> Unit,
     ) {
         val source = response.body?.source() ?: throw IOException("empty upstream body")
         logRequest(virtualModel, node, 200, elapsedMs, attemptIndex > 0, path = path)
@@ -494,40 +596,23 @@ internal class LocalGatewayServer(
         output.flush()
         // 响应头已不可撤销地写给了客户端。
         onHeadersCommitted()
-        val writer = BufferedWriter(OutputStreamWriter(ChunkedOutputStream(output), Charsets.UTF_8))
+        val writer = SseStreamWriter(output)
+        val protocol = node.protocol.lowercase(Locale.ROOT)
         try {
-            var id = "gateway-${System.currentTimeMillis()}"
-            while (!closed.get()) {
-                val line = source.readUtf8Line() ?: break
-                if (!line.startsWith("data:")) continue
-                val data = line.removePrefix("data:").trim()
-                if (data.isEmpty()) continue
-                // 上游的结束事件不在此处转写，统一在循环外按需补发一次。
-                if (data == "[DONE]") break
-                val element = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                if (node.protocol == PROTOCOL_ANTHROPIC) {
-                    // message_start 只用来更新 OpenAI chunk 的 id，不产生输出事件
-                    val newId = anthropicChunkId(element)
-                    if (newId != null) {
-                        id = newId
-                        continue
+            when {
+                kind == InboundKind.MESSAGES && protocol == PROTOCOL_ANTHROPIC -> {
+                    while (!closed.get()) {
+                        val line = source.readUtf8Line() ?: break
+                        writer.writeLine(line)
                     }
                 }
-                val relay = if (node.protocol == PROTOCOL_ANTHROPIC) {
-                    anthropicDeltaToOpenAiChunk(element, virtualModel, id) ?: continue
-                } else {
-                    element
+                kind == InboundKind.GEMINI && protocol == PROTOCOL_GEMINI -> {
+                    while (!closed.get()) {
+                        val line = source.readUtf8Line() ?: break
+                        writer.writeLine(line)
+                    }
                 }
-                writer.write("data: ")
-                writer.write(relay.toString())
-                writer.write("\n\n")
-                writer.flush()
-            }
-            // 此处能到达说明上游是正常结束（[DONE] 或 EOF），才补发结束事件；
-            // 中途 IOException 会直接跳出函数，不会走到这里。
-            if (!closed.get()) {
-                writer.write("data: [DONE]\n\n")
-                writer.flush()
+                else -> relayTransformedStream(source, writer, protocol, kind, virtualModel)
             }
         } finally {
             runCatching { writer.close() }
@@ -535,166 +620,182 @@ internal class LocalGatewayServer(
         }
     }
 
-    // ------------------------------------------------------- protocol bridge
+    private fun relayTransformedStream(
+        source: okio.BufferedSource,
+        writer: SseStreamWriter,
+        upstreamProtocol: String,
+        kind: InboundKind,
+        virtualModel: String,
+    ) {
+        val anthropicToChat = if (upstreamProtocol == PROTOCOL_ANTHROPIC) {
+            LocalGatewayProtocolTranslator.AnthropicStreamToOpenAiConverter(virtualModel)
+        } else {
+            null
+        }
+        val geminiToChat = if (upstreamProtocol == PROTOCOL_GEMINI) {
+            LocalGatewayExtraProtocolTranslator.GeminiStreamToOpenAiConverter(virtualModel)
+        } else {
+            null
+        }
+        val chatToAnthropic = if (kind == InboundKind.MESSAGES) {
+            LocalGatewayProtocolTranslator.OpenAiStreamToAnthropicConverter(virtualModel)
+        } else {
+            null
+        }
+        val chatToResponses = if (kind == InboundKind.RESPONSES) {
+            LocalGatewayExtraProtocolTranslator.OpenAiChatStreamToResponsesConverter(virtualModel)
+        } else {
+            null
+        }
+        val chatToGemini = if (kind == InboundKind.GEMINI) {
+            LocalGatewayExtraProtocolTranslator.OpenAiStreamToGeminiConverter(virtualModel)
+        } else {
+            null
+        }
 
-    /** OpenAI chat 请求 -> Anthropic messages 请求（基础字段：system / messages / max_tokens / temperature）。 */
-    private fun openAiToAnthropicRequest(payload: JsonObject, modelId: String): JsonObject {
-        val messages = payload["messages"]?.jsonArray ?: JsonArray(emptyList())
-        var system: String? = null
-        val converted = buildJsonArray {
-            messages.forEach { message ->
-                val obj = message as? JsonObject ?: return@forEach
-                val role = obj["role"]?.jsonPrimitive?.contentOrNull ?: return@forEach
-                val content = extractTextContent(obj["content"])
-                if (role == "system") {
-                    system = (system?.plus("\n") ?: "") + content
-                } else {
-                    add(buildJsonObject {
-                        put("role", role)
-                        put("content", content)
-                    })
+        fun emitChatChunks(chunks: List<JsonObject>) {
+            for (chunk in chunks) {
+                when (kind) {
+                    InboundKind.CHAT -> writer.writeData(chunk)
+                    InboundKind.MESSAGES -> chatToAnthropic!!.processChunk(chunk).forEach { (name, event) ->
+                        writer.writeEvent(name, event)
+                    }
+                    InboundKind.RESPONSES -> chatToResponses!!.processChunk(chunk).forEach { (name, event) ->
+                        writer.writeEvent(name, event)
+                    }
+                    InboundKind.GEMINI -> chatToGemini!!.processChunk(chunk).forEach { event ->
+                        writer.writeData(event)
+                    }
                 }
             }
         }
-        return buildJsonObject {
-            put("model", modelId)
-            put("messages", converted)
-            system?.let { put("system", it) }
-            (payload["max_tokens"] ?: payload["max_completion_tokens"])?.let { put("max_tokens", it) }
-            payload["temperature"]?.let { put("temperature", it) }
-            payload["top_p"]?.let { put("top_p", it) }
-            put("stream", payload["stream"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false)
-        }
-    }
 
-    /** Anthropic messages 请求 -> OpenAI chat 请求（基础转译）。 */
-    private fun anthropicToOpenAiRequest(payload: JsonObject, modelId: String): JsonObject {
-        val converted = buildJsonArray {
-            (payload["system"] as? JsonPrimitive)?.contentOrNull?.let { system ->
-                add(buildJsonObject {
-                    put("role", "system")
-                    put("content", system)
-                })
+        while (!closed.get()) {
+            val line = source.readUtf8Line() ?: break
+            if (!line.startsWith("data:")) continue
+            val data = line.removePrefix("data:").trim()
+            if (data.isEmpty()) continue
+            // 上游的结束事件不在此处转写，统一在循环外按需补发。
+            if (data == "[DONE]") break
+            val event = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+            val chunks = when (upstreamProtocol) {
+                PROTOCOL_ANTHROPIC -> anthropicToChat!!.processEvent(event)
+                PROTOCOL_GEMINI -> geminiToChat!!.processEvent(event)
+                else -> listOf(event)
             }
-            (payload["messages"]?.jsonArray ?: JsonArray(emptyList())).forEach { message ->
-                val obj = message as? JsonObject ?: return@forEach
-                add(buildJsonObject {
-                    put("role", obj["role"]?.jsonPrimitive?.contentOrNull ?: "user")
-                    put("content", extractTextContent(obj["content"]))
-                })
+            emitChatChunks(chunks)
+        }
+        // 此处能到达说明上游是正常结束（[DONE] 或 EOF）；中途 IOException 会直接跳出函数。
+        if (closed.get()) return
+        if (geminiToChat != null) {
+            emitChatChunks(geminiToChat.finish())
+        }
+        when (kind) {
+            InboundKind.CHAT -> writer.writeDone()
+            InboundKind.MESSAGES -> chatToAnthropic!!.finish().forEach { (name, event) ->
+                writer.writeEvent(name, event)
             }
-        }
-        return buildJsonObject {
-            put("model", modelId)
-            put("messages", converted)
-            (payload["max_tokens"])?.let { put("max_tokens", it) }
-            payload["temperature"]?.let { put("temperature", it) }
-            payload["top_p"]?.let { put("top_p", it) }
-            put("stream", payload["stream"]?.jsonPrimitive?.content?.toBooleanStrictOrNull() ?: false)
-        }
-    }
-
-    /** Anthropic 非流式响应 -> OpenAI chat.completion。 */
-    private fun anthropicToOpenAiResponse(text: String, virtualModel: String): JsonElement {
-        val payload = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
-            ?: return JsonPrimitive(text)
-        val content = buildString {
-            (payload["content"]?.jsonArray ?: JsonArray(emptyList())).forEach { block ->
-                (block as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull?.let { append(it) }
+            InboundKind.RESPONSES -> chatToResponses!!.finish().forEach { (name, event) ->
+                writer.writeEvent(name, event)
+            }
+            InboundKind.GEMINI -> chatToGemini!!.finish().forEach { event ->
+                writer.writeData(event)
             }
         }
-        return buildJsonObject {
-            put("id", payload["id"] ?: JsonPrimitive("gateway-anthropic"))
-            put("object", "chat.completion")
-            put("created", (System.currentTimeMillis() / 1000))
-            put("model", virtualModel)
-            put("choices", buildJsonArray {
-                add(buildJsonObject {
-                    put("index", 0)
-                    put("message", buildJsonObject {
-                        put("role", "assistant")
-                        put("content", content)
-                    })
-                    put("finish_reason", "stop")
-                })
-            })
-            val usage = payload["usage"] as? JsonObject
-            put("usage", buildJsonObject {
-                put("prompt_tokens", usage?.get("input_tokens") ?: JsonPrimitive(0))
-                put("completion_tokens", usage?.get("output_tokens") ?: JsonPrimitive(0))
-                put("total_tokens",
-                    (usage?.get("input_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0) +
-                        (usage?.get("output_tokens")?.jsonPrimitive?.content?.toIntOrNull() ?: 0))
-            })
+    }
+
+    private fun convertNonStreamResponse(
+        kind: InboundKind,
+        upstreamProtocol: String,
+        text: String,
+        virtualModel: String,
+    ): String {
+        val protocol = upstreamProtocol.lowercase(Locale.ROOT)
+        return when (kind) {
+            InboundKind.CHAT -> when (protocol) {
+                PROTOCOL_ANTHROPIC -> parseJsonObject(text)?.let {
+                    LocalGatewayProtocolTranslator.anthropicToOpenAiChatResponse(it, virtualModel).toString()
+                } ?: text
+                PROTOCOL_GEMINI -> parseJsonObject(text)?.let {
+                    LocalGatewayExtraProtocolTranslator.geminiToOpenAiChatResponse(it, virtualModel).toString()
+                } ?: text
+                else -> text
+            }
+            InboundKind.MESSAGES -> when (protocol) {
+                PROTOCOL_ANTHROPIC -> text
+                else -> {
+                    val chat = chatResponseObject(protocol, text, virtualModel)
+                    LocalGatewayProtocolTranslator.openAiChatToAnthropicResponse(chat, virtualModel).toString()
+                }
+            }
+            InboundKind.RESPONSES -> {
+                val chat = chatResponseObject(protocol, text, virtualModel)
+                LocalGatewayExtraProtocolTranslator.openAiChatToResponsesResponse(chat, virtualModel).toString()
+            }
+            InboundKind.GEMINI -> when (protocol) {
+                PROTOCOL_GEMINI -> text
+                else -> {
+                    val chat = chatResponseObject(protocol, text, virtualModel)
+                    LocalGatewayExtraProtocolTranslator.openAiChatToGeminiResponse(chat, virtualModel).toString()
+                }
+            }
         }
     }
 
-    /** OpenAI 非流式响应 -> Anthropic messages 响应（基础转译）。 */
-    private fun openAiToAnthropicResponse(text: String, virtualModel: String): JsonElement {
-        val payload = runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
-            ?: return JsonPrimitive(text)
-        val choices = payload["choices"]?.jsonArray
-        val content = choices?.firstOrNull()
-            ?.let { (it as? JsonObject)?.get("message") as? JsonObject }
-            ?.let { extractTextContent(it["content"]) }
-            .orEmpty()
-        return buildJsonObject {
-            put("id", payload["id"] ?: JsonPrimitive("gateway-openai"))
-            put("type", "message")
-            put("role", "assistant")
-            put("model", virtualModel)
-            put("content", buildJsonArray {
-                add(buildJsonObject {
-                    put("type", "text")
-                    put("text", content)
-                })
-            })
-            put("stop_reason", "end_turn")
-            val usage = payload["usage"] as? JsonObject
-            put("usage", buildJsonObject {
-                put("input_tokens", usage?.get("prompt_tokens") ?: JsonPrimitive(0))
-                put("output_tokens", usage?.get("completion_tokens") ?: JsonPrimitive(0))
-            })
+    private fun chatResponseObject(protocol: String, text: String, virtualModel: String): JsonObject {
+        val payload = parseJsonObject(text) ?: JsonObject(emptyMap())
+        return when (protocol) {
+            PROTOCOL_ANTHROPIC -> LocalGatewayProtocolTranslator.anthropicToOpenAiChatResponse(payload, virtualModel)
+            PROTOCOL_GEMINI -> LocalGatewayExtraProtocolTranslator.geminiToOpenAiChatResponse(payload, virtualModel)
+            else -> payload
         }
     }
 
-    /** 从 Anthropic `message_start` 事件提取上游消息 id；其他事件返回 null。 */
-    private fun anthropicChunkId(event: JsonObject): String? {
-        if (event["type"]?.jsonPrimitive?.contentOrNull != "message_start") return null
-        return (event["message"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
-    }
+    private fun parseJsonObject(text: String): JsonObject? =
+        runCatching { Json.parseToJsonElement(text).jsonObject }.getOrNull()
 
-    /** Anthropic 流式增量事件 -> OpenAI chat.completion.chunk；无法转译时返回 null。 */
-    private fun anthropicDeltaToOpenAiChunk(event: JsonObject, virtualModel: String, chunkId: String): JsonObject? {
-        val type = event["type"]?.jsonPrimitive?.contentOrNull ?: return null
-        val deltaText = if (type == "content_block_delta") {
-            (event["delta"] as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull ?: return null
-        } else {
-            return null
-        }
-        return buildJsonObject {
-            put("id", chunkId)
-            put("object", "chat.completion.chunk")
-            put("created", System.currentTimeMillis() / 1000)
-            put("model", virtualModel)
-            put("choices", buildJsonArray {
-                add(buildJsonObject {
-                    put("index", 0)
-                    put("delta", buildJsonObject { if (type == "content_block_delta") put("content", deltaText) })
-                    put("finish_reason", JsonNull)
-                })
-            })
-        }
-    }
+    /** SSE 输出写入器：统一以 chunked UTF-8 写出并逐条 flush，保证流式不缓冲。 */
+    private class SseStreamWriter(output: OutputStream) {
+        private val chunked = ChunkedOutputStream(output)
+        private val writer = BufferedWriter(OutputStreamWriter(chunked, Charsets.UTF_8))
 
-    private fun extractTextContent(element: JsonElement?): String = when (element) {
-        is JsonPrimitive -> element.contentOrNull ?: ""
-        is JsonArray -> element.joinToString("") { part ->
-            (part as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull
-                ?: (part as? JsonObject)?.get("content")?.jsonPrimitive?.contentOrNull
-                ?: ""
+        fun writeEvent(name: String, payload: JsonObject) {
+            writer.write("event: ")
+            writer.write(name)
+            writer.write("\n")
+            writer.write("data: ")
+            writer.write(payload.toString())
+            writer.write("\n\n")
+            flush()
         }
-        else -> ""
+
+        fun writeData(payload: JsonObject) {
+            writer.write("data: ")
+            writer.write(payload.toString())
+            writer.write("\n\n")
+            flush()
+        }
+
+        fun writeDone() {
+            writer.write("data: [DONE]\n\n")
+            flush()
+        }
+
+        fun writeLine(line: String) {
+            writer.write(line)
+            writer.write("\n")
+            flush()
+        }
+
+        private fun flush() {
+            writer.flush()
+            chunked.flush()
+        }
+
+        fun close() {
+            runCatching { writer.close() }
+            runCatching { chunked.flush() }
+        }
     }
 
     // ----------------------------------------------------------------- infra
@@ -868,6 +969,7 @@ internal class LocalGatewayServer(
         const val PROTOCOL_OPENAI = "openai"
         const val PROTOCOL_ANTHROPIC = "anthropic"
         const val PROTOCOL_WORKBUDDY = "workbuddy"
+        const val PROTOCOL_GEMINI = "gemini"
         const val ANTHROPIC_VERSION = "2023-06-01"
         const val EXPIRY_REFRESH_MARGIN_MS = 60_000L
     }
