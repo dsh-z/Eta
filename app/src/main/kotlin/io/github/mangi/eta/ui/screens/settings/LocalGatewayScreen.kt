@@ -1,6 +1,9 @@
 package io.github.mangi.eta.ui.screens.settings
 
 import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -47,11 +50,17 @@ import io.github.mangi.eta.agent.gateway.LocalGatewayConfig
 import io.github.mangi.eta.agent.gateway.LocalGatewayHost
 import io.github.mangi.eta.agent.gateway.LocalGatewayRepository
 import io.github.mangi.eta.agent.gateway.LocalGatewayRuntimeStatus
+import io.github.mangi.eta.agent.gateway.WorkBuddyAuthClient
+import io.github.mangi.eta.agent.gateway.WorkBuddyAuthStore
+import io.github.mangi.eta.agent.gateway.WorkBuddyPendingAuth
+import io.github.mangi.eta.agent.gateway.WorkBuddySession
+import io.github.mangi.eta.agent.gateway.WorkBuddySite
 import io.github.mangi.eta.data.model.AnthropicProviderSetting
 import io.github.mangi.eta.data.model.Model
 import io.github.mangi.eta.data.model.ProviderSetting
 import io.github.mangi.eta.data.provider.BuiltinProviders
 import io.github.mangi.eta.data.repository.ProviderRepository
+import io.github.mangi.eta.ui.components.ChoiceChip
 import io.github.mangi.eta.ui.components.DecimalDigits
 import io.github.mangi.eta.ui.components.DshCardHeader
 import io.github.mangi.eta.ui.components.DshPalette
@@ -63,6 +72,7 @@ import io.github.mangi.eta.ui.components.rememberDraftTextFieldState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,6 +89,13 @@ private const val GATEWAY_STRATEGY_FAILOVER = "failover"
 private const val GATEWAY_STRATEGY_ROUND_ROBIN = "round_robin"
 private const val GATEWAY_PROTOCOL_OPENAI = "openai"
 private const val GATEWAY_PROTOCOL_ANTHROPIC = "anthropic"
+private const val GATEWAY_PROTOCOL_WORKBUDDY = "workbuddy"
+private const val WORKBUDDY_AUTO_GROUP = "magpie-auto"
+private val WORKBUDDY_FALLBACK_MODELS = listOf(
+    "deepseek-v4.1-flash",
+    "glm-5.3-flash",
+    "kimi-k2.6",
+)
 
 /**
  * 本地原生网关控制台。
@@ -97,16 +114,23 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
 
     LaunchedEffect(Unit) {
         LocalGatewayRepository.init(context)
+        WorkBuddyAuthStore.init(context)
     }
 
     val status by LocalGatewayRepository.statusFlow.collectAsStateWithLifecycle()
     val config by LocalGatewayRepository.configFlow.collectAsStateWithLifecycle()
     val logs by LocalGatewayRepository.logsFlow.collectAsStateWithLifecycle()
+    val workBuddySessions by WorkBuddyAuthStore.sessionsFlow.collectAsStateWithLifecycle()
 
     var showGroupEditor by remember { mutableStateOf(false) }
     var groupEditorIndex by remember { mutableStateOf<Int?>(null) }
     var showNodeEditor by remember { mutableStateOf(false) }
     var nodeEditorGroupIndex by remember { mutableStateOf<Int?>(null) }
+    var selectedWorkBuddySite by remember { mutableStateOf(WorkBuddySite.CN) }
+    var pendingWorkBuddyAuth by remember { mutableStateOf<WorkBuddyPendingAuth?>(null) }
+    var workBuddyAuthStarting by remember { mutableStateOf(false) }
+    var workBuddyAuthError by remember { mutableStateOf<String?>(null) }
+    var workBuddyBusySessionId by remember { mutableStateOf<String?>(null) }
 
     // 冷却状态是仓库内的易失时间戳，没有 Flow；用每秒心跳驱动标签与「清除冷却」即时刷新。
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -281,6 +305,174 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
         }
     }
 
+    val startWorkBuddyLogin: () -> Unit = {
+        if (!workBuddyAuthStarting && pendingWorkBuddyAuth == null) {
+            workBuddyAuthStarting = true
+            workBuddyAuthError = null
+            val site = selectedWorkBuddySite
+            scope.launch {
+                val pending: WorkBuddyPendingAuth? = try {
+                    withContext(Dispatchers.IO) {
+                        WorkBuddyAuthClient.startBrowserAuth(site)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    val message = "创建 WorkBuddy 登录会话失败：" +
+                        (failure.message?.takeIf { it.isNotBlank() } ?: "未知错误")
+                    workBuddyAuthError = message
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    null
+                }
+                workBuddyAuthStarting = false
+                if (pending != null) {
+                    if (openWorkBuddyAuthBrowser(context, pending)) {
+                        pendingWorkBuddyAuth = pending
+                    } else {
+                        val message = "无法打开系统浏览器，请先安装浏览器后重试"
+                        workBuddyAuthError = message
+                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+    val cancelWorkBuddyLogin: () -> Unit = {
+        pendingWorkBuddyAuth = null
+        workBuddyAuthStarting = false
+        workBuddyAuthError = null
+    }
+    val reopenWorkBuddyBrowser: () -> Unit = {
+        val pending = pendingWorkBuddyAuth
+        if (pending != null && !openWorkBuddyAuthBrowser(context, pending)) {
+            val message = "无法打开系统浏览器，请先安装浏览器后重试"
+            workBuddyAuthError = message
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(pendingWorkBuddyAuth) {
+        val pending = pendingWorkBuddyAuth ?: return@LaunchedEffect
+        val session = try {
+            withContext(Dispatchers.IO) {
+                WorkBuddyAuthClient.pollAuthResult(pending)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            workBuddyAuthError = failure.message?.takeIf { it.isNotBlank() } ?: "WorkBuddy 登录失败"
+            return@LaunchedEffect
+        }
+        workBuddyAuthError = null
+        val syncResult = try {
+            withContext(Dispatchers.IO) {
+                WorkBuddyAuthStore.upsertSession(context, session)
+                syncWorkBuddySessionToGateway(context, session)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            pendingWorkBuddyAuth = null
+            val message = "WorkBuddy 登录成功，但保存或同步到原生网关失败：" +
+                (failure.message?.takeIf { it.isNotBlank() } ?: "未知错误")
+            workBuddyAuthError = message
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+            return@LaunchedEffect
+        }
+        pendingWorkBuddyAuth = null
+        workBuddyAuthError = null
+        Toast.makeText(
+            context,
+            "WorkBuddy 登录成功，已同步 ${syncResult.modelCount} 个模型到原生网关",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    val syncWorkBuddyAccount: (WorkBuddySession) -> Unit = { session ->
+        if (workBuddyBusySessionId == null) {
+            workBuddyBusySessionId = session.id
+            scope.launch {
+                try {
+                    val result = syncWorkBuddySessionToGateway(context, session)
+                    Toast.makeText(
+                        context,
+                        "已同步 ${result.modelCount} 个 WorkBuddy 模型到原生网关",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    Toast.makeText(
+                        context,
+                        "同步 WorkBuddy 模型失败：" +
+                            (failure.message?.takeIf { it.isNotBlank() } ?: "未知错误"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } finally {
+                    workBuddyBusySessionId = null
+                }
+            }
+        }
+    }
+    val refreshWorkBuddySession: (WorkBuddySession) -> Unit = { session ->
+        if (workBuddyBusySessionId == null) {
+            workBuddyBusySessionId = session.id
+            scope.launch {
+                try {
+                    val refreshed = withContext(Dispatchers.IO) {
+                        val updated = WorkBuddyAuthClient.refreshSession(session)
+                        WorkBuddyAuthStore.upsertSession(context, updated)
+                        updated
+                    }
+                    Toast.makeText(
+                        context,
+                        "WorkBuddy Token 已刷新：${refreshed.nickname.ifBlank { refreshed.uid }}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    Toast.makeText(
+                        context,
+                        "刷新 WorkBuddy Token 失败：" +
+                            (failure.message?.takeIf { it.isNotBlank() } ?: "未知错误"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } finally {
+                    workBuddyBusySessionId = null
+                }
+            }
+        }
+    }
+    val deleteWorkBuddySession: (WorkBuddySession) -> Unit = { session ->
+        if (workBuddyBusySessionId == null) {
+            workBuddyBusySessionId = session.id
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        WorkBuddyAuthStore.deleteSession(context, session.id)
+                    }
+                    Toast.makeText(
+                        context,
+                        "已退出 WorkBuddy 账号「${session.nickname.ifBlank { session.uid }}」",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    Toast.makeText(
+                        context,
+                        "删除 WorkBuddy 账号失败：" +
+                            (failure.message?.takeIf { it.isNotBlank() } ?: "未知错误"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } finally {
+                    workBuddyBusySessionId = null
+                }
+            }
+        }
+    }
+
     ScaffoldPage(
         title = "原生网关",
         onBack = onBack,
@@ -305,6 +497,21 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                 onCopyBaseUrl = copyBaseUrl,
                 onAutoStartChange = saveAutoStart,
                 onSyncToChatModels = syncToChatModels,
+            )
+        }
+        item(key = "gateway_workbuddy") {
+            WorkBuddyAccountCard(
+                selectedSite = selectedWorkBuddySite,
+                onSelectSite = { selectedWorkBuddySite = it },
+                sessions = workBuddySessions,
+                authStarting = workBuddyAuthStarting,
+                busySessionId = workBuddyBusySessionId,
+                nowMs = nowMs,
+                errorMessage = workBuddyAuthError,
+                onLogin = startWorkBuddyLogin,
+                onSyncSession = syncWorkBuddyAccount,
+                onRefreshSession = refreshWorkBuddySession,
+                onDeleteSession = deleteWorkBuddySession,
             )
         }
         item(key = "gateway_config") {
@@ -407,6 +614,280 @@ internal fun LocalGatewayScreen(onBack: () -> Unit) {
                 nodeEditorGroupIndex = null
             },
         )
+    }
+
+    val pendingWorkBuddy = pendingWorkBuddyAuth
+    if (pendingWorkBuddy != null) {
+        WorkBuddyLoginPendingDialog(
+            pending = pendingWorkBuddy,
+            errorMessage = workBuddyAuthError,
+            onReopenBrowser = reopenWorkBuddyBrowser,
+            onCancel = cancelWorkBuddyLogin,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkBuddyAccountCard(
+    selectedSite: WorkBuddySite,
+    onSelectSite: (WorkBuddySite) -> Unit,
+    sessions: List<WorkBuddySession>,
+    authStarting: Boolean,
+    busySessionId: String?,
+    nowMs: Long,
+    errorMessage: String?,
+    onLogin: () -> Unit,
+    onSyncSession: (WorkBuddySession) -> Unit,
+    onRefreshSession: (WorkBuddySession) -> Unit,
+    onDeleteSession: (WorkBuddySession) -> Unit,
+) {
+    DshSurfaceCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        DshCardHeader(title = "WorkBuddy 账号直连（手机免电脑登录）")
+        Text(
+            text = "在手机浏览器完成 WorkBuddy 授权，登录后自动把可用模型接入原生网关并同步到对话模型列表。",
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = "登录站点",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MiuixTheme.colorScheme.onSurface,
+        )
+        Spacer(Modifier.height(6.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ChoiceChip(
+                text = "国内版 copilot.tencent.com",
+                selected = selectedSite == WorkBuddySite.CN,
+                onClick = { if (!authStarting) onSelectSite(WorkBuddySite.CN) },
+            )
+            ChoiceChip(
+                text = "国际版 workbuddy.ai",
+                selected = selectedSite == WorkBuddySite.AI,
+                onClick = { if (!authStarting) onSelectSite(WorkBuddySite.AI) },
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = "当前站点：${selectedSite.displayName} · ${selectedSite.endpoint}",
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(10.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DshTagBadge(
+                text = if (authStarting) "正在创建登录会话…" else "浏览器登录 WorkBuddy",
+                color = MiuixTheme.colorScheme.primary,
+                onClick = if (authStarting) null else onLogin,
+            )
+        }
+        if (errorMessage != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = errorMessage,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = DshPalette.red(),
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "已登录账号（${sessions.size}）",
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MiuixTheme.colorScheme.onSurface,
+        )
+        if (sessions.isEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "还没有登录 WorkBuddy 账号。点击上方「浏览器登录 WorkBuddy」即可用手机浏览器完成微信 / QQ / 企业微信 / 手机号登录。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+        } else {
+            sessions.forEach { session ->
+                Spacer(Modifier.height(10.dp))
+                WorkBuddySessionRow(
+                    session = session,
+                    nowMs = nowMs,
+                    busy = busySessionId != null,
+                    onSync = { onSyncSession(session) },
+                    onRefresh = { onRefreshSession(session) },
+                    onDelete = { onDeleteSession(session) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkBuddySessionRow(
+    session: WorkBuddySession,
+    nowMs: Long,
+    busy: Boolean,
+    onSync: () -> Unit,
+    onRefresh: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val site = WorkBuddySite.fromId(session.siteId)
+    val expired = session.expiresAtMs > 0L && session.expiresAtMs <= nowMs
+    val expiryLabel = formatWorkBuddyTokenExpiry(session.expiresAtMs, nowMs)
+    val expiryColor = when {
+        session.expiresAtMs <= 0L -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        expired -> DshPalette.red()
+        else -> DshPalette.green()
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+            .padding(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = site?.displayName ?: session.siteId,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = "${session.nickname.ifBlank { "未命名账号" }} · UID ${session.uid}",
+                    fontSize = 11.5.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            DshTagBadge(text = expiryLabel, color = expiryColor, selected = expired)
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            text = "可用模型 ${session.models.size} 个" +
+                (site?.endpoint?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()),
+            fontSize = 11.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DshTagBadge(
+                text = "同步模型到网关",
+                color = MiuixTheme.colorScheme.primary,
+                onClick = if (busy) null else onSync,
+            )
+            DshTagBadge(
+                text = "刷新 Token",
+                color = DshPalette.blue(),
+                onClick = if (busy) null else onRefresh,
+            )
+            DshTagBadge(
+                text = "退出删除",
+                color = DshPalette.red(),
+                onClick = if (busy) null else onDelete,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WorkBuddyLoginPendingDialog(
+    pending: WorkBuddyPendingAuth,
+    errorMessage: String?,
+    onReopenBrowser: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        DshSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(16.dp),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "等待浏览器授权",
+                    style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "已在系统浏览器打开登录页，请完成微信 / QQ / 企业微信 / 手机号登录并确认授权，" +
+                        "本页面会自动检测登录结果。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Text(
+                    text = "站点：${pending.site.displayName}（${pending.site.endpoint}）",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = DshPalette.red(),
+                    )
+                } else {
+                    Text(
+                        text = "等待授权中…请勿关闭浏览器",
+                        fontSize = 12.sp,
+                        color = DshPalette.blue(),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DshTagBadge(
+                        text = "重新打开浏览器",
+                        color = DshPalette.blue(),
+                        onClick = onReopenBrowser,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    DshTagBadge(
+                        text = "取消",
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        onClick = onCancel,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1374,6 +1855,150 @@ private fun GatewayNodeEditorDialog(
                 }
             }
         }
+    }
+}
+
+private data class WorkBuddyGatewaySyncResult(
+    val modelCount: Int,
+    val virtualModels: List<String>,
+)
+
+private fun openWorkBuddyAuthBrowser(context: Context, pending: WorkBuddyPendingAuth): Boolean =
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pending.authUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    }.isSuccess
+
+private fun workBuddySessionModels(session: WorkBuddySession): List<String> =
+    session.models
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .ifEmpty { WORKBUDDY_FALLBACK_MODELS }
+
+private fun workBuddyNodeId(scope: String, sessionId: String, modelId: String): String =
+    "workbuddy-$scope-${sessionId.replace(':', '_')}-${modelId.replace('/', '_')}"
+
+/**
+ * 把 WorkBuddy 会话的可用模型写入原生网关：
+ * - 每个模型一个同名虚拟模型分组，便于在对话模型里单独选择；
+ * - 同时维护 `magpie-auto` 聚合分组，按 failover 在同一账号的模型间自动切换；
+ * - 同账号重复登录或手动同步时按节点 id / 协议 + 会话 + 模型更新而不是重复添加。
+ */
+private fun upsertWorkBuddyGatewayNodes(
+    context: Context,
+    session: WorkBuddySession,
+    models: List<String>,
+): List<String> {
+    val site = WorkBuddySite.fromId(session.siteId) ?: WorkBuddySite.CN
+    val accountLabel = session.nickname.trim().ifBlank { session.uid }
+    val current = LocalGatewayRepository.currentConfig(context)
+    val groups = current.groups.toMutableList()
+
+    models.forEach { modelId ->
+        if (modelId == WORKBUDDY_AUTO_GROUP) return@forEach
+        upsertWorkBuddyNode(
+            groups = groups,
+            virtualModel = modelId,
+            node = GatewayUpstreamNode(
+                id = workBuddyNodeId("model", session.id, modelId),
+                name = "${site.displayName} · $accountLabel · $modelId",
+                baseUrl = site.endpoint,
+                apiKey = session.id,
+                modelId = modelId,
+                protocol = GATEWAY_PROTOCOL_WORKBUDDY,
+                enabled = true,
+                priority = 0,
+            ),
+        )
+    }
+    models.forEachIndexed { index, modelId ->
+        upsertWorkBuddyNode(
+            groups = groups,
+            virtualModel = WORKBUDDY_AUTO_GROUP,
+            node = GatewayUpstreamNode(
+                id = workBuddyNodeId("auto", session.id, modelId),
+                name = "${site.displayName} · $accountLabel · $modelId",
+                baseUrl = site.endpoint,
+                apiKey = session.id,
+                modelId = modelId,
+                protocol = GATEWAY_PROTOCOL_WORKBUDDY,
+                enabled = true,
+                priority = index,
+            ),
+        )
+    }
+
+    LocalGatewayRepository.saveConfig(context, current.copy(groups = groups))
+    return groups
+        .map { it.virtualModel.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
+}
+
+private fun upsertWorkBuddyNode(
+    groups: MutableList<GatewayRouteGroup>,
+    virtualModel: String,
+    node: GatewayUpstreamNode,
+) {
+    val groupIndex = groups.indexOfFirst { it.virtualModel == virtualModel }
+    if (groupIndex < 0) {
+        groups += GatewayRouteGroup(
+            virtualModel = virtualModel,
+            strategy = GATEWAY_STRATEGY_FAILOVER,
+            nodes = listOf(node),
+        )
+        return
+    }
+    val group = groups[groupIndex]
+    val existingIndex = group.nodes.indexOfFirst { existing ->
+        existing.id == node.id ||
+            (existing.protocol == GATEWAY_PROTOCOL_WORKBUDDY &&
+                existing.apiKey == node.apiKey &&
+                existing.modelId == node.modelId)
+    }
+    val updatedNodes = if (existingIndex >= 0) {
+        group.nodes.mapIndexed { index, existing ->
+            if (index == existingIndex) node.copy(enabled = existing.enabled) else existing
+        }
+    } else {
+        group.nodes + node
+    }
+    groups[groupIndex] = group.copy(nodes = updatedNodes)
+}
+
+private suspend fun syncWorkBuddySessionToGateway(
+    context: Context,
+    session: WorkBuddySession,
+): WorkBuddyGatewaySyncResult = withContext(Dispatchers.IO) {
+    val models = workBuddySessionModels(session)
+    val virtualModels = upsertWorkBuddyGatewayNodes(context, session, models)
+    val status = LocalGatewayRepository.statusFlow.value
+    val config = LocalGatewayRepository.currentConfig(context)
+    val baseUrl = if (status.running) {
+        status.baseUrl
+    } else {
+        "http://127.0.0.1:${config.preferredPort}/v1"
+    }
+    ProviderRepository.syncLocalGatewayProvider(baseUrl, virtualModels)
+    WorkBuddyGatewaySyncResult(
+        modelCount = models.size,
+        virtualModels = virtualModels,
+    )
+}
+
+private fun formatWorkBuddyTokenExpiry(expiresAtMs: Long, nowMs: Long): String {
+    if (expiresAtMs <= 0L) return "Token 有效期未知"
+    if (expiresAtMs <= nowMs) return "Token 已过期"
+    val remainingMinutes = (expiresAtMs - nowMs) / 60_000L
+    return when {
+        remainingMinutes >= 24 * 60 -> "Token 剩余 ${remainingMinutes / (24 * 60)} 天"
+        remainingMinutes >= 60 -> "Token 剩余 ${remainingMinutes / 60} 小时"
+        remainingMinutes >= 1 -> "Token 剩余 $remainingMinutes 分钟"
+        else -> "Token 即将过期"
     }
 }
 
