@@ -7,9 +7,15 @@ import android.os.Looper
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import io.github.mangi.eta.agent.browser.BrowserSessionRegistry
+import io.github.mangi.eta.agent.gateway.LocalGatewayHost
+import io.github.mangi.eta.agent.gateway.LocalGatewayRepository
 import io.github.mangi.eta.config.Prefs
+import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.AppStrings
+import io.github.mangi.eta.core.safeLogType
+import io.github.mangi.eta.data.repository.ProviderRepository
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlinx.coroutines.launch
 
 /**
  * 模块 UI 进程的 Application。
@@ -35,7 +41,31 @@ class EtaApp : Application(), XposedServiceHelper.OnServiceListener {
             return
         }
         container = AppContainer(this).also(AppContainer::initialize)
+        startLocalGateway()
         XposedServiceHelper.registerListener(this)
+    }
+
+    /**
+     * 「启动软件就启动网关」：先拉起本地原生网关，再把实际端口与虚拟模型同步回内置 Provider。
+     *
+     * 绑定端口与读写 SharedPreferences 都是阻塞操作，放到应用级后台作用域执行，不拖慢冷启动；
+     * [LocalGatewayHost.ensureStarted] 内部已把绑定失败收敛成运行态错误，这里只兜住后续同步异常。
+     */
+    private fun startLocalGateway() {
+        val scope = container?.applicationScope ?: return
+        scope.launch {
+            LocalGatewayHost.ensureStarted(this@EtaApp)
+            val status = LocalGatewayRepository.statusFlow.value
+            if (!status.running) return@launch
+            runCatching {
+                ProviderRepository.syncLocalGatewayProvider(
+                    baseUrl = status.baseUrl,
+                    virtualModels = LocalGatewayRepository.currentConfig().groups.map { it.virtualModel },
+                )
+            }.onFailure { failure ->
+                AndroidAgentLogger.warn("Local gateway provider sync failed: type=${failure.safeLogType()}")
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {

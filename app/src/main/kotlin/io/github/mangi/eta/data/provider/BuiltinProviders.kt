@@ -6,6 +6,8 @@ import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.data.model.AnthropicProviderSetting
 import io.github.mangi.eta.data.model.ApiProtocol
 import io.github.mangi.eta.data.model.GeminiProviderSetting
+import io.github.mangi.eta.data.model.Model
+import io.github.mangi.eta.data.model.ModelSource
 import io.github.mangi.eta.data.model.OpenAiCompatibleProviderSetting
 import io.github.mangi.eta.data.model.OpenAiEndpointMode
 import io.github.mangi.eta.data.model.ProviderSetting
@@ -32,6 +34,15 @@ internal object BuiltinProviders {
     const val STEPFUN_ID = "builtin-stepfun"
     const val OPENROUTER_ID = "builtin-openrouter"
     const val SILICONFLOW_ID = "builtin-siliconflow"
+
+    /** 本机原生网关的内置预设 ID；端口与虚拟模型由 ProviderRepository.syncLocalGatewayProvider 回写。 */
+    const val LOCAL_GATEWAY_ID = "builtin-local-gateway"
+    const val LOCAL_GATEWAY_BASE_URL = "http://127.0.0.1:3425/v1"
+    const val LOCAL_GATEWAY_API_KEY = "eta-local-gateway"
+    const val LOCAL_GATEWAY_DEFAULT_MODEL = "magpie-auto"
+
+    /** 标记由网关同步写入的模型，便于下次同步精确清理已下线的虚拟模型。 */
+    const val LOCAL_GATEWAY_OWNER = "eta-local-gateway"
 
     val PROVIDERS: List<ProviderSetting> = listOf(
         OpenAiCompatibleProviderSetting(
@@ -172,6 +183,29 @@ internal object BuiltinProviders {
             sortOrder = 14,
             systemPrompt = DEFAULT_SYSTEM_PROMPT,
         ),
+        // 本地网关只实现 /v1/chat/completions，endpointMode 必须固定为 chat_completions；
+        // sourceType 保持 custom，避免被官方模型目录或协议地址映射改写成云端地址。
+        OpenAiCompatibleProviderSetting(
+            id = LOCAL_GATEWAY_ID,
+            name = "Eta 原生网关 (本地)",
+            baseUrl = LOCAL_GATEWAY_BASE_URL,
+            sourceType = ProviderSourceTypes.CUSTOM,
+            apiKey = LOCAL_GATEWAY_API_KEY,
+            isBuiltIn = true,
+            sortOrder = 15,
+            systemPrompt = DEFAULT_SYSTEM_PROMPT,
+            endpointMode = OpenAiEndpointMode.CHAT_COMPLETIONS,
+            models = listOf(
+                Model(
+                    id = "builtin-local-gateway-magpie-auto",
+                    modelId = LOCAL_GATEWAY_DEFAULT_MODEL,
+                    displayName = LOCAL_GATEWAY_DEFAULT_MODEL,
+                    ownedBy = LOCAL_GATEWAY_OWNER,
+                    isBuiltIn = true,
+                    source = ModelSource.MANUAL,
+                ),
+            ),
+        ),
     )
 
     private val PROTOCOL_BASE_URLS: Map<String, Map<ApiProtocol, String>> = mapOf(
@@ -238,6 +272,8 @@ internal object BuiltinProviders {
         currentBaseUrl: String,
         targetProtocol: ApiProtocol,
     ): String {
+        // 本机网关的地址由运行端口决定：切换协议只改变请求体格式，绝不能改写成官方云端默认地址。
+        if (providerId == LOCAL_GATEWAY_ID || isLoopbackBaseUrl(currentBaseUrl)) return currentBaseUrl
         val trimmed = currentBaseUrl.trim().trimEnd('/')
         val urls = providerId?.let(PROTOCOL_BASE_URLS::get) ?: if (targetProtocol.isGemini) {
             PROTOCOL_BASE_URLS.getValue(GEMINI_ID)
@@ -247,6 +283,12 @@ internal object BuiltinProviders {
         val target = urls[targetProtocol] ?: return currentBaseUrl
         val matchesKnownDefault = urls.values.any { it.trimEnd('/').equals(trimmed, ignoreCase = true) }
         return if (matchesKnownDefault) target else currentBaseUrl
+    }
+
+    /** 只把回环地址视作本机服务：这类地址与厂商官方域名无关，切换协议时必须原样保留。 */
+    private fun isLoopbackBaseUrl(baseUrl: String): Boolean {
+        val host = baseUrl.trim().toHttpUrlOrNull()?.host ?: return false
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0"
     }
 
     /**
