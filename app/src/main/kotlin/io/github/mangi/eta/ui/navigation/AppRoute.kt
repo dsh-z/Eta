@@ -157,6 +157,9 @@ sealed interface AppRoute : NavKey {
 
     @Serializable
     data object SecretVault : AppRoute
+
+    @Serializable
+    data object LocalGateway : AppRoute
 }
 
 @Serializable

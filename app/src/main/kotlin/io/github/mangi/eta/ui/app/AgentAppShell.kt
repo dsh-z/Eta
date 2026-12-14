@@ -130,6 +130,7 @@ internal fun AgentAppShell(
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
     onOpenSubagentDashboard: () -> Unit = {},
+    onOpenLocalGateway: () -> Unit = {},
     onSelectConversation: (String) -> Unit,
     onSelectConversationAtMessage: (String, String) -> Unit = { _, _ -> },
     currentConversationId: String? = conversationPaneState?.selectedConversationId,
@@ -197,6 +198,7 @@ internal fun AgentAppShell(
                         onOpenDeepResearch = onOpenDeepResearch,
                         onOpenWorkflows = onOpenWorkflows,
                         onOpenSubagentDashboard = onOpenSubagentDashboard,
+                        onOpenLocalGateway = onOpenLocalGateway,
                         onOpenContextInspector = if (contextInspectorPanel != null) onOpenContextInspector else null,
                         homeTitle = homeTitle,
                         homeCharacter = homeCharacter,
@@ -316,6 +318,7 @@ private fun AgentTopBar(
     onOpenDeepResearch: () -> Unit,
     onOpenWorkflows: () -> Unit,
     onOpenSubagentDashboard: () -> Unit = {},
+    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     homeTitle: String?,
     homeCharacter: RoleplayChatUi?,
@@ -339,6 +342,7 @@ private fun AgentTopBar(
             onOpenDeepResearch = onOpenDeepResearch,
             onOpenWorkflows = onOpenWorkflows,
             onOpenSubagentDashboard = onOpenSubagentDashboard,
+            onOpenLocalGateway = onOpenLocalGateway,
             onOpenContextInspector = onOpenContextInspector,
             onEditCurrentProject = onEditCurrentProject,
             onOpenShareExport = onOpenShareExport,
@@ -377,6 +381,7 @@ private fun HomeTopBar(
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
     onOpenSubagentDashboard: () -> Unit = {},
+    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -452,6 +457,7 @@ private fun HomeTopBar(
                 onOpenDeepResearch = onOpenDeepResearch,
                 onOpenWorkflows = onOpenWorkflows,
                 onOpenSubagentDashboard = onOpenSubagentDashboard,
+                onOpenLocalGateway = onOpenLocalGateway,
                 onOpenContextInspector = onOpenContextInspector,
                 onEditCurrentProject = onEditCurrentProject,
                 onOpenShareExport = onOpenShareExport,
@@ -471,6 +477,7 @@ private fun TopBarOverflowMenu(
     onOpenDeepResearch: () -> Unit = {},
     onOpenWorkflows: () -> Unit = {},
     onOpenSubagentDashboard: () -> Unit = {},
+    onOpenLocalGateway: () -> Unit = {},
     onOpenContextInspector: (() -> Unit)? = null,
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
@@ -565,6 +572,14 @@ private fun TopBarOverflowMenu(
                     onClick = {
                         showMenu = false
                         onOpenSubagentDashboard()
+                    },
+                )
+                GlassPopupItem(
+                    text = "原生网关",
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.GlobalVpn),
+                    onClick = {
+                        showMenu = false
+                        onOpenLocalGateway()
                     },
                 )
                 if (onOpenContextInspector != null) {
@@ -686,5 +701,6 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.Workflows -> "可视化工作流"
     is AppRoute.AssistantMarketplace -> "助手市场"
     is AppRoute.SecretVault -> "密钥保险箱"
+    is AppRoute.LocalGateway -> "原生网关"
     null -> stringResource(R.string.app_name)
 }

@@ -505,6 +505,11 @@ private fun SettingsPageContent(
                     summary = "管理本地 AES-GCM 加密秘钥（仅工作流 HTTP/SHELL 使用）",
                     onClick = { onNavigate(AppRoute.SecretVault) },
                 )
+                ArrowPreference(
+                    title = "原生网关",
+                    summary = "内置本地 OpenAI/Anthropic 网关（127.0.0.1:3425）",
+                    onClick = { onNavigate(AppRoute.LocalGateway) },
+                )
             }
         }
 

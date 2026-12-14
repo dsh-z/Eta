@@ -71,6 +71,7 @@ class AppRouteSerializationTest {
             AppRoute.Workflows,
             AppRoute.AssistantMarketplace,
             AppRoute.SecretVault,
+            AppRoute.LocalGateway,
             AppRoute.ScheduledTaskEditor(initialName = "每日巡检", initialPrompt = "workflow:wf-1"),
         )
         val json = Json { ignoreUnknownKeys = true }
