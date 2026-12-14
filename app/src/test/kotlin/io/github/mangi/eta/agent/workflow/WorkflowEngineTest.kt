@@ -1,18 +1,44 @@
 package io.github.mangi.eta.agent.workflow
 
+import android.content.Context
+import io.github.mangi.eta.agent.scheduler.parseWorkflowTrigger
+import io.github.mangi.eta.data.repository.SecretVaultRepository
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class WorkflowEngineTest {
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = RuntimeEnvironment.getApplication()
+        secretPrefs().edit().clear().commit()
+    }
+
+    @After
+    fun tearDown() {
+        secretPrefs().edit().clear().commit()
+    }
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -475,16 +501,357 @@ class WorkflowEngineTest {
         assertEquals(emptyList<WorkflowDefinition>(), WorkflowRepository.decode("[]"))
     }
 
+    // ---------- 单步失败重试 / 失败继续 ----------
+
+    @Test
+    fun stepRetriesUntilSuccessWithinConfiguredLimit() = runBlocking {
+        var attempts = 0
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            attempts += 1
+            if (attempts < 3) {
+                WorkflowStepOutcome(success = false, output = "第 $attempts 次失败")
+            } else {
+                WorkflowStepOutcome(success = true, output = "第 3 次成功")
+            }
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("flaky", WorkflowStepType.SHELL, "echo hi", maxRetries = 2),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertEquals(3, attempts)
+        assertTrue(result.success)
+        assertEquals("第 3 次成功", result.finalOutput)
+        assertNull(result.errorMessage)
+        assertEquals(listOf(true), result.stepResults.map { it.success })
+    }
+
+    @Test
+    fun retriesAreCappedAtThreeRegardlessOfConfiguredValue() = runBlocking {
+        var attempts = 0
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            attempts += 1
+            WorkflowStepOutcome(success = false, output = "始终失败")
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("never", WorkflowStepType.MODEL_PROMPT, "hi", maxRetries = 99),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        // 首次 + 最多 3 次重试 = 4 次尝试，超出上限的配置被夹紧。
+        assertEquals(WORKFLOW_MAX_RETRIES + 1, attempts)
+        assertFalse(result.success)
+        assertTrue(result.errorMessage.orEmpty().contains("始终失败"))
+    }
+
+    @Test
+    fun failureWithoutContinueOnFailureStopsFollowingSteps() = runBlocking {
+        val dispatched = mutableListOf<String>()
+        val dispatcher = WorkflowStepDispatcher { _, _, step, _, _ ->
+            dispatched += step.id
+            WorkflowStepOutcome(success = false, output = "断开")
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("boom", WorkflowStepType.HTTP, "GET https://example.test", maxRetries = 1),
+                step("after", WorkflowStepType.NOTIFY, "通知"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertEquals(listOf("boom", "boom"), dispatched)
+        assertFalse(result.success)
+        assertEquals(1, result.stepResults.size)
+        assertTrue(result.errorMessage.orEmpty().startsWith("第 1 步"))
+    }
+
+    @Test
+    fun continueOnFailureRecordsReasonAndKeepsRunningFollowingSteps() = runBlocking {
+        var secondRendered = ""
+        val dispatched = mutableListOf<String>()
+        val dispatcher = WorkflowStepDispatcher { _, _, step, rendered, _ ->
+            dispatched += step.id
+            when (step.id) {
+                "boom" -> WorkflowStepOutcome(success = false, output = "模拟失败原因")
+                else -> {
+                    secondRendered = rendered
+                    WorkflowStepOutcome(success = true, output = rendered)
+                }
+            }
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step(
+                    id = "boom",
+                    type = WorkflowStepType.SHELL,
+                    template = "false",
+                    maxRetries = 1,
+                    continueOnFailure = true,
+                ),
+                step("after", WorkflowStepType.MODEL_PROMPT, "上一步：{{prev}} / 第一步：{{step1}}"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        // 失败步骤重试 1 次后跳过，后续步骤照常执行。
+        assertEquals(listOf("boom", "boom", "after"), dispatched)
+        assertEquals(2, result.stepResults.size)
+        assertFalse(result.stepResults[0].success)
+        assertTrue(result.stepResults[1].success)
+        // 失败输出同样进入 stepOutputs，{{prev}} / {{stepN}} 的 1 起索引与 stepResults 保持对齐。
+        assertEquals("上一步：模拟失败原因 / 第一步：模拟失败原因", secondRendered)
+        assertFalse(result.success)
+        assertNotNull(result.errorMessage)
+        assertTrue(result.errorMessage.orEmpty().contains("第 1 步"))
+        assertTrue(result.errorMessage.orEmpty().contains("模拟失败原因"))
+    }
+
+    @Test
+    fun continueOnFailureStillReportsSuccessWhenNoStepFails() = runBlocking {
+        val dispatcher = WorkflowStepDispatcher { _, _, _, rendered, _ ->
+            WorkflowStepOutcome(success = true, output = rendered)
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("first", WorkflowStepType.MODEL_PROMPT, "第一步", continueOnFailure = true),
+                step("second", WorkflowStepType.NOTIFY, "{{prev}}"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertTrue(result.success)
+        assertNull(result.errorMessage)
+    }
+
+    @Test
+    fun retryWaitCanBeCancelled() = runBlocking {
+        var attempts = 0
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            attempts += 1
+            WorkflowStepOutcome(success = false, output = "失败")
+        }
+
+        // 3 次重试至少需要 1.5 秒；100ms 超时必须能打断挂起的重试等待并让整条运行被取消。
+        val result = withTimeoutOrNull(100) {
+            WorkflowRunner.runWithDispatcher(
+                context = context,
+                workflow = workflowOf(
+                    step("always-fails", WorkflowStepType.MODEL_PROMPT, "hi", maxRetries = 3),
+                ),
+                dispatcher = dispatcher,
+            )
+        }
+
+        assertNull(result)
+        assertTrue("取消后不应继续尝试，实际 $attempts 次", attempts < WORKFLOW_MAX_RETRIES + 1)
+    }
+
+    @Test
+    fun legacyStepJsonWithoutRetryFieldsStillDecodes() {
+        val raw = """
+            {
+              "id": "wf-legacy",
+              "name": "旧数据",
+              "steps": [
+                { "id": "s1", "type": "SHELL", "title": "旧步骤", "template": "ls" }
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = json.decodeFromString<WorkflowDefinition>(raw)
+        val step = decoded.steps.single()
+
+        assertEquals(0, step.maxRetries)
+        assertFalse(step.continueOnFailure)
+        assertEquals(60, step.timeoutSeconds)
+    }
+
+    @Test
+    fun retryFieldsSurviveJsonRoundTrip() {
+        val original = WorkflowDefinition(
+            id = "wf-retry-round-trip",
+            name = "重试配置往返",
+            steps = listOf(
+                step(
+                    id = "s1",
+                    type = WorkflowStepType.HTTP,
+                    template = "GET https://example.test",
+                    maxRetries = 2,
+                    continueOnFailure = true,
+                ),
+            ),
+            updatedAt = 1_700_000_000_000L,
+        )
+
+        val decoded = json.decodeFromString<WorkflowDefinition>(json.encodeToString(original))
+
+        assertEquals(original, decoded)
+        assertEquals(2, decoded.steps.single().maxRetries)
+        assertTrue(decoded.steps.single().continueOnFailure)
+    }
+
+    // ---------- 密钥注入与全链脱敏 ----------
+
+    @Test
+    fun secretIsInjectedForHttpAndShellAndRedactedAcrossWholeChain() = runBlocking {
+        SecretVaultRepository.putSecret(context, SECRET_ALIAS, SECRET_VALUE)
+        val dispatched = mutableListOf<String>()
+        val dispatcher = WorkflowStepDispatcher { _, _, step, rendered, _ ->
+            dispatched += "${step.id}:$rendered"
+            when (step.id) {
+                "http" -> WorkflowStepOutcome(success = true, output = "token=$SECRET_VALUE")
+                else -> WorkflowStepOutcome(success = true, output = rendered)
+            }
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("http", WorkflowStepType.HTTP, "GET https://example.test/?t={{secret:$SECRET_ALIAS}}"),
+                step("shell", WorkflowStepType.SHELL, "echo {{ secret:$SECRET_ALIAS }}"),
+                step("model", WorkflowStepType.MODEL_PROMPT, "上一步：{{prev}}"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertTrue(result.success)
+        // 只有 HTTP / SHELL 解密；明文按数据插入，不被二次扫描。
+        assertEquals("http:GET https://example.test/?t=$SECRET_VALUE", dispatched[0])
+        assertEquals("shell:echo $SECRET_VALUE", dispatched[1])
+        assertEquals("model:上一步：echo ***", dispatched[2])
+        // 全链脱敏：步骤输出、最终输出、错误信息里都不得残留明文。
+        assertEquals(
+            listOf("token=***", "echo ***", "上一步：echo ***"),
+            result.stepResults.map { it.output },
+        )
+        assertEquals("上一步：echo ***", result.finalOutput)
+        assertFalse(result.toString().contains(SECRET_VALUE))
+    }
+
+    @Test
+    fun missingSecretAliasFailsStepWithoutRetrying() = runBlocking {
+        var dispatchCount = 0
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            dispatchCount += 1
+            WorkflowStepOutcome(success = true, output = "不应执行")
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step(
+                    id = "http",
+                    type = WorkflowStepType.HTTP,
+                    template = "GET https://example.test/?t={{secret:absent_alias}}",
+                    maxRetries = 3,
+                ),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        // 密钥缺失是配置问题：重试不会自愈，因此不应触发重试。
+        assertEquals(0, dispatchCount)
+        assertFalse(result.success)
+        assertTrue(result.stepResults.single().output.contains("缺少秘钥别名"))
+    }
+
+    // ---------- 定时任务触发码 workflow:<id>?input=... ----------
+
+    @Test
+    fun workflowTriggerKeepsBackwardCompatibleIdOnlyFormat() {
+        val spec = parseWorkflowTrigger("workflow:wf-daily-brief")
+
+        assertNotNull(spec)
+        assertEquals("wf-daily-brief", spec?.workflowId)
+        assertEquals("", spec?.input)
+    }
+
+    @Test
+    fun workflowTriggerDecodesUrlEncodedInput() {
+        val spec = parseWorkflowTrigger("workflow:wf-http?input=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1%26c%3D2")
+
+        assertEquals("wf-http", spec?.workflowId)
+        assertEquals("https://example.com/a?b=1&c=2", spec?.input)
+    }
+
+    @Test
+    fun workflowTriggerDecodesChineseAndPlusAsSpace() {
+        val spec = parseWorkflowTrigger("workflow:wf-cn?input=%E6%9C%AC%E6%9C%BA+%E7%A3%81%E7%9B%98")
+
+        assertEquals("本机 磁盘", spec?.input)
+    }
+
+    @Test
+    fun workflowTriggerIgnoresOtherQueryParametersAndExtraWhitespace() {
+        val spec = parseWorkflowTrigger("  workflow:wf-mixed?foo=1&input=abc&bar=2  ")
+
+        assertEquals("wf-mixed", spec?.workflowId)
+        assertEquals("abc", spec?.input)
+    }
+
+    @Test
+    fun workflowTriggerToleratesMissingInputValueAndInvalidEscapes() {
+        assertEquals("", parseWorkflowTrigger("workflow:wf-x?input=")?.input)
+        assertEquals("", parseWorkflowTrigger("workflow:wf-x?other=1")?.input)
+        // 非法百分号转义不应让整个任务失败：保留原文。
+        assertEquals("100%", parseWorkflowTrigger("workflow:wf-x?input=100%")?.input)
+    }
+
+    @Test
+    fun workflowTriggerIsNullForOrdinaryPrompts() {
+        assertNull(parseWorkflowTrigger("帮我看看今天的新闻"))
+        assertNull(parseWorkflowTrigger("workflows:wf-x"))
+        assertNull(parseWorkflowTrigger(""))
+    }
+
+    @Test
+    fun workflowTriggerAcceptsEmptyIdForCallerFacingErrorMessage() {
+        val spec = parseWorkflowTrigger("workflow:?input=abc")
+
+        assertNotNull(spec)
+        assertEquals("", spec?.workflowId)
+        assertEquals("abc", spec?.input)
+    }
+
     private fun step(
         id: String,
         type: WorkflowStepType,
         template: String,
         timeoutSeconds: Int = 60,
+        maxRetries: Int = 0,
+        continueOnFailure: Boolean = false,
     ): WorkflowStep = WorkflowStep(
         id = id,
         type = type,
         title = id,
         template = template,
         timeoutSeconds = timeoutSeconds,
+        maxRetries = maxRetries,
+        continueOnFailure = continueOnFailure,
     )
+
+    private fun workflowOf(vararg steps: WorkflowStep): WorkflowDefinition =
+        WorkflowDefinition(id = "wf-engine-test", name = "引擎测试", steps = steps.toList())
+
+    private fun secretPrefs() =
+        context.getSharedPreferences(SecretVaultRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+    private companion object {
+        const val SECRET_ALIAS = "engine_api_token"
+        const val SECRET_VALUE = "sk-engine-123456"
+    }
 }

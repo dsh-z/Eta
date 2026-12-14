@@ -43,7 +43,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - 仅 HTTP / SHELL 步骤解析 `{{secret:alias}}`，缺失别名会让该步直接失败；
  * - 本次运行解析出的明文会在单步输出、异常、最终结果与错误信息中统一替换为 `***`；
  * - 每步开始/结束都会回调 [run] 的 `onStepProgress`（`result == null` 表示开始），UI 据此实时渲染；
- * - 任一步失败立即中断，返回 `success = false` 与已完成的步骤结果；
+ * - 单步失败按 `step.maxRetries`（上限 [WORKFLOW_MAX_RETRIES]）自动重试，间隔 [WORKFLOW_RETRY_DELAY_MS]，
+ *   等待期间可被协程取消立即打断；
+ * - 重试耗尽后：`continueOnFailure = true` 记录失败原因并继续后续步骤，整条结果仍为 `success = false`；
+ *   否则立即中断，返回 `success = false` 与已完成的步骤结果；
  * - 所有阻塞 IO（Shell / OkHttp）都在 [Dispatchers.IO] 上执行，回调仍回到调用方上下文。
  */
 internal object WorkflowRunner {
@@ -143,6 +146,9 @@ internal object WorkflowRunner {
         // 本次运行实际解析出的明文秘钥：只用于脱敏，绝不写回模板、结果或 UI。
         val resolvedSecrets = mutableListOf<String>()
 
+        // 所有「继续执行」模式下被跳过的失败步骤：最终结果必须体现失败，而不是伪装成全成功。
+        val failedStepMessages = mutableListOf<String>()
+
         workflow.steps.forEachIndexed { index, step ->
             onStepProgress(index, null)
             val previous = stepOutputs.lastOrNull().orEmpty()
@@ -162,43 +168,32 @@ internal object WorkflowRunner {
                 unreadableAliases = unreadableAliases,
             )
             val startedAt = SystemClock.elapsedRealtime()
-            val outcome = try {
-                if (missingAliases.isNotEmpty() || unreadableAliases.isNotEmpty()) {
-                    WorkflowStepOutcome(
-                        success = false,
-                        // 索引存在但密文不可解与「从未保存」是两类问题：前者必须先在保险箱里
-                        // 删除旧条目再重新保存，否则编辑时留空仍会读到同一段坏密文。
-                        output = secretFailureMessage(missingAliases, unreadableAliases),
-                    )
-                } else {
-                    resolvedSecrets += stepSecrets
-                    if (stepSecrets.isNotEmpty()) {
-                        // 之前步骤的输出可能回显了本次才解析到的值：进入下一步前再统一脱敏一次。
-                        for (outputIndex in stepOutputs.indices) {
-                            stepOutputs[outputIndex] = SecretVaultRepository.redactValues(
-                                text = stepOutputs[outputIndex],
-                                secretValues = resolvedSecrets,
-                            )
-                        }
-                    }
-                    dispatcher.dispatch(
-                        context = appContext,
-                        workflow = workflow,
-                        step = step,
-                        rendered = rendered,
-                        allowShell = allowShell,
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                // 异常文本统一清洗：只保留可读原因，去掉裸类名与栈帧，避免把技术细节甩给用户。
+            val outcome = if (missingAliases.isNotEmpty() || unreadableAliases.isNotEmpty()) {
+                // 密钥缺失/不可解属于配置问题：重试不会自愈，直接按最终失败处理。
                 WorkflowStepOutcome(
                     success = false,
-                    output = "步骤执行异常：" + friendlyWorkflowErrorMessage(
-                        failure = failure,
-                        fallback = "未知错误，请检查该步骤的配置后重试",
-                    ),
+                    // 索引存在但密文不可解与「从未保存」是两类问题：前者必须先在保险箱里
+                    // 删除旧条目再重新保存，否则编辑时留空仍会读到同一段坏密文。
+                    output = secretFailureMessage(missingAliases, unreadableAliases),
+                )
+            } else {
+                resolvedSecrets += stepSecrets
+                if (stepSecrets.isNotEmpty()) {
+                    // 之前步骤的输出可能回显了本次才解析到的值：进入下一步前再统一脱敏一次。
+                    for (outputIndex in stepOutputs.indices) {
+                        stepOutputs[outputIndex] = SecretVaultRepository.redactValues(
+                            text = stepOutputs[outputIndex],
+                            secretValues = resolvedSecrets,
+                        )
+                    }
+                }
+                dispatchWithRetry(
+                    context = appContext,
+                    workflow = workflow,
+                    step = step,
+                    rendered = rendered,
+                    allowShell = allowShell,
+                    dispatcher = dispatcher,
                 )
             }
             val safeOutput = SecretVaultRepository.redactValues(
@@ -218,29 +213,84 @@ internal object WorkflowRunner {
             onStepProgress(index, stepResult)
 
             if (!outcome.success) {
-                return@withContext redactResult(
-                    result = WorkflowRunResult(
-                        workflowId = workflow.id,
-                        success = false,
-                        stepResults = stepResults.toList(),
-                        finalOutput = stepOutputs.lastOrNull().orEmpty(),
-                        errorMessage = "第 ${index + 1} 步「${stepResult.title}」失败：${safeOutput.take(300)}",
-                    ),
-                    secretValues = resolvedSecrets,
-                )
+                val failureMessage = "第 ${index + 1} 步「${stepResult.title}」失败：${safeOutput.take(300)}"
+                if (!step.continueOnFailure) {
+                    return@withContext redactResult(
+                        result = WorkflowRunResult(
+                            workflowId = workflow.id,
+                            success = false,
+                            stepResults = stepResults.toList(),
+                            finalOutput = stepOutputs.lastOrNull().orEmpty(),
+                            errorMessage = failureMessage,
+                        ),
+                        secretValues = resolvedSecrets,
+                    )
+                }
+                // 继续执行模式：记录原因，但把失败输出同样写入 stepOutputs，
+                // 保证 {{stepN}} 的 1 起索引与 stepResults 始终一一对应。
+                failedStepMessages += failureMessage
             }
             stepOutputs += safeOutput
         }
 
+        val continuedFailureMessage = failedStepMessages
+            .takeIf { it.isNotEmpty() }
+            ?.let { messages ->
+                "已按「失败后继续」跳过 ${messages.size} 个失败步骤：" + messages.joinToString("；")
+            }
         redactResult(
             result = WorkflowRunResult(
                 workflowId = workflow.id,
-                success = true,
+                success = continuedFailureMessage == null,
                 stepResults = stepResults.toList(),
                 finalOutput = stepOutputs.lastOrNull().orEmpty(),
+                errorMessage = continuedFailureMessage,
             ),
             secretValues = resolvedSecrets,
         )
+    }
+
+    /**
+     * 执行单步并按 [WorkflowStep.maxRetries] 重试，上限 [WORKFLOW_MAX_RETRIES]。
+     *
+     * 失败后先 [delay] 再重试：该等待是挂起式的，协程取消会立刻抛出 [CancellationException]，
+     * 不会在后台继续空转。最后一次尝试的结果原样返回，由调用方决定中断还是继续。
+     */
+    private suspend fun dispatchWithRetry(
+        context: Context,
+        workflow: WorkflowDefinition,
+        step: WorkflowStep,
+        rendered: String,
+        allowShell: Boolean,
+        dispatcher: WorkflowStepDispatcher,
+    ): WorkflowStepOutcome {
+        val maxRetries = step.effectiveMaxRetries()
+        var attempt = 0
+        while (true) {
+            val outcome = try {
+                dispatcher.dispatch(
+                    context = context,
+                    workflow = workflow,
+                    step = step,
+                    rendered = rendered,
+                    allowShell = allowShell,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                // 异常文本统一清洗：只保留可读原因，去掉裸类名与栈帧，避免把技术细节甩给用户。
+                WorkflowStepOutcome(
+                    success = false,
+                    output = "步骤执行异常：" + friendlyWorkflowErrorMessage(
+                        failure = failure,
+                        fallback = "未知错误，请检查该步骤的配置后重试",
+                    ),
+                )
+            }
+            if (outcome.success || attempt >= maxRetries) return outcome
+            attempt += 1
+            delay(WORKFLOW_RETRY_DELAY_MS)
+        }
     }
 
     /**

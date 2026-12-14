@@ -35,7 +35,26 @@ data class WorkflowStep(
     val title: String,
     val template: String,
     val timeoutSeconds: Int = 60,
+    /**
+     * 该步失败后额外重试的次数（0 表示不重试）。
+     *
+     * 运行时会再夹到 `0..WORKFLOW_MAX_RETRIES`：字段带默认值且允许未知字段，
+     * 旧版本 JSON 缺这两个字段时仍可直接反序列化。
+     */
+    val maxRetries: Int = 0,
+    /** 该步最终失败（含重试耗尽）后是否继续执行后续步骤；false 时立即中断整条工作流。 */
+    val continueOnFailure: Boolean = false,
 )
+
+/** 单步自动重试的硬上限：即使配置更大也只重试 3 次，避免坏步骤无限拖长运行时间。 */
+internal const val WORKFLOW_MAX_RETRIES = 3
+
+/** 两次尝试之间的固定等待（毫秒）；由挂起式 delay 实现，协程取消会立即中断等待。 */
+internal const val WORKFLOW_RETRY_DELAY_MS = 500L
+
+/** 归一化 [WorkflowStep.maxRetries]：负数按不重试处理，超过上限一律夹到 [WORKFLOW_MAX_RETRIES]。 */
+internal fun WorkflowStep.effectiveMaxRetries(): Int =
+    maxRetries.coerceIn(0, WORKFLOW_MAX_RETRIES)
 
 @Serializable
 data class WorkflowDefinition(
@@ -56,7 +75,13 @@ data class WorkflowStepRunResult(
     val elapsedMs: Long,
 )
 
-/** 整条工作流执行结果；任一步失败即中断并带上 [errorMessage]。 */
+/**
+ * 整条工作流执行结果。
+ *
+ * - 默认（`continueOnFailure = false`）任一步失败即中断，[success] 为 false 并带上 [errorMessage]；
+ * - 失败步骤开启 `continueOnFailure` 时继续执行后续步骤，但 [success] 仍为 false，
+ *   [errorMessage] 汇总所有被跳过的失败步骤，避免「有步骤失败却显示全部成功」。
+ */
 data class WorkflowRunResult(
     val workflowId: String,
     val success: Boolean,

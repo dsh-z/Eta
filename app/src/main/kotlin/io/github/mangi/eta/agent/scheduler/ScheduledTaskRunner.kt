@@ -27,11 +27,13 @@ import io.github.mangi.eta.data.model.ScheduledTaskTriggerSource
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import io.github.mangi.eta.data.repository.ScheduledTaskRepository
 import io.github.mangi.eta.ui.MainActivity
+import java.net.URLDecoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -41,6 +43,55 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** 定时任务触发码前缀；后接工作流 id，可选 `?input=<urlEncoded>`。 */
+private const val WORKFLOW_TRIGGER_PREFIX = "workflow:"
+
+/**
+ * 解析后的工作流触发码。
+ *
+ * [workflowId] 可能为空串（调用方据此给出「缺少工作流 ID」提示）；
+ * [input] 是 `?input=` 经 URL 解码后的运行入参，未提供时为空串。
+ */
+internal data class WorkflowTriggerSpec(
+    val workflowId: String,
+    val input: String,
+)
+
+/**
+ * 解析 `workflow:<id>?input=<urlEncoded>` 触发码，兼容旧格式 `workflow:<id>`。
+ *
+ * - 不是 `workflow:` 开头时返回 `null`（调用方按普通提示词走 Runtime 路径）；
+ * - 只识别 `input` 查询参数（键名大小写不敏感），其余参数忽略；
+ * - `+` 与 `%XX` 按 `application/x-www-form-urlencoded` 解码；非法转义时保留原文，
+ *   避免一个坏字符让整个定时任务直接失败。
+ */
+internal fun parseWorkflowTrigger(prompt: String): WorkflowTriggerSpec? {
+    val trimmed = prompt.trim()
+    if (!trimmed.startsWith(WORKFLOW_TRIGGER_PREFIX, ignoreCase = true)) return null
+    val body = trimmed.substring(WORKFLOW_TRIGGER_PREFIX.length)
+    val queryIndex = body.indexOf('?')
+    val rawId = if (queryIndex >= 0) body.substring(0, queryIndex) else body
+    val query = if (queryIndex >= 0) body.substring(queryIndex + 1) else ""
+    return WorkflowTriggerSpec(
+        workflowId = rawId.trim(),
+        input = parseWorkflowTriggerInput(query),
+    )
+}
+
+/** 从查询串里取第一个 `input` 参数并解码；没有该参数时返回空串。 */
+private fun parseWorkflowTriggerInput(query: String): String {
+    if (query.isEmpty()) return ""
+    for (pair in query.split('&')) {
+        if (pair.isEmpty()) continue
+        val separator = pair.indexOf('=')
+        val key = if (separator >= 0) pair.substring(0, separator) else pair
+        if (!key.equals("input", ignoreCase = true)) continue
+        val rawValue = if (separator >= 0) pair.substring(separator + 1) else ""
+        return runCatching { URLDecoder.decode(rawValue, Charsets.UTF_8) }.getOrDefault(rawValue)
+    }
+    return ""
+}
 
 /**
  * 定时任务执行协调器。
@@ -223,7 +274,9 @@ internal object ScheduledTaskRunner {
         ) * 1000L
         val wakeLock = acquireBoundedWakeLock(context, timeoutMs + 30_000L)
 
-        val job = scope.launch {
+        // 使用 LAZY 启动：先完成 executionJobHolder 赋值与 activeByTaskId 注册，再显式 start()，
+        // 保证协程体读取 execution 时句柄一定已就绪（watchdog 超时才能正确标记 timedOut）。
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val execution = executionJobHolder[0]
             try {
                 executeInternal(
@@ -285,6 +338,15 @@ internal object ScheduledTaskRunner {
             releaseWakeLockSafely(wakeLock)
             return false
         }
+        // 极端情况下在 start() 前已被取消（如 cancelRunningTask 抢先）：协程体不会执行，
+        // 这里补齐清理，避免 activeByTaskId 残留导致该任务永久被视为运行中。
+        if (!job.start()) {
+            activeByTaskId.remove(task.id, active)
+            if (needForegroundLease) AgentExecutionService.release(leaseId)
+            releaseWakeLockSafely(wakeLock)
+            publishActiveTasks()
+            return false
+        }
         publishActiveTasks()
         return true
     }
@@ -300,17 +362,18 @@ internal object ScheduledTaskRunner {
         timeoutMs: Long,
         execution: ActiveExecution?,
     ) {
-        // 定时任务也可以直接触发工作流：提示词写 `workflow:<id>` 即可，无需任何 Room 迁移。
+        // 定时任务也可以直接触发工作流：提示词写 `workflow:<id>` 或
+        // `workflow:<id>?input=<urlEncoded>` 即可，无需任何 Room 迁移。
         // 结果沿用本函数既有的通知与运行记录链路，失败时同样计入连续失败熔断。
-        val workflowPrompt = task.prompt.trim()
-        if (workflowPrompt.startsWith("workflow:", ignoreCase = true)) {
-            val workflowId = workflowPrompt.substring("workflow:".length).trim()
+        val workflowTrigger = parseWorkflowTrigger(task.prompt)
+        if (workflowTrigger != null) {
+            val workflowId = workflowTrigger.workflowId
             val workflow = workflowId.takeIf { it.isNotEmpty() }?.let { id ->
                 runCatching { WorkflowRepository.getWorkflow(context, id) }.getOrNull()
             }
             if (workflow == null) {
                 val message = if (workflowId.isEmpty()) {
-                    "定时任务提示词缺少工作流 ID，请写成 workflow:<id>"
+                    "定时任务提示词缺少工作流 ID，请写成 workflow:<id> 或 workflow:<id>?input=<参数>"
                 } else {
                     "未找到工作流「$workflowId」，请先在「工作流」页面创建或检查触发码"
                 }
@@ -362,6 +425,7 @@ internal object ScheduledTaskRunner {
                 WorkflowRunner.run(
                     context = context,
                     workflow = workflow,
+                    userInput = workflowTrigger.input,
                     allowShell = task.capabilities.terminalTools,
                 )
             }
