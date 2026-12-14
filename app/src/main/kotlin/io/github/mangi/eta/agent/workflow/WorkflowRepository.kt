@@ -3,6 +3,7 @@ package io.github.mangi.eta.agent.workflow
 import android.content.Context
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 
 /**
  * 工作流的轻量持久化：`SharedPreferences("eta_workflows_v1")` + kotlinx.serialization JSON。
@@ -81,11 +82,22 @@ internal object WorkflowRepository {
     private fun preferences(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun decode(raw: String?): List<WorkflowDefinition> {
+    /**
+     * 逐条解码：单个条目损坏时只丢弃该条，不牵连整份工作流列表。
+     *
+     * 历史实现用 `runCatching { ... }.getOrDefault(emptyList())`，一条脏数据就会让
+     * 全部工作流「凭空消失」；这里改为按 JSON 数组元素逐个反序列化，并过滤空 id。
+     */
+    internal fun decode(raw: String?): List<WorkflowDefinition> {
         if (raw.isNullOrBlank()) return emptyList()
-        return runCatching { json.decodeFromString(workflowsSerializer, raw) }
-            .getOrDefault(emptyList())
-            .filter { it.id.isNotBlank() }
+        val elements = runCatching { json.parseToJsonElement(raw) as? JsonArray }
+            .getOrNull()
+            ?: return emptyList()
+        return elements.mapNotNull { element ->
+            runCatching {
+                json.decodeFromJsonElement(WorkflowDefinition.serializer(), element)
+            }.getOrNull()
+        }.filter { it.id.isNotBlank() }
     }
 
     private fun encode(workflows: List<WorkflowDefinition>): String =

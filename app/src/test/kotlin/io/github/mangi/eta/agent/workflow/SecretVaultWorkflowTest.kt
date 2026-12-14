@@ -122,6 +122,84 @@ class SecretVaultWorkflowTest {
     }
 
     @Test
+    fun unreadableAliasReportsExpiredSecretInsteadOfMissingAlias() = runBlocking {
+        // 索引里保留别名，但密文已无法用当前密钥解开（模拟重启后随机密钥丢失）。
+        poisonCiphertext(EXPIRED_ALIAS)
+        var dispatchCount = 0
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            dispatchCount += 1
+            WorkflowStepOutcome(success = true, output = "should not run")
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("shell", WorkflowStepType.SHELL, "echo {{secret:$EXPIRED_ALIAS}}"),
+                step("model", WorkflowStepType.MODEL_PROMPT, "不应执行"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertFalse(result.success)
+        assertEquals(0, dispatchCount)
+        val output = result.stepResults.single().output
+        assertTrue(output.contains("密钥已失效或无法解密：$EXPIRED_ALIAS"))
+        assertTrue(output.contains("请前往「密钥保险箱」删除并重新保存对应别名"))
+        assertFalse(output.contains("缺少秘钥别名"))
+        assertTrue(result.errorMessage.orEmpty().contains(EXPIRED_ALIAS))
+        assertTrue(result.errorMessage.orEmpty().contains("密钥已失效或无法解密"))
+    }
+
+    @Test
+    fun missingAndUnreadableAliasesAreReportedSeparately() = runBlocking {
+        poisonCiphertext(EXPIRED_ALIAS)
+        val dispatcher = WorkflowStepDispatcher { _, _, _, _, _ ->
+            WorkflowStepOutcome(success = true, output = "should not run")
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step(
+                    "http",
+                    WorkflowStepType.HTTP,
+                    "GET https://example.test/?e={{secret:$EXPIRED_ALIAS}}&m={{secret:absent_token}}",
+                ),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertFalse(result.success)
+        val output = result.stepResults.single().output
+        // 两种问题各自出现在自己的段落里：不可解归入「已失效」，未保存归入「缺少」。
+        assertTrue(output.contains("密钥已失效或无法解密：$EXPIRED_ALIAS"))
+        assertTrue(output.contains("缺少秘钥别名：absent_token"))
+        assertFalse(output.contains("密钥已失效或无法解密：absent_token"))
+        assertFalse(output.contains("缺少秘钥别名：$EXPIRED_ALIAS"))
+    }
+
+    @Test
+    fun unreadableAliasInNonSecretStepKeepsLiteralAndDoesNotFail() = runBlocking {
+        poisonCiphertext(EXPIRED_ALIAS)
+        var renderedSeen = ""
+        val dispatcher = WorkflowStepDispatcher { _, _, _, rendered, _ ->
+            renderedSeen = rendered
+            WorkflowStepOutcome(success = true, output = rendered)
+        }
+
+        val result = WorkflowRunner.runWithDispatcher(
+            context = context,
+            workflow = workflowOf(
+                step("model", WorkflowStepType.MODEL_PROMPT, "总结 {{secret:$EXPIRED_ALIAS}}"),
+            ),
+            dispatcher = dispatcher,
+        )
+
+        assertTrue(result.success)
+        assertEquals("总结 {{secret:$EXPIRED_ALIAS}}", renderedSeen)
+    }
+
+    @Test
     fun dispatchExceptionMessageIsRedacted() = runBlocking {
         var renderedSeen = ""
         val dispatcher = WorkflowStepDispatcher { _, _, _, rendered, _ ->
@@ -331,6 +409,15 @@ class SecretVaultWorkflowTest {
     private fun prefs(): SharedPreferences =
         context.getSharedPreferences(SecretVaultRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
 
+    /**
+     * 把 [alias] 的密文换成当前密钥无法解开的垃圾数据，同时保留索引条目：
+     * 这正是「索引存在但解密失败」的真实形态。
+     */
+    private fun poisonCiphertext(alias: String) {
+        SecretVaultRepository.putSecret(context, alias, "placeholder-value")
+        prefs().edit().putString("secret_$alias", "vault-ciphertext-no-longer-decryptable").commit()
+    }
+
     private fun workflowOf(vararg steps: WorkflowStep): WorkflowDefinition =
         WorkflowDefinition(
             id = "wf-secret-test",
@@ -348,5 +435,8 @@ class SecretVaultWorkflowTest {
         /** 专用于「字面量占位符不得二次解密」的别名与明文，便于断言未泄漏。 */
         const val API_KEY_ALIAS = "api_key"
         const val API_KEY_VALUE = "sk-inject-654321"
+
+        /** 用于「索引存在但密文不可解」的别名。 */
+        const val EXPIRED_ALIAS = "expired_token"
     }
 }

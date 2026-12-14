@@ -28,6 +28,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,8 +55,16 @@ import io.github.mangi.eta.agent.workflow.WorkflowRunner
 import io.github.mangi.eta.agent.workflow.WorkflowStep
 import io.github.mangi.eta.agent.workflow.WorkflowStepRunResult
 import io.github.mangi.eta.agent.workflow.WorkflowStepType
+import io.github.mangi.eta.agent.workflow.WorkflowTemplatePreset
 import io.github.mangi.eta.agent.workflow.defaultTitle
+import io.github.mangi.eta.agent.workflow.friendlyWorkflowErrorMessage
+import io.github.mangi.eta.agent.workflow.toWorkflowDefinition
+import io.github.mangi.eta.agent.workflow.validateWorkflow
+import io.github.mangi.eta.agent.workflow.workflowNameError
 import io.github.mangi.eta.agent.workflow.workflowRequiresInput
+import io.github.mangi.eta.agent.workflow.workflowStepTemplateError
+import io.github.mangi.eta.agent.workflow.workflowTemplatePresets
+import io.github.mangi.eta.agent.workflow.workflowTimeoutSecondsError
 import io.github.mangi.eta.ui.components.DshPalette
 import io.github.mangi.eta.ui.components.DshSurfaceCard
 import io.github.mangi.eta.ui.components.DshTagBadge
@@ -118,12 +127,19 @@ internal fun WorkflowsScreen(
     val runPanel by runPanelFlow.collectAsStateWithLifecycle()
     var runJob by remember { mutableStateOf<Job?>(null) }
 
-    suspend fun reload() {
-        workflows = withContext(Dispatchers.IO) { WorkflowRepository.listWorkflows(context) }
-    }
-
     LaunchedEffect(Unit) {
-        reload()
+        try {
+            workflows = withContext(Dispatchers.IO) { WorkflowRepository.listWorkflows(context) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            // 读取失败不能静默：至少告诉用户列表为什么是空的，而不是误以为工作流被删光。
+            Toast.makeText(
+                context,
+                "读取工作流失败：" + friendlyWorkflowErrorMessage(failure, "本地存储读取异常"),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
         loaded = true
     }
 
@@ -156,13 +172,16 @@ internal fun WorkflowsScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
+                // 统一包装成中文提示：保留关键原因，但不把裸异常类名 / 栈暴露给用户。
                 WorkflowRunResult(
                     workflowId = workflow.id,
                     success = false,
                     stepResults = runPanelFlow.value?.results.orEmpty(),
                     finalOutput = "",
-                    errorMessage = failure.message?.takeIf { it.isNotBlank() }
-                        ?: failure.javaClass.simpleName,
+                    errorMessage = friendlyWorkflowErrorMessage(
+                        failure = failure,
+                        fallback = "工作流启动失败，请检查步骤配置后重试",
+                    ),
                 )
             }
             runPanelFlow.value = runPanelFlow.value?.copy(
@@ -194,6 +213,7 @@ internal fun WorkflowsScreen(
 
     val saveWorkflow: (WorkflowDefinition) -> Unit = { draft ->
         scope.launch {
+            val issues = validateWorkflow(draft)
             val normalized = draft.copy(
                 name = draft.name.trim().ifBlank { "未命名工作流" },
                 steps = draft.steps.map { step ->
@@ -203,16 +223,38 @@ internal fun WorkflowsScreen(
                     )
                 },
             )
-            workflows = withContext(Dispatchers.IO) {
-                WorkflowRepository.saveWorkflow(context, normalized)
-                WorkflowRepository.listWorkflows(context)
+            if (issues.isNotEmpty()) {
+                Toast.makeText(context, "保存失败：${issues.first()}", Toast.LENGTH_SHORT).show()
+                return@launch
             }
+            val latest = try {
+                withContext(Dispatchers.IO) {
+                    WorkflowRepository.saveWorkflow(context, normalized)
+                    WorkflowRepository.listWorkflows(context)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                // 保存失败时保留弹窗与草稿，避免用户辛苦填写的步骤被静默丢弃。
+                Toast.makeText(
+                    context,
+                    "保存失败：" + friendlyWorkflowErrorMessage(failure, "本地存储写入异常，请重试"),
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@launch
+            }
+            workflows = latest
             editing = null
             Toast.makeText(context, "已保存工作流「${normalized.name}」", Toast.LENGTH_SHORT).show()
         }
     }
 
     val createWorkflow: () -> Unit = { editing = newWorkflowDefinition() }
+
+    /** 从空列表卡片一键用预设新建：分配新 id，再打开编辑器让用户微调。 */
+    val createFromPreset: (WorkflowTemplatePreset) -> Unit = { preset ->
+        editing = preset.toWorkflowDefinition(newWorkflowId())
+    }
 
     ScaffoldPage(
         title = "工作流",
@@ -237,7 +279,10 @@ internal fun WorkflowsScreen(
         }
         if (loaded && workflows.isEmpty()) {
             item(key = "workflow_empty") {
-                EmptyWorkflowsCard(onCreate = createWorkflow)
+                EmptyWorkflowsCard(
+                    onCreate = createWorkflow,
+                    onUsePreset = createFromPreset,
+                )
             }
         }
         workflows.forEach { workflow ->
@@ -252,10 +297,25 @@ internal fun WorkflowsScreen(
                         scope.launch {
                             try {
                                 clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(null, code)))
-                            } catch (_: Throwable) {
-                                // 剪贴板服务偶发不可用：提示仍然展示触发码，不阻断页面。
+                                Toast.makeText(
+                                    context,
+                                    "已复制定时触发码：$code",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Throwable) {
+                                // 剪贴板偶发不可用：明确告知失败原因，同时把触发码展示出来供手动抄写。
+                                val reason = friendlyWorkflowErrorMessage(
+                                    failure = failure,
+                                    fallback = "剪贴板服务不可用",
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "复制失败（$reason），触发码：$code",
+                                    Toast.LENGTH_LONG,
+                                ).show()
                             }
-                            Toast.makeText(context, "已复制定时触发码：$code", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onDelete = { deleting = workflow },
@@ -276,6 +336,7 @@ internal fun WorkflowsScreen(
     editing?.let { draft ->
         WorkflowEditorDialog(
             initial = draft,
+            isNew = workflows.none { it.id == draft.id },
             onDismiss = { editing = null },
             onSave = saveWorkflow,
         )
@@ -287,10 +348,22 @@ internal fun WorkflowsScreen(
             onDismiss = { deleting = null },
             onConfirm = {
                 scope.launch {
-                    workflows = withContext(Dispatchers.IO) {
-                        WorkflowRepository.deleteWorkflow(context, target.id)
-                        WorkflowRepository.listWorkflows(context)
+                    val latest = try {
+                        withContext(Dispatchers.IO) {
+                            WorkflowRepository.deleteWorkflow(context, target.id)
+                            WorkflowRepository.listWorkflows(context)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        Toast.makeText(
+                            context,
+                            "删除失败：" + friendlyWorkflowErrorMessage(failure, "本地存储删除异常，请重试"),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@launch
                     }
+                    workflows = latest
                     deleting = null
                     Toast.makeText(context, "已删除工作流「${target.name}」", Toast.LENGTH_SHORT).show()
                 }
@@ -393,7 +466,10 @@ private fun WorkflowRunInputDialog(
 }
 
 @Composable
-private fun EmptyWorkflowsCard(onCreate: () -> Unit) {
+private fun EmptyWorkflowsCard(
+    onCreate: () -> Unit,
+    onUsePreset: (WorkflowTemplatePreset) -> Unit,
+) {
     DshSurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -407,14 +483,40 @@ private fun EmptyWorkflowsCard(onCreate: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "从空白流程开始，或用内置示例改造：模型总结 → 通知、命令巡检 → 模型分析、" +
-                "HTTP 抓取 → 模型摘要。",
+            text = "从空白流程开始，或点一个常用模板直接填入编辑器，再按需修改标题、命令与超时。",
             fontSize = 13.sp,
             lineHeight = 19.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
         Spacer(Modifier.height(12.dp))
         DshTagBadge(text = "新建工作流", color = MiuixTheme.colorScheme.primary, onClick = onCreate)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "常用模板",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        Spacer(Modifier.height(6.dp))
+        PresetChips(onUsePreset = onUsePreset)
+    }
+}
+
+/** 预设快捷芯片：新建弹窗与空列表卡片共用，点击即把模板内容填进编辑器。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PresetChips(onUsePreset: (WorkflowTemplatePreset) -> Unit) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        workflowTemplatePresets().forEach { preset ->
+            DshTagBadge(
+                text = preset.name,
+                color = MiuixTheme.colorScheme.primary,
+                onClick = { onUsePreset(preset) },
+            )
+        }
     }
 }
 
@@ -649,12 +751,39 @@ private fun WorkflowRunDialog(
                     )
                 }
                 panel?.errorMessage?.takeIf { it.isNotBlank() }?.let { error ->
-                    Text(
-                        text = error,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                        color = DshPalette.red(),
-                    )
+                    // 错误区统一带标题与可操作提示，避免只甩一段裸异常文本。
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DshPalette.red().copy(alpha = 0.08f))
+                            .border(
+                                0.7.dp,
+                                DshPalette.red().copy(alpha = 0.35f),
+                                RoundedCornerShape(8.dp),
+                            )
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "运行未完成",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = DshPalette.red(),
+                        )
+                        Text(
+                            text = error,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            color = MiuixTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "可修正上方步骤配置后点「再次运行」；已成功步骤的输出仍可发往对话。",
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
                 }
                 // 运行结束且存在输出即可回流：失败时也允许把已完成步骤的产物发到对话。
                 val finishedPanel = panel?.takeIf { !it.running }
@@ -803,11 +932,27 @@ private fun RunStepRow(
 @Composable
 private fun WorkflowEditorDialog(
     initial: WorkflowDefinition,
+    isNew: Boolean,
     onDismiss: () -> Unit,
     onSave: (WorkflowDefinition) -> Unit,
 ) {
     var draft by remember(initial.id) { mutableStateOf(initial) }
     var validationMessage by remember(initial.id) { mutableStateOf<String?>(null) }
+    // 删除步骤前先进入确认态：卡片内二次确认，避免误触删除按钮丢配置。
+    var pendingRemoveStepId by remember(initial.id) { mutableStateOf<String?>(null) }
+    // 未点保存前只对「已经改过的字段」提示错误，避免弹窗一打开就满屏红字。
+    var saveAttempted by remember(initial.id) { mutableStateOf(false) }
+    var nameTouched by remember(initial.id) { mutableStateOf(false) }
+    // 超时输入框允许暂时非法（例如清空重填）：记录哪些步骤当前填得不对，保存时一并拦截。
+    val invalidTimeouts = remember(initial.id) { mutableStateMapOf<String, Boolean>() }
+
+    /** 预设只替换名称/描述/步骤，保留当前工作流 id，保证定时触发码不变。 */
+    val applyPreset: (WorkflowTemplatePreset) -> Unit = { preset ->
+        draft = preset.toWorkflowDefinition(draft.id, updatedAt = draft.updatedAt)
+        validationMessage = null
+        pendingRemoveStepId = null
+        invalidTimeouts.clear()
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -823,7 +968,7 @@ private fun WorkflowEditorDialog(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "编辑工作流",
+                        text = if (isNew) "新建工作流" else "编辑工作流",
                         style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
                         color = MiuixTheme.colorScheme.onSurface,
                     )
@@ -840,13 +985,21 @@ private fun WorkflowEditorDialog(
                     text = "保存",
                     color = MiuixTheme.colorScheme.primary,
                     onClick = {
-                        when {
-                            draft.name.isBlank() -> validationMessage = "请先填写工作流名称"
-                            draft.steps.isEmpty() -> validationMessage = "请至少添加一个步骤"
-                            else -> {
-                                validationMessage = null
-                                onSave(draft)
+                        saveAttempted = true
+                        val timeoutIssues = draft.steps.mapIndexedNotNull { index, step ->
+                            if (invalidTimeouts[step.id] == true) {
+                                "第 ${index + 1} 步：超时时间需为 1–600 之间的整数秒"
+                            } else {
+                                null
                             }
+                        }
+                        val issues = validateWorkflow(draft) + timeoutIssues
+                        if (issues.isEmpty()) {
+                            validationMessage = null
+                            onSave(draft)
+                        } else {
+                            // 一次性展示全部问题，避免用户改一条、再点保存、再报下一条。
+                            validationMessage = issues.joinToString("\n")
                         }
                     },
                 )
@@ -865,35 +1018,67 @@ private fun WorkflowEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val nameState = rememberDraftTextFieldState(draft.name) { draft = draft.copy(name = it) }
+                // 状态声明放在最前面，避免被下方条件分支影响 remember 槽位。
+                val nameState = rememberDraftTextFieldState(draft.name) {
+                    nameTouched = true
+                    draft = draft.copy(name = it)
+                }
                 val descriptionState = rememberDraftTextFieldState(draft.description) {
                     draft = draft.copy(description = it)
                 }
+                Text(
+                    text = "占位符：{{prev}} = 上一步输出，{{step1}} / {{step2}} = 第 N 步输出，" +
+                        "{{input}} = 运行时填写的参数，{{secret:alias}} = 密钥保险箱里的别名" +
+                        "（仅终端脚本与 HTTP 请求会解密）；越界占位符会保持原样。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                if (isNew) {
+                    Text(
+                        text = "从常用模板开始",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                    PresetChips(onUsePreset = applyPreset)
+                }
+                // 名称即时校验：边输入边提示，而不是等点保存才报错。
                 TextField(
                     state = nameState,
                     lineLimits = TextFieldLineLimits.SingleLine,
                     label = "工作流名称",
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (saveAttempted || nameTouched) {
+                    workflowNameError(draft.name)?.let { message ->
+                        FieldErrorText(message)
+                    }
+                }
                 TextField(
                     state = descriptionState,
                     lineLimits = TextFieldLineLimits.Default,
                     label = "描述（可选）",
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Text(
-                    text = "占位符：{{prev}} = 上一步输出，{{step1}} / {{step2}} = 第 N 步输出，" +
-                        "{{input}} = 运行时填写的参数；越界占位符会保持原样。",
-                    fontSize = 11.5.sp,
-                    lineHeight = 17.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
+                if (saveAttempted && draft.steps.isEmpty()) {
+                    FieldErrorText("请至少添加一个步骤")
+                }
                 draft.steps.forEachIndexed { index, step ->
                     key(step.id) {
                         StepEditorCard(
                             index = index,
                             step = step,
                             stepCount = draft.steps.size,
+                            confirmingRemove = pendingRemoveStepId == step.id,
+                            showErrors = saveAttempted,
+                            onTimeoutValidityChange = { valid ->
+                                if (valid) {
+                                    invalidTimeouts.remove(step.id)
+                                } else {
+                                    invalidTimeouts[step.id] = true
+                                }
+                            },
                             onChange = { updated ->
                                 draft = draft.copy(
                                     steps = draft.steps.map { if (it.id == updated.id) updated else it },
@@ -905,7 +1090,11 @@ private fun WorkflowEditorDialog(
                             onMoveDown = {
                                 draft = draft.copy(steps = draft.steps.swap(index, index + 1))
                             },
-                            onRemove = {
+                            onRequestRemove = { pendingRemoveStepId = step.id },
+                            onCancelRemove = { pendingRemoveStepId = null },
+                            onConfirmRemove = {
+                                pendingRemoveStepId = null
+                                invalidTimeouts.remove(step.id)
                                 draft = draft.copy(
                                     steps = draft.steps.filterIndexed { i, _ -> i != index },
                                 )
@@ -924,6 +1113,7 @@ private fun WorkflowEditorDialog(
                     Text(
                         text = message,
                         fontSize = 12.sp,
+                        lineHeight = 17.sp,
                         color = DshPalette.red(),
                     )
                 }
@@ -933,29 +1123,54 @@ private fun WorkflowEditorDialog(
     }
 }
 
+/** 表单内联错误提示：统一小字号红字，避免每个字段重复写样式。 */
+@Composable
+private fun FieldErrorText(message: String) {
+    Text(
+        text = message,
+        fontSize = 11.5.sp,
+        lineHeight = 16.sp,
+        color = DshPalette.red(),
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StepEditorCard(
     index: Int,
     step: WorkflowStep,
     stepCount: Int,
+    confirmingRemove: Boolean,
+    showErrors: Boolean,
+    onTimeoutValidityChange: (Boolean) -> Unit,
     onChange: (WorkflowStep) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
-    onRemove: () -> Unit,
+    onRequestRemove: () -> Unit,
+    onCancelRemove: () -> Unit,
+    onConfirmRemove: () -> Unit,
 ) {
     val titleState = rememberDraftTextFieldState(step.title) {
         onChange(step.copy(title = it))
     }
+    // 只有用户真正编辑过的字段才即时报错：新建弹窗刚打开时不应满屏红字。
+    var templateTouched by remember(step.id) { mutableStateOf(false) }
+    var timeoutTouched by remember(step.id) { mutableStateOf(false) }
     val templateState = rememberDraftTextFieldState(step.template) {
+        templateTouched = true
         onChange(step.copy(template = it))
     }
+    // 只把合法值写回草稿：非法文本留在输入框里即时标红，同时上报给弹窗阻止保存。
+    // 若把非法值写成 0，rememberDraftTextFieldState 会把用户的输入回写成「0」，反而更难改。
     val timeoutState = rememberDraftTextFieldState(step.timeoutSeconds.toString()) { raw ->
-        val digits = raw.filter(Char::isDigit).take(3)
-        if (digits.isNotEmpty()) {
-            onChange(step.copy(timeoutSeconds = digits.toInt().coerceIn(1, 600)))
+        timeoutTouched = true
+        val parsed = raw.trim().toIntOrNull()
+        if (parsed != null && workflowTimeoutSecondsError(parsed) == null) {
+            onChange(step.copy(timeoutSeconds = parsed))
         }
+        onTimeoutValidityChange(workflowTimeoutSecondsError(raw) == null)
     }
+    val timeoutError = workflowTimeoutSecondsError(timeoutState.text.toString())
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -992,13 +1207,43 @@ private fun StepEditorCard(
                 )
             }
             Spacer(Modifier.width(4.dp))
-            IconButton(onClick = onRemove) {
+            IconButton(onClick = onRequestRemove) {
                 Icon(
                     painter = rememberSymbolPainter(MiuixIcons.Symbol.Delete),
                     contentDescription = "删除步骤",
                     tint = DshPalette.red(),
                     modifier = Modifier.size(18.dp),
                 )
+            }
+        }
+        if (confirmingRemove) {
+            // 二次确认放在卡片内：比再叠一层 Dialog 更轻，也不会遮挡其他步骤。
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(DshPalette.red().copy(alpha = 0.08f))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "删除「${step.title.ifBlank { step.type.label() }}」这个步骤？此操作不可撤销。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DshTagBadge(
+                        text = "确认删除",
+                        color = DshPalette.red(),
+                        onClick = onConfirmRemove,
+                    )
+                    DshTagBadge(
+                        text = "保留",
+                        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                        onClick = onCancelRemove,
+                    )
+                }
             }
         }
         FlowRow(
@@ -1034,40 +1279,69 @@ private fun StepEditorCard(
             lineHeight = 16.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
+        if (showErrors || templateTouched) {
+            workflowStepTemplateError(step)?.let { message ->
+                FieldErrorText(message)
+            }
+        }
         TextField(
             state = timeoutState,
             lineLimits = TextFieldLineLimits.SingleLine,
             label = "超时（秒）",
             modifier = Modifier.fillMaxWidth(),
         )
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        if (showErrors || timeoutTouched) {
+            timeoutError?.let { message ->
+                FieldErrorText(message)
+            }
+        }
+        PlaceholderChips(
+            onInsert = { token ->
+                templateState.setTextAndPlaceCursorAtEnd(
+                    templateState.text.toString() + token,
+                )
+            },
+        )
+        Text(
+            text = "密钥占位符：{{secret:alias}} 会在执行时从「密钥保险箱」取别名 alias 的值，" +
+                "仅终端脚本与 HTTP 请求生效；输出与错误信息中的明文会自动替换为 ***。",
+            fontSize = 10.5.sp,
+            lineHeight = 15.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+    }
+}
+
+/** 占位符快捷插入芯片：{{input}} / {{prev}} / {{step1}} / {{secret:alias}}。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PlaceholderChips(onInsert: (String) -> Unit) {
+    val chips = listOf(
+        "{{input}}" to MiuixTheme.colorScheme.primary,
+        "{{prev}}" to DshPalette.orange(),
+        "{{step1}}" to DshPalette.blue(),
+        "{{secret:alias}}" to DshPalette.green(),
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        chips.forEach { (token, color) ->
             DshTagBadge(
-                text = "插入 {{prev}}",
-                color = MiuixTheme.colorScheme.primary,
-                onClick = {
-                    templateState.setTextAndPlaceCursorAtEnd(
-                        templateState.text.toString() + "{{prev}}",
-                    )
-                },
-            )
-            DshTagBadge(
-                text = "插入 {{input}}",
-                color = DshPalette.orange(),
-                onClick = {
-                    templateState.setTextAndPlaceCursorAtEnd(
-                        templateState.text.toString() + "{{input}}",
-                    )
-                },
+                text = "插入 $token",
+                color = color,
+                onClick = { onInsert(token) },
             )
         }
     }
 }
 
+/** 新建工作流与预设实例化共用同一个 id 生成规则，保证触发码格式一致。 */
+private fun newWorkflowId(): String =
+    "wf-" + UUID.randomUUID().toString().replace("-", "").take(10)
+
 private fun newWorkflowDefinition(): WorkflowDefinition = WorkflowDefinition(
-    id = "wf-" + UUID.randomUUID().toString().replace("-", "").take(10),
+    id = newWorkflowId(),
     name = "",
     description = "",
     steps = listOf(newWorkflowStep(0)),
@@ -1116,8 +1390,10 @@ private fun stepTemplateLabel(type: WorkflowStepType): String = when (type) {
 
 private fun stepTemplateHint(type: WorkflowStepType): String = when (type) {
     WorkflowStepType.MODEL_PROMPT -> "支持 {{prev}} / {{stepN}} / {{input}}；纯文本问答，不挂工具。"
-    WorkflowStepType.SHELL -> "例如 df -h /data，非 0 退出码视为失败；可用 {{input}} 注入运行参数。"
-    WorkflowStepType.HTTP -> "第一行 GET/POST URL；POST 时其余行作为请求体，响应截断 16KB。"
+    WorkflowStepType.SHELL -> "例如 df -h /data，非 0 退出码视为失败；可用 {{input}} 注入运行参数，" +
+        "{{secret:alias}} 从密钥保险箱取明文。"
+    WorkflowStepType.HTTP -> "第一行 GET/POST URL；POST 时其余行作为请求体，响应截断 16KB；" +
+        "可用 {{secret:alias}} 注入请求头或参数。"
     WorkflowStepType.NOTIFY -> "通知正文，通常填写 {{prev}} 推送上游结果。"
     WorkflowStepType.DELAY -> "例如 30，上限 300 秒。"
 }

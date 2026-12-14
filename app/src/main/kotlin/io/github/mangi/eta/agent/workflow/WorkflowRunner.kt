@@ -23,6 +23,7 @@ import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.data.model.selectedOrFirstModel
 import io.github.mangi.eta.data.repository.ProviderRepository
 import io.github.mangi.eta.data.repository.RuntimeConfigRepository
+import io.github.mangi.eta.data.repository.SecretLookupStatus
 import io.github.mangi.eta.data.repository.SecretVaultRepository
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -149,6 +150,7 @@ internal object WorkflowRunner {
             // 一律按数据插入、绝不再展开，避免上游输出里的 {{secret:alias}} 被二次解密注入。
             val stepSecrets = mutableListOf<String>()
             val missingAliases = LinkedHashSet<String>()
+            val unreadableAliases = LinkedHashSet<String>()
             val rendered = renderStepTemplate(
                 context = appContext,
                 step = step,
@@ -157,14 +159,16 @@ internal object WorkflowRunner {
                 userInput = userInput,
                 resolvedValues = stepSecrets,
                 missingAliases = missingAliases,
+                unreadableAliases = unreadableAliases,
             )
             val startedAt = SystemClock.elapsedRealtime()
             val outcome = try {
-                if (missingAliases.isNotEmpty()) {
+                if (missingAliases.isNotEmpty() || unreadableAliases.isNotEmpty()) {
                     WorkflowStepOutcome(
                         success = false,
-                        output = "缺少秘钥别名：${missingAliases.joinToString("、")}；" +
-                            "请先在「密钥保险箱」中保存对应别名",
+                        // 索引存在但密文不可解与「从未保存」是两类问题：前者必须先在保险箱里
+                        // 删除旧条目再重新保存，否则编辑时留空仍会读到同一段坏密文。
+                        output = secretFailureMessage(missingAliases, unreadableAliases),
                     )
                 } else {
                     resolvedSecrets += stepSecrets
@@ -188,9 +192,13 @@ internal object WorkflowRunner {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
+                // 异常文本统一清洗：只保留可读原因，去掉裸类名与栈帧，避免把技术细节甩给用户。
                 WorkflowStepOutcome(
                     success = false,
-                    output = "步骤执行异常：${failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName}",
+                    output = "步骤执行异常：" + friendlyWorkflowErrorMessage(
+                        failure = failure,
+                        fallback = "未知错误，请检查该步骤的配置后重试",
+                    ),
                 )
             }
             val safeOutput = SecretVaultRepository.redactValues(
@@ -242,7 +250,8 @@ internal object WorkflowRunner {
      * - `{{prev}}` → 上一步输出；`{{stepN}}` → 第 N 步输出；`{{input}}` → [userInput]；
      *   三者一律按数据插入，替换结果不再参与匹配；
      * - `{{secret:alias}}` 仅在 HTTP / SHELL 步骤解密，命中后把明文记入 [resolvedValues] 供脱敏；
-     *   别名不存在时记入 [missingAliases] 并保留原样；其余步骤类型保留字面量，不解析、不记录。
+     *   别名不存在时记入 [missingAliases]，索引/密文存在但解密失败时记入 [unreadableAliases]，
+     *   两者都保留原样；其余步骤类型保留字面量，不解析、不记录。
      *
      * 越界或无法识别的占位符保持原样，避免把用户模板悄悄改写成空串。
      */
@@ -254,6 +263,7 @@ internal object WorkflowRunner {
         userInput: String,
         resolvedValues: MutableList<String>,
         missingAliases: MutableCollection<String>,
+        unreadableAliases: MutableCollection<String>,
     ): String {
         val secretAllowed = step.type == WorkflowStepType.HTTP || step.type == WorkflowStepType.SHELL
         return STEP_PLACEHOLDER.replace(step.template) { match ->
@@ -262,20 +272,28 @@ internal object WorkflowRunner {
                 token.equals("prev", ignoreCase = true) -> prevOutput
                 token.equals("input", ignoreCase = true) -> userInput
                 match.groupValues[3].isNotEmpty() -> {
-                    // 别名字符集已由正则限定；读取失败（别名非法 / 密文不可解）按缺失处理。
+                    // 别名字符集已由正则限定；读取失败时按「缺失」与「不可解」精确归因。
                     val alias = match.groupValues[3]
                     if (!secretAllowed) {
                         match.value
                     } else {
-                        val secret = runCatching {
-                            SecretVaultRepository.getSecret(context, alias)
+                        val status = runCatching {
+                            SecretVaultRepository.lookupSecret(context, alias)
                         }.getOrNull()
-                        if (secret == null) {
-                            missingAliases += alias
-                            match.value
-                        } else {
-                            resolvedValues += secret
-                            secret
+                        when (status) {
+                            is SecretLookupStatus.Found -> {
+                                resolvedValues += status.value
+                                status.value
+                            }
+                            is SecretLookupStatus.Unreadable -> {
+                                unreadableAliases += alias
+                                match.value
+                            }
+                            // Missing，或读取过程中的意外异常：按缺失处理并保留字面量。
+                            else -> {
+                                missingAliases += alias
+                                match.value
+                            }
                         }
                     }
                 }
@@ -288,6 +306,25 @@ internal object WorkflowRunner {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 秘钥解析失败的统一文案：缺失与不可解分别归因，同时出现时两段都给出。
+     * 文案里只出现别名，绝不包含任何明文。
+     */
+    private fun secretFailureMessage(
+        missingAliases: Collection<String>,
+        unreadableAliases: Collection<String>,
+    ): String = buildString {
+        if (unreadableAliases.isNotEmpty()) {
+            append("密钥已失效或无法解密：").append(unreadableAliases.joinToString("、"))
+            append("；请前往「密钥保险箱」删除并重新保存对应别名")
+        }
+        if (missingAliases.isNotEmpty()) {
+            if (isNotEmpty()) append("；")
+            append("缺少秘钥别名：").append(missingAliases.joinToString("、"))
+            append("；请先在「密钥保险箱」中保存对应别名")
         }
     }
 
@@ -506,7 +543,13 @@ internal object WorkflowRunner {
         } catch (_: SecurityException) {
             WorkflowStepOutcome(true, "已跳过通知：系统拒绝了通知权限")
         } catch (failure: Exception) {
-            WorkflowStepOutcome(false, "发送通知失败：${failure.message ?: failure.javaClass.simpleName}")
+            WorkflowStepOutcome(
+                success = false,
+                output = "发送通知失败：" + friendlyWorkflowErrorMessage(
+                    failure = failure,
+                    fallback = "系统通知服务不可用，请检查通知权限后重试",
+                ),
+            )
         }
     }
 
