@@ -2,9 +2,12 @@ package io.github.mangi.eta.data.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import io.github.mangi.eta.R
+import io.github.mangi.eta.core.AppStrings
 import io.github.mangi.eta.config.Prefs
 import java.io.File
 import java.io.IOException
@@ -27,6 +30,9 @@ import okhttp3.Request
  * GitHub 直连不稳定时按 [buildDownloadCandidates] 生成的候选顺序依次尝试镜像：
  * 自定义前缀 > 内置镜像 > 原始地址。每个候选都会校验 HTTP 状态、Content-Type 与前两字节
  * ZIP/APK 魔数（0x50 0x4B），命中 HTML 拦截页或脏包即删除临时文件并回落到下一候选。
+ *
+ * 失败原因统一为资源化文案（见 `update_err_*` 字符串）并带上下文（HTTP 状态码 / 候选地址），
+ * 由更新弹窗展示；纯 JVM 单测未绑定 Android Context 时经 [AppStrings] 回退到英文模板。
  */
 internal object AppUpdateInstaller {
 
@@ -64,19 +70,63 @@ internal object AppUpdateInstaller {
         directory.listFiles()?.forEach { file ->
             if (file.name.endsWith(".apk") || file.name.endsWith(".tmp")) file.delete()
         }
-        val preferences = Prefs.localAgentPreferences()
-        val mirrorEnabled = runCatching {
-            preferences?.getBoolean(Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED, DEFAULT_MIRROR_ENABLED)
-        }.getOrNull() ?: DEFAULT_MIRROR_ENABLED
-        val customMirrorPrefix = runCatching {
-            preferences?.getString(Prefs.Keys.UPDATE_CUSTOM_MIRROR_PREFIX, "")
-        }.getOrNull().orEmpty()
+        val preferences = resolveDownloadPreferences()
+        val mirrorEnabled = readMirrorEnabled(preferences)
+        val customMirrorPrefix = readCustomMirrorPrefix(preferences)
         downloadApkToFile(
             candidates = buildDownloadCandidates(apkUrl, mirrorEnabled, customMirrorPrefix),
             targetFile = File(directory, APK_FILE_NAME),
             onProgress = onProgress,
         )
     }
+
+    /** 读取 GitHub 下载镜像开关；偏好缺失或异常时按默认值处理。 */
+    internal fun readMirrorEnabled(preferences: SharedPreferences?): Boolean = runCatching {
+        preferences?.getBoolean(Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED, DEFAULT_MIRROR_ENABLED)
+    }.getOrNull() ?: DEFAULT_MIRROR_ENABLED
+
+    /** 读取自定义镜像前缀；偏好缺失或异常时视为未配置。 */
+    internal fun readCustomMirrorPrefix(preferences: SharedPreferences?): String = runCatching {
+        preferences?.getString(Prefs.Keys.UPDATE_CUSTOM_MIRROR_PREFIX, "")
+    }.getOrNull().orEmpty()
+
+    /** 更新弹窗「切换镜像并重试」使用的当前开关状态（与设置页同源，缺省视为开启）。 */
+    fun currentMirrorEnabled(): Boolean = readMirrorEnabled(resolveDownloadPreferences())
+
+    /**
+     * 翻转 [preferences] 中的 [Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED] 并以 `commit()` 落盘，
+     * 返回写回后读到的值；[preferences] 为 null 或读写异常时返回 null（调用方保持原样重试）。
+     */
+    internal fun applyMirrorToggle(preferences: SharedPreferences?): Boolean? {
+        preferences ?: return null
+        val next = !readMirrorEnabled(preferences)
+        return runCatching {
+            preferences.edit()
+                .putBoolean(Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED, next)
+                .commit()
+            readMirrorEnabled(preferences)
+        }.getOrNull()
+    }
+
+    /** 更新弹窗「切换镜像并重试」入口：翻转下载偏好的 GitHub 镜像开关。 */
+    fun toggleMirrorPreference(): Boolean? = applyMirrorToggle(resolveDownloadPreferences())
+
+    /**
+     * 校验可交给浏览器打开的发布页地址：仅接受 `http` / `https` scheme 的绝对 URL；
+     * 空串、相对地址与 `javascript:` 等危险 scheme 一律返回 null，由调用方提示失败。
+     */
+    internal fun normalizeBrowserUrl(raw: String?): String? {
+        val candidate = raw?.trim().orEmpty()
+        if (candidate.isEmpty()) return null
+        return candidate.takeIf { it.toHttpUrlOrNull() != null }
+    }
+
+    /**
+     * 下载偏好的事实源：本地 Agent 配置（与设置页 `updateFeedPrefs` 同源）。
+     * 未初始化时返回 null，由 [readMirrorEnabled] / [readCustomMirrorPrefix] 走默认值。
+     */
+    private fun resolveDownloadPreferences(): SharedPreferences? =
+        Prefs.localAgentPreferences()
 
     /**
      * 依次尝试 [candidates]，成功即原子落盘到 [targetFile]；某个候选返回非 2xx、HTML 页面、
@@ -95,7 +145,9 @@ internal object AppUpdateInstaller {
             try {
                 downloadCandidate(candidate, tmp, onProgress, client)
                 if (targetFile.exists() && !targetFile.delete()) {
-                    throw IOException("APK 下载失败（无法覆盖旧文件）")
+                    throw IOException(
+                        AppStrings.get(R.string.update_err_apk_overwrite_failed, FALLBACK_APK_OVERWRITE_FAILED),
+                    )
                 }
                 if (!tmp.renameTo(targetFile)) {
                     tmp.copyTo(targetFile, overwrite = true)
@@ -108,27 +160,53 @@ internal object AppUpdateInstaller {
             } catch (error: Exception) {
                 tmp.delete()
                 lastError = error as? IOException
-                    ?: IOException("APK 下载失败（$candidate）", error)
+                    ?: IOException(
+                        AppStrings.get(
+                            R.string.update_err_apk_transport_failed,
+                            FALLBACK_APK_TRANSPORT_FAILED,
+                            candidate,
+                        ),
+                        error,
+                    )
             }
         }
-        throw lastError ?: IOException("APK 下载失败（没有可用的下载地址）")
+        throw lastError ?: IOException(
+            AppStrings.get(R.string.update_err_apk_no_candidates, FALLBACK_APK_NO_CANDIDATES),
+        )
     }
 
     fun canRequestPackageInstalls(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
 
+    /**
+     * 「安装未知应用」授权页 Intent。个别 ROM 缺少该系统页面，调用方应捕获
+     * [android.content.ActivityNotFoundException] 并回落到浏览器发布页兜底。
+     */
     fun createManageUnknownSourcesIntent(context: Context): Intent =
-        Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:${context.packageName}"),
-        )
+        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+            data = Uri.parse("package:${context.packageName}")
+            // 非 Activity 的 Context（Application / Composable 注入）拉起系统页需要新任务栈。
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
 
+    /**
+     * 系统安装器 Intent。[apkFile] 缺失或不在本应用 FileProvider 可共享路径内时抛
+     * [IllegalArgumentException]，由调用方记录 `installError` 并展示重试 / 浏览器兜底入口。
+     */
     fun createInstallApkIntent(context: Context, apkFile: File): Intent {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            apkFile,
-        )
+        require(apkFile.isFile) { "APK file not found: ${apkFile.absolutePath}" }
+        val uri = runCatching {
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile,
+            )
+        }.getOrElse { cause ->
+            throw IllegalArgumentException(
+                "Unable to share APK via FileProvider: ${apkFile.absolutePath}",
+                cause,
+            )
+        }
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, APK_MIME_TYPE)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -147,11 +225,24 @@ internal object AppUpdateInstaller {
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IOException("APK 下载失败（HTTP ${response.code}）")
+                throw IOException(
+                    AppStrings.get(
+                        R.string.update_err_apk_http_status,
+                        FALLBACK_APK_HTTP_STATUS,
+                        response.code,
+                        url,
+                    ),
+                )
             }
             val contentType = response.header("Content-Type").orEmpty()
             if (contentType.contains("text/html", ignoreCase = true)) {
-                throw IOException("APK 下载失败（下载地址返回 HTML 页面）")
+                throw IOException(
+                    AppStrings.get(
+                        R.string.update_err_apk_html_page,
+                        FALLBACK_APK_HTML_PAGE,
+                        url,
+                    ),
+                )
             }
             val body = response.body
             val totalBytes = body.contentLength()
@@ -186,7 +277,13 @@ internal object AppUpdateInstaller {
                 }
             }
             if (signatureLength < APK_SIGNATURE_SIZE) {
-                throw IOException("APK 下载失败（下载内容为空）")
+                throw IOException(
+                    AppStrings.get(
+                        R.string.update_err_apk_empty_body,
+                        FALLBACK_APK_EMPTY_BODY,
+                        url,
+                    ),
+                )
             }
             onProgress(downloadedBytes, totalBytes)
         }
@@ -195,7 +292,14 @@ internal object AppUpdateInstaller {
     /** ZIP/APK 文件以 0x50 0x4B（'P' 'K'）开头；HTML 拦截页与截断包都会在此被拒绝。 */
     private fun requireApkSignature(signature: ByteArray) {
         if (signature[0] != 'P'.code.toByte() || signature[1] != 'K'.code.toByte()) {
-            throw IOException("APK 下载失败（内容不是有效安装包，缺少 PK 魔数）")
+            throw IOException(
+                AppStrings.get(
+                    R.string.update_err_apk_bad_signature,
+                    FALLBACK_APK_BAD_SIGNATURE,
+                    signature[0].toInt() and 0xFF,
+                    signature[1].toInt() and 0xFF,
+                ),
+            )
         }
     }
 
@@ -226,4 +330,13 @@ internal object AppUpdateInstaller {
     private const val APK_SIGNATURE_SIZE = 2
     private const val BUFFER_SIZE = 8192
     private const val PROGRESS_STEP = 64L * 1024L
+
+    /** 纯 JVM 单测（无 Android Context）下 [AppStrings] 使用的英文回退模板。 */
+    private const val FALLBACK_APK_OVERWRITE_FAILED = "APK download failed: cannot replace the existing package file"
+    private const val FALLBACK_APK_TRANSPORT_FAILED = "APK download failed while transferring %1\$s"
+    private const val FALLBACK_APK_NO_CANDIDATES = "APK download failed: no download URL available"
+    private const val FALLBACK_APK_HTTP_STATUS = "APK download failed: HTTP %1\$d from %2\$s"
+    private const val FALLBACK_APK_HTML_PAGE = "APK download failed: %1\$s returned an HTML page instead of a package"
+    private const val FALLBACK_APK_EMPTY_BODY = "APK download failed: %1\$s returned an empty response"
+    private const val FALLBACK_APK_BAD_SIGNATURE = "APK download failed: invalid package header 0x%02X%02X (expected PK)"
 }

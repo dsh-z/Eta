@@ -6,7 +6,9 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -24,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -48,6 +51,10 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
  * 应用更新状态机：统一管理手动/自动检查、下载进度、APK 就绪与权限授权后的续装。
+ *
+ * 失败引导：[downloadError] 时弹窗提供「重试下载 / 切换镜像并重试 / 浏览器打开」；
+ * [installError]（拉起安装器或系统授权页失败）时提供「重试安装 / 浏览器打开」，
+ * 缺权限跳转授权页则提示「授权返回后自动继续安装」并在 [onLifecycleResume] 续装。
  *
  * 由 [rememberAppUpdateController] 在页面级作用域持有，供 `AgentAppRoot` 的启动自动检查
  * 与 `SettingsScreen` 的手动检查共用同一个弹窗与下载任务。
@@ -76,6 +83,10 @@ internal class AppUpdateController(
     var downloadError by mutableStateOf<String?>(null)
         private set
 
+    /** 拉起系统安装器 / 系统授权页失败的提示文案（资源化），非空时弹窗展示兜底按钮。 */
+    var installError by mutableStateOf<String?>(null)
+        private set
+
     var downloadedApkFile by mutableStateOf<File?>(null)
         private set
 
@@ -100,9 +111,10 @@ internal class AppUpdateController(
             val release = fetchLatestOrNull(feedUrl)
             checkingUpdate = false
             when {
-                release == null -> showToast(R.string.ui_update_check_failed)
+                // 保留清晰失败提示：检查失败用长时 Toast 明确告知，不静默吞异常。
+                release == null -> showErrorToast(R.string.ui_update_check_failed)
                 AppUpdateChecker.isNewer(release.version, currentVersion) -> presentUpdate(release)
-                else -> showToast(R.string.ui_update_already_latest)
+                else -> showInfoToast(R.string.ui_update_already_latest)
             }
         }
     }
@@ -141,6 +153,7 @@ internal class AppUpdateController(
         val pendingApk = pendingInstallApk ?: return
         if (AppUpdateInstaller.canRequestPackageInstalls(context)) {
             pendingInstallApk = null
+            installError = null
             launchInstall(pendingApk)
         }
     }
@@ -150,6 +163,7 @@ internal class AppUpdateController(
         val apkUrl = release.apkUrl?.trim().orEmpty()
         if (apkUrl.isEmpty() || downloadJob != null) return
         downloadError = null
+        installError = null
         downloadedBytes = 0L
         totalBytes = -1L
         downloadedApkFile = null
@@ -176,26 +190,64 @@ internal class AppUpdateController(
         }
     }
 
+    /** 「重试下载」：清空失败状态后重新下载当前版本的安装包。 */
+    fun retryDownload() {
+        val release = availableUpdate ?: return
+        if (downloadJob != null) return
+        startDownload(release)
+    }
+
+    /**
+     * 「切换镜像并重试」：翻转 [Prefs.Keys.UPDATE_GITHUB_MIRROR_ENABLED]（与设置页同源）后重下。
+     * 偏好不可写时仍会重试下载，避免按钮点了没反应。
+     */
+    fun toggleMirrorAndRetry() {
+        if (downloadJob != null) return
+        AppUpdateInstaller.toggleMirrorPreference()
+        retryDownload()
+    }
+
+    /** 「浏览器打开」：跳转发布页手动下载安装包，作为应用内下载的兜底通道。 */
+    fun openReleaseInBrowser() {
+        val release = availableUpdate ?: return
+        val target = AppUpdateInstaller.normalizeBrowserUrl(release.url)
+        if (target == null) {
+            showErrorToast(R.string.ui_update_browser_failed)
+            return
+        }
+        openUrlExternally(target)
+    }
+
+    /** 「重试安装」：已下载的 APK 直接重新拉起安装器；未下载则回到下载流程。 */
+    fun retryInstall() {
+        val apkFile = downloadedApkFile ?: run {
+            retryDownload()
+            return
+        }
+        installError = null
+        launchInstall(apkFile)
+    }
+
     /** 拉起系统安装器；未授予「安装未知应用」权限时先跳转授权页并记录待安装包。 */
     fun launchInstall(apkFile: File) {
         if (AppUpdateInstaller.canRequestPackageInstalls(context)) {
             pendingInstallApk = null
             runCatching {
                 context.startActivity(AppUpdateInstaller.createInstallApkIntent(context, apkFile))
-            }.onFailure {
-                showToast(R.string.ui_update_install_failed)
+            }.onFailure { error ->
+                installError = installFailureMessage(error)
             }
         } else {
             pendingInstallApk = apkFile
-            showToast(R.string.ui_update_need_install_permission)
+            // 明确告知授权返回后会自动续装，避免用户授权后不知道下一步。
+            showInfoToast(R.string.ui_update_need_install_permission)
             runCatching {
                 val intent = AppUpdateInstaller.createManageUnknownSourcesIntent(context)
-                if (context !is Activity) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
                 context.startActivity(intent)
-            }.onFailure {
-                showToast(R.string.ui_update_install_failed)
+            }.onFailure { error ->
+                // 该系统页在个别 ROM 上不存在：清掉 pending，转为弹窗内可见的兜底引导。
+                pendingInstallApk = null
+                installError = permissionPageFailureMessage(error)
             }
         }
     }
@@ -228,15 +280,44 @@ internal class AppUpdateController(
         downloadedBytes = 0L
         totalBytes = -1L
         downloadError = null
+        installError = null
         downloadedApkFile = null
         pendingInstallApk = null
     }
 
-    private fun showToast(messageRes: Int) {
+    private fun installFailureMessage(error: Throwable): String = context.getString(
+        R.string.ui_update_install_launch_failed,
+        error.javaClass.simpleName,
+    )
+
+    private fun permissionPageFailureMessage(error: Throwable): String = context.getString(
+        R.string.ui_update_permission_page_unavailable,
+        error.javaClass.simpleName,
+    )
+
+    private fun openUrlExternally(url: String) {
+        val target = url.trim()
+        if (target.isEmpty()) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target))
+            if (context !is Activity) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            showErrorToast(R.string.ui_update_browser_failed)
+        }
+    }
+
+    private fun showInfoToast(messageRes: Int) = showToast(messageRes, Toast.LENGTH_SHORT)
+
+    private fun showErrorToast(messageRes: Int) = showToast(messageRes, Toast.LENGTH_LONG)
+
+    private fun showToast(messageRes: Int, duration: Int) {
         Toast.makeText(
             context.applicationContext,
             context.getString(messageRes),
-            Toast.LENGTH_SHORT,
+            duration,
         ).show()
     }
 }
@@ -364,6 +445,29 @@ internal fun AppUpdateDialog(
                     color = MiuixTheme.colorScheme.error,
                     modifier = Modifier.padding(top = 8.dp),
                 )
+                // 下载失败引导：重试 / 切换镜像重试 / 浏览器兜底，无需关闭弹窗重进。
+                FailureActionRow(
+                    actions = listOf(
+                        stringResource(R.string.ui_update_retry_download) to controller::retryDownload,
+                        stringResource(R.string.ui_update_toggle_mirror_retry) to controller::toggleMirrorAndRetry,
+                        stringResource(R.string.ui_update_open_browser) to controller::openReleaseInBrowser,
+                    ),
+                )
+            }
+            if (controller.installError != null) {
+                Text(
+                    text = controller.installError.orEmpty(),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = MiuixTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                FailureActionRow(
+                    actions = listOf(
+                        stringResource(R.string.ui_update_retry_install) to controller::retryInstall,
+                        stringResource(R.string.ui_update_open_browser) to controller::openReleaseInBrowser,
+                    ),
+                )
             }
             if (controller.downloadedApkFile != null) {
                 Text(
@@ -404,19 +508,42 @@ internal fun AppUpdateDialog(
                         target == null -> Unit
                         target.apkUrl.isNullOrBlank() -> {
                             controller.dismiss()
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target.url))
-                                if (context !is Activity) {
-                                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(intent)
-                            }
+                            // 无 APK 直链时走浏览器兜底，失败会在弹窗内可见而不是静默。
+                            controller.openReleaseInBrowser()
                         }
                         downloadedApk != null -> controller.launchInstall(downloadedApk)
                         controller.downloadJob != null -> Unit
                         else -> controller.startDownload(target)
                     }
                 },
+            )
+        }
+    }
+}
+
+/**
+ * 失败引导按钮行：一组可点击的文字操作（重试下载 / 切换镜像 / 浏览器打开 / 重试安装）。
+ *
+ * @param actions 按展示顺序排列的 (文案, 回调) 列表。
+ */
+@Composable
+private fun FailureActionRow(actions: List<Pair<String, () -> Unit>>) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        actions.forEach { (label, onClick) ->
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                color = MiuixTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clickable(onClick = onClick)
+                    .padding(vertical = 6.dp),
             )
         }
     }
