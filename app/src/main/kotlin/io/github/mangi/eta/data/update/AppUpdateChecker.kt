@@ -153,6 +153,6 @@ internal object AppUpdateChecker {
 
     private val APK_URL_KEYS = arrayOf("apkUrl", "apk_url", "download_url")
 
-    private const val LATEST_RELEASE_URL = "https://api.github.com/repos/Mangi-11/Eta/releases/latest"
+    private const val LATEST_RELEASE_URL = "https://api.github.com/repos/dsh-z/Eta/releases/latest"
     private const val USER_AGENT = "Eta-Update-Checker"
 }
