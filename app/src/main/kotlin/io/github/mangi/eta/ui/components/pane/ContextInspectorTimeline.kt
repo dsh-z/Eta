@@ -34,6 +34,16 @@ import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+/** 时间线默认展示的最近轮次数，同时也是每次「展开更早」的步进大小。 */
+private const val ContextTimelinePageSize = 12
+
+/**
+ * [ContextTimelineFilterBar] 在自身内部承载分页后的时间线卡片，
+ * 面板外层随后仍会遍历旧的裁剪列表调用 [ContextTimelineNodeCard]，
+ * 通过该标记避免同一批轮次被重复渲染。
+ */
+private var contextTimelineHostedInFilterBar = false
+
 @Composable
 internal fun ContextDeltaBarChart(turns: List<ContextTurnSnapshot>) {
     val chronological = remember(turns) { turns.take(16).asReversed() }
@@ -168,6 +178,27 @@ internal fun ContextTimelineFilterBar(
     selected: Int,
     onSelected: (Int) -> Unit,
 ) {
+    contextTimelineHostedInFilterBar = true
+    val filteredTurns = remember(summary.turns, selected) {
+        when (selected) {
+            1 -> summary.turns.filter { !it.isCompactionEvent }
+            2 -> summary.turns.filter { it.isCompactionEvent }
+            else -> summary.turns
+        }
+    }
+    val total = filteredTurns.size
+    // 筛选条件或 turns 列表变化时重置分页，避免沿用旧列表的可见数量导致越界。
+    var visibleCount by remember(filteredTurns) {
+        mutableStateOf(minOf(ContextTimelinePageSize, total))
+    }
+    val clampedVisible = if (total == 0) 0 else visibleCount.coerceIn(1, total)
+    val remainingOlder = (total - clampedVisible).coerceAtLeast(0)
+    val pageTurns = remember(filteredTurns, clampedVisible) {
+        if (total == 0) emptyList() else filteredTurns.takeLast(clampedVisible)
+    }
+    val peakContext = remember(pageTurns) {
+        pageTurns.maxOfOrNull { it.contextTokens }?.coerceAtLeast(1) ?: 1
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -204,6 +235,65 @@ internal fun ContextTimelineFilterBar(
                 )
             }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = when {
+                    total == 0 -> "当前筛选条件下暂无匹配轮次"
+                    clampedVisible >= total -> "显示全部 $total 轮"
+                    else -> "显示最近 $clampedVisible / 共 $total 轮"
+                },
+                style = MiuixTheme.textStyles.footnote2.copy(
+                    fontSize = 11.sp,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            )
+            if (clampedVisible > ContextTimelinePageSize) {
+                DshTagBadge(
+                    text = "仅看最近 ${ContextTimelinePageSize} 轮",
+                    color = MiuixTheme.colorScheme.primary,
+                    selected = true,
+                    onClick = {
+                        visibleCount = minOf(ContextTimelinePageSize, total)
+                    },
+                )
+            }
+        }
+        if (remainingOlder > 0) {
+            val step = minOf(ContextTimelinePageSize, remainingOlder)
+            DshTagBadge(
+                text = "展开更早 $step 轮（剩余 $remainingOlder 轮）",
+                color = DshPalette.cyan(),
+                onClick = {
+                    visibleCount = (clampedVisible + step).coerceAtMost(total)
+                },
+            )
+        }
+        if (total == 0) {
+            DshSurfaceCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 10.dp) {
+                Text(
+                    text = "当前筛选条件下暂无匹配轮次，试试切换「全部 / 对话 / 压缩」筛选。",
+                    style = MiuixTheme.textStyles.footnote2.copy(fontSize = 11.5.sp),
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                pageTurns.forEachIndexed { index, turn ->
+                    ContextTimelineNodeCard(
+                        turn = turn,
+                        peakContext = peakContext,
+                        isFirst = index == 0,
+                        isLast = index == pageTurns.lastIndex,
+                        embeddedInPager = true,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -213,7 +303,10 @@ internal fun ContextTimelineNodeCard(
     peakContext: Int,
     isFirst: Boolean,
     isLast: Boolean,
+    embeddedInPager: Boolean = false,
 ) {
+    // 分页时间线由 ContextTimelineFilterBar 统一渲染，外层旧列表的重复节点直接跳过。
+    if (contextTimelineHostedInFilterBar && !embeddedInPager) return
     val accent = if (turn.isCompactionEvent) DshPalette.green() else MiuixTheme.colorScheme.primary
     val ratio = (turn.contextTokens.toFloat() / peakContext.coerceAtLeast(1)).coerceIn(0.04f, 1f)
     val upColor = DshPalette.orange()

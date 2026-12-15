@@ -1,12 +1,32 @@
 package io.github.mangi.eta.ui.markdown
 
+import android.content.Context
+import io.github.mangi.eta.data.repository.InlineUiStateRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class EtaInlineUiParserTest {
+
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences(InlineUiStateRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+    }
 
     @Test
     fun parsesValidSpecWithAllFiveBlockTypes() {
@@ -179,6 +199,89 @@ class EtaInlineUiParserTest {
         assertTrue(presetLevel in form.fields[1].options)
         assertEquals("无", form.fields[2].defaultValue)
         assertNull(form.fields[3].defaultValue)
+    }
+
+    @Test
+    fun inlineUiStateRepositoryPersistsFormChecklistAndSubmission() {
+        var now = 1_000L
+        val repository = InlineUiStateRepository(context) { now }
+        val key = "conv-1:msg-1:block-hash"
+
+        repository.saveFormValues(key, mapOf("name" to "Eta", "level" to "中"))
+        now = 2_000L
+        repository.saveChecklistStates(key, mapOf("0" to true, "1" to false))
+        now = 3_000L
+        repository.markSubmitted(key)
+
+        val state = repository.loadState(key)
+        assertEquals(mapOf("name" to "Eta", "level" to "中"), state?.formValues)
+        assertEquals(mapOf("0" to true, "1" to false), state?.checklistStates)
+        assertEquals(3_000L, state?.submittedAtMs)
+        assertEquals(3_000L, state?.updatedAtMs)
+        assertNull(repository.loadState("missing:key:hash"))
+
+        // 新建实例（模拟列表回收后重进）应直接从 SharedPreferences 恢复。
+        val reloaded = InlineUiStateRepository(context) { now }.loadState(key)
+        assertEquals(mapOf("name" to "Eta", "level" to "中"), reloaded?.formValues)
+        assertEquals(mapOf("0" to true, "1" to false), reloaded?.checklistStates)
+        assertEquals(3_000L, reloaded?.submittedAtMs)
+
+        // 损坏的 JSON 必须容错为 null，不抛出异常。
+        context.getSharedPreferences(InlineUiStateRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("corrupt:key:hash", "{not-json")
+            .commit()
+        assertNull(repository.loadState("corrupt:key:hash"))
+    }
+
+    @Test
+    fun inlineUiStateRepositoryEvictsLeastRecentlyUsedBeyondLimit() {
+        var now = 0L
+        val repository = InlineUiStateRepository(context) { now }
+        for (index in 0 until InlineUiStateRepository.MAX_ENTRIES) {
+            now = (index + 1).toLong()
+            repository.saveFormValues("conv:msg$index:hash", mapOf("k" to index.toString()))
+        }
+
+        // 刷新最早一条的活跃时间，使其不再是最旧记录。
+        now = 300L
+        repository.saveFormValues("conv:msg0:hash", mapOf("k" to "refreshed"))
+        now = 301L
+        repository.saveFormValues("conv:msg-new:hash", mapOf("k" to "new"))
+
+        val prefs = context.getSharedPreferences(InlineUiStateRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
+        assertEquals(InlineUiStateRepository.MAX_ENTRIES, prefs.all.size)
+        assertTrue(repository.loadState("conv:msg0:hash") != null)
+        // msg1 是刷新后最旧的一条，应被淘汰。
+        assertNull(repository.loadState("conv:msg1:hash"))
+        assertNull(prefs.getString("conv:msg1:hash", null))
+        assertEquals("new", repository.loadState("conv:msg-new:hash")?.formValues?.get("k"))
+        assertEquals(
+            "199",
+            repository.loadState("conv:msg199:hash")?.formValues?.get("k"),
+        )
+    }
+
+    @Test
+    fun inlineUiStateRepositoryClearConversationOnlyRemovesThatConversation() {
+        var now = 0L
+        val repository = InlineUiStateRepository(context) { ++now }
+        repository.saveFormValues("conv-a:m1:h1", mapOf("name" to "A1"))
+        repository.saveChecklistStates("conv-a:m2:h2", mapOf("0" to true))
+        repository.saveFormValues("conv-b:m1:h1", mapOf("name" to "B1"))
+
+        repository.clearConversation("conv-a")
+
+        assertNull(repository.loadState("conv-a:m1:h1"))
+        assertNull(repository.loadState("conv-a:m2:h2"))
+        assertEquals("B1", repository.loadState("conv-b:m1:h1")?.formValues?.get("name"))
+
+        // 新实例确认磁盘侧已清理，且其它会话数据仍可恢复。
+        val reloaded = InlineUiStateRepository(context) { now }
+        assertNull(reloaded.loadState("conv-a:m1:h1"))
+        assertEquals("B1", reloaded.loadState("conv-b:m1:h1")?.formValues?.get("name"))
+        val prefs = context.getSharedPreferences(InlineUiStateRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)
+        assertFalse(prefs.all.keys.any { it.startsWith("conv-a:") })
     }
 
     private companion object {

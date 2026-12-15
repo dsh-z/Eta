@@ -86,6 +86,7 @@ import io.github.mangi.eta.agent.model.AgentFileReferencePromptCodec
 import io.github.mangi.eta.agent.overlay.toolDisplayName
 import io.github.mangi.eta.ui.app.isIosLiquidGlassSkin
 import io.github.mangi.eta.ui.markdown.EditorialLineHeightStyle
+import io.github.mangi.eta.ui.markdown.LocalInlineUiStorageKeyPrefix
 import io.github.mangi.eta.ui.markdown.LocalOnInlineUiAction
 import io.github.mangi.eta.ui.markdown.MarkdownTone
 import io.github.mangi.eta.ui.markdown.StaticMarkdown
@@ -951,7 +952,11 @@ private fun AgentMessageBlock(
                 )
             }
             streamingState != null && !revealComplete -> {
-                CompositionLocalProvider(LocalOnInlineUiAction provides onSuggestionClick) {
+                // AgentMessageUi 未携带 conversationId，用消息 id 构造稳定前缀即可跨列表回收恢复。
+                CompositionLocalProvider(
+                    LocalOnInlineUiAction provides onSuggestionClick,
+                    LocalInlineUiStorageKeyPrefix provides "default:${message.id}",
+                ) {
                     StreamingMarkdown(
                         state = streamingState,
                         content = message.content,
@@ -964,7 +969,10 @@ private fun AgentMessageBlock(
             }
             message.renderMarkdown -> {
                 SelectionContainer {
-                    CompositionLocalProvider(LocalOnInlineUiAction provides onSuggestionClick) {
+                    CompositionLocalProvider(
+                        LocalOnInlineUiAction provides onSuggestionClick,
+                        LocalInlineUiStorageKeyPrefix provides "default:${message.id}",
+                    ) {
                         StaticMarkdown(
                             content = message.content,
                             tone = MarkdownTone.Answer,

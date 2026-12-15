@@ -19,26 +19,32 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.mangi.eta.data.repository.InlineUiStateRepository
 import io.github.mangi.eta.ui.components.StatusSuccess
 import io.github.mangi.eta.ui.components.StatusWarning
+import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.dropWhile
 import org.json.JSONArray
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Text
@@ -55,6 +61,14 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * 预览、导出等没有发送能力的场景中安全降级为只读展示。
  */
 internal val LocalOnInlineUiAction = staticCompositionLocalOf<(String) -> Unit> { {} }
+
+/**
+ * 当前消息内联卡片的持久化键前缀（`"${conversationId}:${messageId}"`）。
+ *
+ * 为 `null` 时（预览、导出等无会话场景）卡片保持纯内存状态；非空时由 [EtaUiCard]
+ * 追加基于 spec 内容的稳定哈希后交给 [InlineUiStateRepository] 读写。
+ */
+internal val LocalInlineUiStorageKeyPrefix = staticCompositionLocalOf<String?> { null }
 
 /** 一份内联界面描述；[blocks] 至少一项，否则解析返回 `null` 回退普通代码块。 */
 internal data class EtaUiSpec(
@@ -332,6 +346,14 @@ internal fun EtaUiCard(
     onAction: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val storageKeyPrefix = LocalInlineUiStorageKeyPrefix.current
+    val storageKey = remember(storageKeyPrefix, spec) {
+        storageKeyPrefix?.takeIf(String::isNotBlank)?.let { prefix ->
+            "$prefix:${etaUiSpecHash(spec)}"
+        }
+    }
+    val context = LocalContext.current
+    val repository = remember(context) { InlineUiStateRepository(context) }
     val cornerRadius = 16.dp
     Column(
         modifier = modifier
@@ -371,21 +393,104 @@ internal fun EtaUiCard(
             }
         }
         spec.blocks.forEach { block ->
-            EtaUiBlockView(block = block, onAction = onAction)
+            EtaUiBlockView(
+                block = block,
+                onAction = onAction,
+                repository = repository,
+                storageKey = storageKey,
+            )
         }
     }
 }
 
+/** 基于 spec 内容生成稳定 SHA-256 哈希，用作同一条消息内卡片的持久化块标识。 */
+internal fun etaUiSpecHash(spec: EtaUiSpec): String {
+    val canonical = buildString {
+        append("eta-ui-v1\u001f").append(spec.title.orEmpty()).append('\u001e')
+        append(spec.subtitle.orEmpty()).append('\u001e')
+        spec.blocks.forEach { block ->
+            when (block) {
+                is EtaUiBlock.Metrics -> {
+                    append("metrics")
+                    block.items.forEach { item ->
+                        append('\u001f').append(item.label)
+                        append('\u001d').append(item.value)
+                        append('\u001d').append(item.delta.orEmpty())
+                        append('\u001d').append(item.tone.orEmpty())
+                    }
+                }
+                is EtaUiBlock.BarChart -> {
+                    append("bars")
+                    block.items.forEach { item ->
+                        append('\u001f').append(item.label)
+                        append('\u001d').append(item.value.toString())
+                        append('\u001d').append(item.displayValue.orEmpty())
+                    }
+                }
+                is EtaUiBlock.Progress -> {
+                    append("progress\u001f").append(block.label)
+                    append('\u001d').append(block.value.toString())
+                    append('\u001d').append(block.detail.orEmpty())
+                }
+                is EtaUiBlock.Actions -> {
+                    append("actions\u001f").append(block.promptPrefix.orEmpty())
+                    block.buttons.forEach { button ->
+                        append('\u001d').append(button.label)
+                        append('\u001d').append(button.message)
+                        append('\u001d').append(button.primary)
+                    }
+                }
+                is EtaUiBlock.Form -> {
+                    append("form\u001f").append(block.submitLabel)
+                    block.fields.forEach { field ->
+                        append('\u001d').append(field.key)
+                        append('\u001d').append(field.label)
+                        append('\u001d').append(field.placeholder.orEmpty())
+                        append('\u001d').append(field.defaultValue.orEmpty())
+                        field.options.forEach { option ->
+                            append('\u001d').append("opt:").append(option)
+                        }
+                    }
+                }
+                is EtaUiBlock.Checklist -> {
+                    append("checklist\u001f").append(block.title.orEmpty())
+                    append('\u001d').append(block.submitLabel)
+                    block.items.forEach { item ->
+                        append('\u001d').append(item.label)
+                        append('\u001d').append(item.checked)
+                    }
+                }
+            }
+            append('\u001e')
+        }
+    }
+    val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+    return buildString(digest.size * 2) {
+        digest.forEach { byte ->
+            val value = byte.toInt() and 0xFF
+            append(HEX_DIGITS[value ushr 4])
+            append(HEX_DIGITS[value and 0x0F])
+        }
+    }
+}
+
+private const val HEX_DIGITS = "0123456789abcdef"
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EtaUiBlockView(block: EtaUiBlock, onAction: (String) -> Unit) {
+private fun EtaUiBlockView(
+    block: EtaUiBlock,
+    onAction: (String) -> Unit,
+    repository: InlineUiStateRepository,
+    storageKey: String?,
+) {
     when (block) {
         is EtaUiBlock.Metrics -> EtaMetricsBlock(block)
         is EtaUiBlock.BarChart -> EtaBarChartBlock(block)
         is EtaUiBlock.Progress -> EtaProgressBlock(block)
         is EtaUiBlock.Actions -> EtaActionsBlock(block, onAction)
-        is EtaUiBlock.Form -> EtaFormBlock(block, onAction)
-        is EtaUiBlock.Checklist -> EtaChecklistBlock(block, onAction)
+        is EtaUiBlock.Form -> EtaFormBlock(block, onAction, repository, storageKey)
+        is EtaUiBlock.Checklist -> EtaChecklistBlock(block, onAction, repository, storageKey)
     }
 }
 
@@ -559,20 +664,57 @@ private fun EtaActionsBlock(block: EtaUiBlock.Actions, onAction: (String) -> Uni
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
-    // 表单只在本次组合内保存草稿；卡片随消息内容重建时同步重置，避免把旧答案发给下一轮。
-    val states = remember(block) {
-        block.fields.associate { field -> field.key to TextFieldState(field.defaultValue.orEmpty()) }
+private fun EtaFormBlock(
+    block: EtaUiBlock.Form,
+    onAction: (String) -> Unit,
+    repository: InlineUiStateRepository,
+    storageKey: String?,
+) {
+    // 表单草稿优先从持久化恢复（覆盖模型默认值）；无持久化记录或卡片内容变化时回落到默认值。
+    val savedState = remember(storageKey, block) {
+        storageKey?.let(repository::loadState)
     }
-    val selections = remember(block) {
+    val states = remember(block, storageKey) {
+        val savedValues = savedState?.formValues.orEmpty()
+        block.fields.associate { field ->
+            field.key to TextFieldState(savedValues[field.key] ?: field.defaultValue.orEmpty())
+        }
+    }
+    val selections = remember(block, storageKey) {
         mutableStateMapOf<String, String>().apply {
+            val savedValues = savedState?.formValues.orEmpty()
             block.fields.forEach { field ->
+                if (field.options.isEmpty()) return@forEach
+                val restored = savedValues[field.key]
                 val preset = field.defaultValue
-                if (preset != null && preset in field.options) put(field.key, preset)
+                when {
+                    restored != null && restored in field.options -> put(field.key, restored)
+                    preset != null && preset in field.options -> put(field.key, preset)
+                }
             }
         }
     }
     var lastFeedback by remember(block) { mutableStateOf<String?>(null) }
+    val currentValues = {
+        block.fields.associate { field ->
+            field.key to if (field.options.isNotEmpty()) {
+                selections[field.key].orEmpty()
+            } else {
+                states[field.key]?.text?.toString().orEmpty()
+            }
+        }
+    }
+    val persistForm = {
+        val key = storageKey
+        if (key != null) repository.saveFormValues(key, currentValues())
+    }
+    LaunchedEffect(block, storageKey, repository) {
+        if (storageKey == null) return@LaunchedEffect
+        val initial = currentValues()
+        snapshotFlow { currentValues() }
+            .dropWhile { it == initial }
+            .collect { values -> repository.saveFormValues(storageKey, values) }
+    }
     val submitEnabled = block.fields.any { field ->
         if (field.options.isNotEmpty()) {
             !selections[field.key].isNullOrBlank()
@@ -597,7 +739,10 @@ private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
                             EtaUiChoiceChip(
                                 label = option,
                                 selected = selections[field.key] == option,
-                                onClick = { selections[field.key] = option },
+                                onClick = {
+                                    selections[field.key] = option
+                                    persistForm()
+                                },
                             )
                         }
                     }
@@ -615,12 +760,10 @@ private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
             }
         }
         EtaUiSubmitPill(label = block.submitLabel, enabled = submitEnabled) {
-            val values = block.fields.associate { field ->
-                field.key to if (field.options.isNotEmpty()) {
-                    selections[field.key].orEmpty()
-                } else {
-                    states[field.key]?.text?.toString().orEmpty()
-                }
+            val values = currentValues()
+            if (storageKey != null) {
+                repository.saveFormValues(storageKey, values)
+                repository.markSubmitted(storageKey)
             }
             lastFeedback = "已提交表单"
             onAction(buildEtaUiFormMessage(block, values))
@@ -630,12 +773,27 @@ private fun EtaFormBlock(block: EtaUiBlock.Form, onAction: (String) -> Unit) {
 }
 
 @Composable
-private fun EtaChecklistBlock(block: EtaUiBlock.Checklist, onAction: (String) -> Unit) {
-    // 勾选状态按条目下标保存，避免模型给出重复文案时互相覆盖；默认勾选来自 checked。
-    val marks = remember(block) {
+private fun EtaChecklistBlock(
+    block: EtaUiBlock.Checklist,
+    onAction: (String) -> Unit,
+    repository: InlineUiStateRepository,
+    storageKey: String?,
+) {
+    val savedState = remember(storageKey, block) {
+        storageKey?.let(repository::loadState)
+    }
+    // 勾选状态按条目下标保存，避免模型给出重复文案时互相覆盖；恢复值优先于默认 checked。
+    val marks = remember(block, storageKey) {
         mutableStateMapOf<Int, Boolean>().apply {
-            block.items.forEachIndexed { index, item -> if (item.checked) put(index, true) }
+            val saved = savedState?.checklistStates.orEmpty()
+            block.items.forEachIndexed { index, item ->
+                val checked = saved[index.toString()] ?: item.checked
+                if (checked) put(index, true)
+            }
         }
+    }
+    val currentChecklistStates = {
+        block.items.indices.associate { index -> index.toString() to (marks[index] == true) }
     }
     var lastFeedback by remember(block) { mutableStateOf<String?>(null) }
     val selected = block.items.filterIndexed { index, _ -> marks[index] == true }.map { it.label }
@@ -652,11 +810,20 @@ private fun EtaChecklistBlock(block: EtaUiBlock.Checklist, onAction: (String) ->
                 EtaUiCheckRow(
                     label = item.label,
                     checked = marks[index] == true,
-                    onClick = { marks[index] = marks[index] != true },
+                    onClick = {
+                        marks[index] = marks[index] != true
+                        if (storageKey != null) {
+                            repository.saveChecklistStates(storageKey, currentChecklistStates())
+                        }
+                    },
                 )
             }
         }
         EtaUiSubmitPill(label = block.submitLabel, enabled = selected.isNotEmpty()) {
+            if (storageKey != null) {
+                repository.saveChecklistStates(storageKey, currentChecklistStates())
+                repository.markSubmitted(storageKey)
+            }
             lastFeedback = "已确认 ${selected.size} 项"
             onAction(buildEtaUiChecklistMessage(selected))
         }
