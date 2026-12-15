@@ -57,7 +57,7 @@ internal sealed interface DebianInstallResult {
     data object RootUnavailable : DebianInstallResult
     data object BusyBoxUnavailable : DebianInstallResult
     data object EnvironmentUnavailable : DebianInstallResult
-    data class Failed(val stage: DebianInstallStage, val code: String? = null, val message: String? = null) : DebianInstallResult
+    data class Failed(val stage: DebianInstallStage, val code: String? = null, val message: String? = null, val exitCode: Int? = null, val detailLog: String? = null) : DebianInstallResult
 }
 
 /** 下载固定版本的 Debian glibc rootfs；Android 内核、挂载和会话仍由 Eta 复用。 */
@@ -127,8 +127,9 @@ internal class DebianEnvironmentInstaller(
             if (!downloaded) return@withContext DebianInstallResult.Failed(DebianInstallStage.DOWNLOADING)
             coroutineContext.ensureActive()
             onProgress(DebianInstallProgress(DebianInstallStage.EXTRACTING))
-            if (!installRootfs(artifact, archive, rootfs)) {
-                return@withContext DebianInstallResult.Failed(DebianInstallStage.EXTRACTING)
+            val result = installRootfs(artifact, archive, rootfs)
+            if (result.exitCode != 0) {
+                return@withContext DebianInstallResult.Failed(DebianInstallStage.EXTRACTING, exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null })
             }
         } catch (failure: RootlessInstallFailure) {
             return@withContext DebianInstallResult.Failed(DebianInstallStage.EXTRACTING, failure.code, failure.message)
@@ -163,19 +164,23 @@ internal class DebianEnvironmentInstaller(
             }
             return@withContext DebianInstallResult.Failed(
                 DebianInstallStage.INSTALLING_TOOLS, code, context.getString(messageRes),
+                exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null },
             )
         }
         onProgress(DebianInstallProgress(DebianInstallStage.COMPLETE))
         DebianInstallResult.ToolsInstalled(readInstalledVersion(rootfs) ?: DEBIAN_VERSION)
     }
 
-    private suspend fun preflightFailure(): DebianInstallResult? = when (runPreflight().exitCode) {
+    private suspend fun preflightFailure(): DebianInstallResult? {
+        val result = runPreflight()
+        return when (result.exitCode) {
         0 -> null
         PREFLIGHT_ROOT_UNAVAILABLE -> DebianInstallResult.RootUnavailable
         PREFLIGHT_BUSYBOX_UNAVAILABLE, PREFLIGHT_BUSYBOX_INCOMPLETE ->
             DebianInstallResult.BusyBoxUnavailable
         PREFLIGHT_ENVIRONMENT_UNAVAILABLE -> DebianInstallResult.EnvironmentUnavailable
-        else -> DebianInstallResult.Failed(DebianInstallStage.CHECKING)
+        else -> DebianInstallResult.Failed(DebianInstallStage.CHECKING, exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null })
+        }
     }
 
     private suspend fun runPreflight(): InstallerCommandResult {
@@ -199,11 +204,12 @@ internal class DebianEnvironmentInstaller(
         return InstallerShellRunner.run(command, 15, TerminalEnvironment.ANDROID)
     }
 
-    private suspend fun installRootfs(artifact: VerifiedArtifact, archive: File, rootfs: File): Boolean {
+    private suspend fun installRootfs(artifact: VerifiedArtifact, archive: File, rootfs: File): InstallerCommandResult {
         if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
-            return RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.DEBIAN)
+            val installed = RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.DEBIAN)
+            return InstallerCommandResult(if (installed) 0 else 1, "")
         }
-        val parent = rootfs.parentFile ?: return false
+        val parent = rootfs.parentFile ?: return InstallerCommandResult(-1, "")
         val temporaryRootfs = File(parent, STAGING_DIRECTORY_NAME)
         val markerBody = "version=${artifact.version}\\ndistribution=debian\\nsha256=${artifact.sha256}\\n"
         val command = """
@@ -255,7 +261,7 @@ internal class DebianEnvironmentInstaller(
             "Debian environment action=extract outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
-        return result.exitCode == 0
+        return result
     }
 
     private suspend fun installCommonTools(rootfs: File): InstallerCommandResult {

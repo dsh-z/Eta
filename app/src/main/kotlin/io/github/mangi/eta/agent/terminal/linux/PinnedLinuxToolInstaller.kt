@@ -77,7 +77,12 @@ internal class PinnedLinuxToolInstaller(
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
-        return result.exitCode == 0
+        if (result.exitCode != 0) {
+            throw IOException(
+                "Managed Linux tool activation failed: exitCode=${result.exitCode}; detail=${result.tailLog()}",
+            )
+        }
+        return true
     }
 
     private suspend fun activateRootless(tool: ManagedLinuxTool, artifact: VerifiedArtifact, archive: File, rootfs: File): Boolean =

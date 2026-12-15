@@ -1115,6 +1115,11 @@
   <string name="linux_space_remaining">剩餘 %1$s</string>
   <string name="linux_progress_percent">%1$s · %2$d%%</string>
   <string name="linux_tool_progress_percent">%1$s · %2$s %3$d%%</string>
+  <string name="linux_progress_with_rate">%1$s (%2$s · ~%3$s)</string>
+  <string name="linux_install_exit_code">退出碼 %1$d</string>
+  <string name="linux_install_error_detail_title">失敗日誌詳情</string>
+  <string name="linux_copy_error_detail">複製詳情</string>
+  <string name="linux_error_detail_copied">已複製失敗詳情</string>
   <string name="linux_tool">工具</string>
   <string name="linux_already_ready">Linux 工具環境已就緒</string>
   <string name="linux_base_install_complete">Alpine %1$s 基礎環境安裝完成</string>

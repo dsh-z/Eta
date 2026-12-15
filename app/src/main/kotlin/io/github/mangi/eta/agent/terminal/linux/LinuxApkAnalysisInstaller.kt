@@ -39,7 +39,12 @@ internal sealed interface ApkAnalysisInstallResult {
     data object EnvironmentNotReady : ApkAnalysisInstallResult
     data class InsufficientSpace(val requiredBytes: Long, val availableBytes: Long) : ApkAnalysisInstallResult
     data object Installed : ApkAnalysisInstallResult
-    data class Failed(val stage: ApkAnalysisInstallStage) : ApkAnalysisInstallResult
+    data class Failed(
+        val stage: ApkAnalysisInstallStage,
+        val exitCode: Int? = null,
+        val detailLog: String? = null,
+        val message: String? = null,
+    ) : ApkAnalysisInstallResult
 }
 
 internal fun linuxApkAnalysisReady(rootfs: File): Boolean {
@@ -63,6 +68,7 @@ internal class LinuxApkAnalysisInstaller(
     private val artifactDownloader: VerifiedArtifactDownloader = VerifiedArtifactDownloader(),
 ) {
     private val rootfs = LinuxEnvironmentPaths.rootfsDir(context, distribution)
+    private var lastCommandFailure: ApkAnalysisInstallResult.Failed? = null
 
     fun isReady(): Boolean = linuxApkAnalysisReady(rootfs)
 
@@ -96,6 +102,7 @@ internal class LinuxApkAnalysisInstaller(
         }
 
         val downloadedArtifacts = linkedMapOf<VerifiedArtifact, File>()
+        lastCommandFailure = null
         for (artifact in ARTIFACTS) {
             coroutineContext.ensureActive()
             val target = File(AlpineEnvironmentPaths.artifactDir(context), artifact.fileName)
@@ -106,7 +113,7 @@ internal class LinuxApkAnalysisInstaller(
                     totalBytes = artifact.sizeBytes,
                 ),
             )
-            val downloaded = artifactDownloader.download(artifact, target) { downloadedBytes, totalBytes ->
+            val downloaded = try { artifactDownloader.download(artifact, target) { downloadedBytes, totalBytes ->
                 onProgress(
                     ApkAnalysisInstallProgress(
                         stage = ApkAnalysisInstallStage.DOWNLOADING,
@@ -115,6 +122,8 @@ internal class LinuxApkAnalysisInstaller(
                         totalBytes = totalBytes,
                     ),
                 )
+            } } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+                return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.DOWNLOADING, message = error.message)
             }
             if (!downloaded) {
                 return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.DOWNLOADING)
@@ -125,20 +134,23 @@ internal class LinuxApkAnalysisInstaller(
         coroutineContext.ensureActive()
         onProgress(ApkAnalysisInstallProgress(ApkAnalysisInstallStage.PREPARING))
         val staging = AlpineEnvironmentPaths.profileStagingDir(context, PROFILE_ID)
-        if (!prepareStaging(staging, downloadedArtifacts)) {
+        val prepared = try { prepareStaging(staging, downloadedArtifacts) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+            return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.PREPARING, message = error.message)
+        }
+        if (!prepared) {
             return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.PREPARING)
         }
 
         coroutineContext.ensureActive()
         onProgress(ApkAnalysisInstallProgress(ApkAnalysisInstallStage.INSTALLING_JAVA))
         if (!installJava(rootfs)) {
-            return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.INSTALLING_JAVA)
+            return@withContext lastCommandFailure ?: ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.INSTALLING_JAVA)
         }
 
         coroutineContext.ensureActive()
         onProgress(ApkAnalysisInstallProgress(ApkAnalysisInstallStage.ACTIVATING))
         if (!activateStaging(rootfs, staging)) {
-            return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.ACTIVATING)
+            return@withContext lastCommandFailure ?: ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.ACTIVATING)
         }
 
         coroutineContext.ensureActive()
@@ -147,7 +159,7 @@ internal class LinuxApkAnalysisInstaller(
             if (!rollback(rootfs)) {
                 AndroidAgentLogger.warn("APK analysis profile action=rollback outcome=failed")
             }
-            return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.VERIFYING)
+            return@withContext lastCommandFailure ?: ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.VERIFYING)
         }
 
         cleanupAfterSuccess(rootfs, downloadedArtifacts.values)
@@ -216,17 +228,27 @@ internal class LinuxApkAnalysisInstaller(
     }
 
     private suspend fun installJava(rootfs: File): Boolean {
-        val result = InstallerShellRunner.run(
+        val result = try { InstallerShellRunner.run(
             command = linuxApkJavaInstallCommand(distribution),
             timeoutSeconds = 900,
             environment = distribution.terminalEnvironment,
             linuxRootfsPath = rootfs.absolutePath,
-        )
+        ) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.INSTALLING_JAVA, message = error.message)
+            return false
+        }
         AndroidAgentLogger.info(
             "APK analysis profile action=install_java " +
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
+        if (result.exitCode != 0) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(
+                ApkAnalysisInstallStage.INSTALLING_JAVA,
+                exitCode = result.exitCode,
+                detailLog = result.tailLog().ifBlank { null },
+            )
+        }
         return result.exitCode == 0
     }
 
@@ -234,15 +256,25 @@ internal class LinuxApkAnalysisInstaller(
         if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
             return activateRootless(rootfs, staging)
         }
-        val result = InstallerShellRunner.run(
+        val result = try { InstallerShellRunner.run(
             command = apkAnalysisActivationCommand(rootfs, staging),
             timeoutSeconds = 60,
             environment = TerminalEnvironment.ANDROID,
-        )
+        ) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.ACTIVATING, message = error.message)
+            return false
+        }
         AndroidAgentLogger.info(
             "APK analysis profile action=activate " +
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} exitCode=${result.exitCode}",
         )
+        if (result.exitCode != 0) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(
+                ApkAnalysisInstallStage.ACTIVATING,
+                exitCode = result.exitCode,
+                detailLog = result.tailLog().ifBlank { null },
+            )
+        }
         return result.exitCode == 0
     }
 
@@ -262,17 +294,27 @@ internal class LinuxApkAnalysisInstaller(
             ETA_APK_ANALYSIS_EOF
             chmod 0644 /${AlpineEnvironmentPaths.APK_ANALYSIS_MARKER} || exit 86
         """.trimIndent()
-        val result = InstallerShellRunner.run(
+        val result = try { InstallerShellRunner.run(
             command = command,
             timeoutSeconds = 90,
             environment = distribution.terminalEnvironment,
             linuxRootfsPath = rootfs.absolutePath,
-        )
+        ) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.VERIFYING, message = error.message)
+            return false
+        }
         AndroidAgentLogger.info(
             "APK analysis profile action=verify " +
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
+        if (result.exitCode != 0) {
+            lastCommandFailure = ApkAnalysisInstallResult.Failed(
+                ApkAnalysisInstallStage.VERIFYING,
+                exitCode = result.exitCode,
+                detailLog = result.tailLog().ifBlank { null },
+            )
+        }
         return result.exitCode == 0
     }
 
@@ -409,7 +451,7 @@ internal class LinuxApkAnalysisInstaller(
                     AndroidAgentLogger.warn("APK analysis profile action=rollback backend=proot outcome=failed step=remove_marker")
                     ok = false
                 }
-            } catch (error: Exception) {
+        } catch (error: Exception) {
                 AndroidAgentLogger.warn(
                     "APK analysis profile action=rollback backend=proot outcome=failed " +
                         "errorType=${error.safeLogType()}",

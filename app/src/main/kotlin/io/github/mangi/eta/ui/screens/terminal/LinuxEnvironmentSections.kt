@@ -1,16 +1,28 @@
 package io.github.mangi.eta.ui.screens.terminal
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.draw.clip
+import android.widget.Toast
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.LinuxExecutionBackend
@@ -36,7 +48,10 @@ internal fun LinuxEnvironmentStatusCard(
     onAction: () -> Unit,
     cancelText: String? = null,
     onCancel: (() -> Unit)? = null,
+    errorDetail: String? = null,
 ) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     Card(
         modifier = Modifier
             .padding(horizontal = 12.dp)
@@ -72,6 +87,38 @@ internal fun LinuxEnvironmentStatusCard(
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
+            }
+            errorDetail?.takeIf { it.isNotBlank() }?.let { detail ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(text = stringResource(R.string.linux_install_error_detail_title), style = MiuixTheme.textStyles.footnote1)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MiuixTheme.colorScheme.surfaceVariant),
+                    ) {
+                        SelectionContainer {
+                            Text(
+                                text = detail,
+                                style = MiuixTheme.textStyles.footnote1,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .heightIn(max = 140.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(10.dp),
+                            )
+                        }
+                    }
+                    TextButton(
+                        text = stringResource(R.string.linux_copy_error_detail),
+                        onClick = {
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(detail))
+                            Toast.makeText(context, context.getString(R.string.linux_error_detail_copied), Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.textButtonColors(),
+                    )
+                }
             }
             if (busy && cancelText != null && onCancel != null) {
                 TextButton(

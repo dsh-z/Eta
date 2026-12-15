@@ -1148,6 +1148,11 @@
   <string name="linux_space_remaining">%1$s free</string>
   <string name="linux_progress_percent">%1$s · %2$d%%</string>
   <string name="linux_tool_progress_percent">%1$s · %2$s %3$d%%</string>
+  <string name="linux_progress_with_rate">%1$s (%2$s · ~%3$s)</string>
+  <string name="linux_install_exit_code">Exit code %1$d</string>
+  <string name="linux_install_error_detail_title">Error details</string>
+  <string name="linux_copy_error_detail">Copy details</string>
+  <string name="linux_error_detail_copied">Error details copied</string>
   <string name="linux_tool">Tool</string>
   <string name="linux_already_ready">The Linux tool environment is ready</string>
   <string name="linux_base_install_complete">Alpine %1$s base installed</string>

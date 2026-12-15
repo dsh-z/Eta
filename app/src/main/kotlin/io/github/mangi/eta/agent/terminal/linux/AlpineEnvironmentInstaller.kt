@@ -55,7 +55,7 @@ internal sealed interface AlpineInstallResult {
     data object RootUnavailable : AlpineInstallResult
     data object BusyBoxUnavailable : AlpineInstallResult
     data object EnvironmentUnavailable : AlpineInstallResult
-    data class Failed(val stage: AlpineInstallStage, val code: String? = null, val message: String? = null) : AlpineInstallResult
+    data class Failed(val stage: AlpineInstallStage, val code: String? = null, val message: String? = null, val exitCode: Int? = null, val detailLog: String? = null) : AlpineInstallResult
 }
 
 /**
@@ -133,8 +133,9 @@ internal class AlpineEnvironmentInstaller(
             if (!downloaded) return@withContext AlpineInstallResult.Failed(AlpineInstallStage.DOWNLOADING)
             coroutineContext.ensureActive()
             onProgress(AlpineInstallProgress(AlpineInstallStage.EXTRACTING))
-            if (!installRootfs(artifact, archive, rootfs)) {
-                return@withContext AlpineInstallResult.Failed(AlpineInstallStage.EXTRACTING)
+            val result = installRootfs(artifact, archive, rootfs)
+            if (result.exitCode != 0) {
+                return@withContext AlpineInstallResult.Failed(AlpineInstallStage.EXTRACTING, exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null })
             }
         } catch (failure: RootlessInstallFailure) {
             return@withContext AlpineInstallResult.Failed(AlpineInstallStage.EXTRACTING, failure.code, failure.message)
@@ -164,20 +165,24 @@ internal class AlpineEnvironmentInstaller(
         onProgress(AlpineInstallProgress(AlpineInstallStage.CHECKING))
         preflightFailure()?.let { return@withContext it }
         onProgress(AlpineInstallProgress(AlpineInstallStage.INSTALLING_TOOLS))
-        if (!installCommonTools(rootfs)) {
-            return@withContext AlpineInstallResult.Failed(AlpineInstallStage.INSTALLING_TOOLS)
+        val result = installCommonTools(rootfs)
+        if (result.exitCode != 0) {
+            return@withContext AlpineInstallResult.Failed(AlpineInstallStage.INSTALLING_TOOLS, exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null })
         }
         onProgress(AlpineInstallProgress(AlpineInstallStage.COMPLETE))
         AlpineInstallResult.ToolsInstalled(readInstalledVersion(rootfs) ?: ALPINE_VERSION)
     }
 
-    private suspend fun preflightFailure(): AlpineInstallResult? = when (runPreflight().exitCode) {
+    private suspend fun preflightFailure(): AlpineInstallResult? {
+        val result = runPreflight()
+        return when (result.exitCode) {
         0 -> null
         PREFLIGHT_ROOT_UNAVAILABLE -> AlpineInstallResult.RootUnavailable
         PREFLIGHT_BUSYBOX_UNAVAILABLE, PREFLIGHT_BUSYBOX_INCOMPLETE ->
             AlpineInstallResult.BusyBoxUnavailable
         PREFLIGHT_ENVIRONMENT_UNAVAILABLE -> AlpineInstallResult.EnvironmentUnavailable
-        else -> AlpineInstallResult.Failed(AlpineInstallStage.CHECKING)
+        else -> AlpineInstallResult.Failed(AlpineInstallStage.CHECKING, exitCode = result.exitCode, detailLog = result.tailLog().ifBlank { null })
+        }
     }
 
     private suspend fun runPreflight(): InstallerCommandResult {
@@ -215,11 +220,12 @@ internal class AlpineEnvironmentInstaller(
         artifact: VerifiedArtifact,
         archive: File,
         rootfs: File,
-    ): Boolean {
+    ): InstallerCommandResult {
         if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
-            return RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.ALPINE)
+            val installed = RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.ALPINE)
+            return InstallerCommandResult(if (installed) 0 else 1, "")
         }
-        val parent = rootfs.parentFile ?: return false
+        val parent = rootfs.parentFile ?: return InstallerCommandResult(-1, "")
         val temporaryRootfs = File(parent, STAGING_DIRECTORY_NAME)
         val markerBody = "version=${artifact.version}\\nsha256=${artifact.sha256}\\n"
         val command = """
@@ -270,10 +276,10 @@ internal class AlpineEnvironmentInstaller(
             "Alpine environment action=extract outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
-        return result.exitCode == 0
+        return result
     }
 
-    private suspend fun installCommonTools(rootfs: File): Boolean {
+    private suspend fun installCommonTools(rootfs: File): InstallerCommandResult {
         val packages = AGENT_PACKAGES.joinToString(" ")
         val command = """
             mkdir -p /usr/local/bin || exit 70
@@ -299,7 +305,7 @@ internal class AlpineEnvironmentInstaller(
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
-        return result.exitCode == 0
+        return result
     }
 
     private fun readInstalledVersion(rootfs: File): String? =
@@ -446,7 +452,13 @@ internal class AlpineEnvironmentInstaller(
 internal data class InstallerCommandResult(
     val exitCode: Int,
     val output: String,
-)
+) {
+    fun tailLog(maxLines: Int = 8, maxChars: Int = 600): String {
+        if (maxLines <= 0 || maxChars <= 0) return ""
+        val tail = output.trim().lineSequence().filter { it.isNotBlank() }.toList().takeLast(maxLines).joinToString("\n")
+        return if (tail.length > maxChars) "…" + tail.takeLast(maxChars) else tail
+    }
+}
 
 internal object InstallerShellRunner {
     private const val MAX_OUTPUT_BYTES = 64 * 1024

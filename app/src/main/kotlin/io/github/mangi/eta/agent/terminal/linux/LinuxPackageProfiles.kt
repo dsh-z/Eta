@@ -3,6 +3,7 @@ package io.github.mangi.eta.agent.terminal.linux
 import android.content.Context
 import io.github.mangi.eta.core.AndroidAgentLogger
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -29,7 +30,12 @@ internal sealed interface PackageProfileInstallResult {
     /** 依赖的 profile 尚未安装，按依赖链先装它。 */
     data class DependencyMissing(val profileId: String) : PackageProfileInstallResult
     data object Installed : PackageProfileInstallResult
-    data class Failed(val stage: PackageProfileInstallStage) : PackageProfileInstallResult
+    data class Failed(
+        val stage: PackageProfileInstallStage,
+        val exitCode: Int? = null,
+        val detailLog: String? = null,
+        val message: String? = null,
+    ) : PackageProfileInstallResult
 }
 
 internal data class LinuxPackageSpec(
@@ -176,15 +182,19 @@ internal class LinuxPackageProfileInstaller(
         }
         onProgress(PackageProfileInstallProgress(PackageProfileInstallStage.INSTALLING))
         if (spec.packages.isNotEmpty()) {
-            val installResult = InstallerShellRunner.run(
+            val installResult = try { InstallerShellRunner.run(
                 command = "$packageHelper install ${spec.packages.joinToString(" ")}",
                 timeoutSeconds = INSTALL_TIMEOUT_SECONDS,
                 environment = distribution.terminalEnvironment,
                 linuxRootfsPath = rootfs.absolutePath,
-            )
+            ) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+                return@withContext PackageProfileInstallResult.Failed(PackageProfileInstallStage.INSTALLING, message = error.message)
+            }
             if (installResult.exitCode != 0) {
                 return@withContext PackageProfileInstallResult.Failed(
                     PackageProfileInstallStage.INSTALLING,
+                    exitCode = installResult.exitCode,
+                    detailLog = installResult.tailLog().ifBlank { null },
                 )
             }
         }
@@ -197,19 +207,25 @@ internal class LinuxPackageProfileInstaller(
             append("ETA_PROFILE_EOF\n")
             append("chmod 0644 /").append(profile.markerName).append(" || exit 71")
         }
-        val result = InstallerShellRunner.run(
+        val result = try { InstallerShellRunner.run(
             command = activateCommand,
             timeoutSeconds = INSTALL_TIMEOUT_SECONDS,
             environment = distribution.terminalEnvironment,
             linuxRootfsPath = rootfs.absolutePath,
-        )
+        ) } catch (cancellation: CancellationException) { throw cancellation } catch (error: Exception) {
+            return@withContext PackageProfileInstallResult.Failed(PackageProfileInstallStage.INSTALLING, message = error.message)
+        }
         AndroidAgentLogger.info(
             "Package profile action=activate distribution=${distribution.wireName} profile=${profile.id} " +
                 "outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
                 "exitCode=${result.exitCode} outputChars=${result.output.length}",
         )
         if (result.exitCode != 0) {
-            return@withContext PackageProfileInstallResult.Failed(PackageProfileInstallStage.INSTALLING)
+            return@withContext PackageProfileInstallResult.Failed(
+                PackageProfileInstallStage.INSTALLING,
+                exitCode = result.exitCode,
+                detailLog = result.tailLog().ifBlank { null },
+            )
         }
 
         onProgress(PackageProfileInstallProgress(PackageProfileInstallStage.COMPLETE))

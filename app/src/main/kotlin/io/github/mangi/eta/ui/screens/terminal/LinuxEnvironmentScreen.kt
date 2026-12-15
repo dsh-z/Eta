@@ -52,6 +52,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -153,6 +154,7 @@ internal fun LinuxEnvironmentScreen(
     var debianProgress by remember { mutableStateOf<DebianInstallProgress?>(null) }
     var profileProgressSummary by remember { mutableStateOf<String?>(null) }
     var resultMessage by remember { mutableStateOf<String?>(null) }
+    var resultDetailLog by remember { mutableStateOf<String?>(null) }
     var profileReady by remember(selectedDistribution, backend) {
         mutableStateOf(packageProfileUis.associate { it.target to profileInstallers.getValue(it.target).isReady() })
     }
@@ -160,6 +162,17 @@ internal fun LinuxEnvironmentScreen(
         mutableStateOf(apkAnalysisInstaller.isReady())
     }
     var apkAnalysisProgress by remember { mutableStateOf<ApkAnalysisInstallProgress?>(null) }
+    val downloadRateTracker = remember { DownloadRateTracker() }
+    var downloadMetrics by remember { mutableStateOf<DownloadTransferMetrics?>(null) }
+    var trackedStage by remember { mutableStateOf<Any?>(null) }
+    fun trackDownload(stage: Any, downloaded: Long, total: Long) {
+        if (stage != trackedStage || total <= 0L) {
+            downloadRateTracker.reset()
+            trackedStage = stage
+            downloadMetrics = null
+        }
+        downloadMetrics = downloadRateTracker.update(downloaded, total)
+    }
     val selectedBaseReady = when (selectedDistribution) {
         LinuxDistribution.ALPINE -> status.state != AlpineEnvironmentState.NOT_INSTALLED
         LinuxDistribution.DEBIAN -> debianStatus.state != DebianEnvironmentState.NOT_INSTALLED
@@ -179,24 +192,39 @@ internal fun LinuxEnvironmentScreen(
                     runCatching { cleanupLinuxInstallArtifacts(appContext.filesDir, appContext.cacheDir) }
                 }
                 withContext(NonCancellable) {
+                    downloadRateTracker.reset()
+                    downloadMetrics = null
                     progress = null
                     debianProgress = null
                     profileProgressSummary = null
                     apkAnalysisProgress = null
                     // 取消属于用户预期操作，提示为已取消而不是异常报错。
                     resultMessage = appContext.getString(R.string.linux_installation_cancelled)
+                    resultDetailLog = null
                 }
                 throw e
+            } catch (e: Throwable) {
+                val feedback = e.toUiFeedback(appContext)
+                resultMessage = feedback.message
+                resultDetailLog = feedback.detailLog
             } finally {
                 progress = null
                 debianProgress = null
                 profileProgressSummary = null
                 apkAnalysisProgress = null
                 busyTarget = null
+                downloadRateTracker.reset()
+                trackedStage = null
+                downloadMetrics = null
                 activeInstallJob = null
                 cancelRequested = false
             }
         }
+        downloadRateTracker.reset()
+        trackedStage = null
+        downloadMetrics = null
+        resultMessage = null
+        resultDetailLog = null
         if (backend == LinuxExecutionBackend.PROOT) {
             requestExecutionNotifications()
             activeInstallJob = coroutineScope.launchForegroundExecution(
@@ -218,15 +246,18 @@ internal fun LinuxEnvironmentScreen(
         if (busyTarget != null || requiresRoot) return
         busyTarget = InstallTarget.BASE
         resultMessage = null
+        resultDetailLog = null
         launchInstallation {
-            resultMessage = when (selectedDistribution) {
+            val feedback = when (selectedDistribution) {
                 LinuxDistribution.ALPINE -> installer.installBase { update ->
-                    withContext(Dispatchers.Main.immediate) { progress = update }
-                }.toMessage(context)
+                    withContext(Dispatchers.Main.immediate) { trackDownload(update.stage, update.downloadedBytes, update.totalBytes); progress = update }
+                }.toFeedback(context)
                 LinuxDistribution.DEBIAN -> debianInstaller.installBase { update ->
-                    withContext(Dispatchers.Main.immediate) { debianProgress = update }
-                }.toMessage(context)
+                    withContext(Dispatchers.Main.immediate) { trackDownload(update.stage, update.downloadedBytes, update.totalBytes); debianProgress = update }
+                }.toFeedback(context)
             }
+            resultMessage = feedback.message
+            resultDetailLog = feedback.detailLog
             status = installer.status()
             debianStatus = debianInstaller.status()
             progress = null
@@ -239,15 +270,18 @@ internal fun LinuxEnvironmentScreen(
         if (busyTarget != null || requiresRoot) return
         busyTarget = InstallTarget.TOOLS
         resultMessage = null
+        resultDetailLog = null
         launchInstallation {
-            resultMessage = when (selectedDistribution) {
+            val feedback = when (selectedDistribution) {
                 LinuxDistribution.ALPINE -> installer.installTools { update ->
-                    withContext(Dispatchers.Main.immediate) { progress = update }
-                }.toMessage(context)
+                    withContext(Dispatchers.Main.immediate) { trackDownload(update.stage, update.downloadedBytes, update.totalBytes); progress = update }
+                }.toFeedback(context)
                 LinuxDistribution.DEBIAN -> debianInstaller.installTools { update ->
-                    withContext(Dispatchers.Main.immediate) { debianProgress = update }
-                }.toMessage(context)
+                    withContext(Dispatchers.Main.immediate) { trackDownload(update.stage, update.downloadedBytes, update.totalBytes); debianProgress = update }
+                }.toFeedback(context)
             }
+            resultMessage = feedback.message
+            resultDetailLog = feedback.detailLog
             status = installer.status()
             debianStatus = debianInstaller.status()
             profileReady = packageProfileUis.associate {
@@ -271,10 +305,10 @@ internal fun LinuxEnvironmentScreen(
             }
             val activeProgress = when (busyTarget) {
                 InstallTarget.BASE, InstallTarget.TOOLS -> when (selectedDistribution) {
-                    LinuxDistribution.ALPINE -> progress?.summary(context)
-                    LinuxDistribution.DEBIAN -> debianProgress?.summary(context)
+                    LinuxDistribution.ALPINE -> progress?.summary(context, downloadMetrics)
+                    LinuxDistribution.DEBIAN -> debianProgress?.summary(context, downloadMetrics)
                 }
-                InstallTarget.APK_ANALYSIS -> apkAnalysisProgress?.summary(context)
+                InstallTarget.APK_ANALYSIS -> apkAnalysisProgress?.summary(context, downloadMetrics)
                 else -> profileProgressSummary
             }
             LinuxEnvironmentStatusCard(
@@ -296,6 +330,7 @@ internal fun LinuxEnvironmentScreen(
                 },
                 busy = busyTarget != null,
                 message = resultMessage,
+                errorDetail = resultDetailLog,
                 actionText = when {
                     requiresRoot -> stringResource(R.string.capability_enhancements)
                     selectedToolsReady -> null
@@ -329,6 +364,7 @@ internal fun LinuxEnvironmentScreen(
                 onDistributionSelected = { distribution ->
                     if (busyTarget == null && distribution != selectedDistribution) {
                         resultMessage = null
+                        resultDetailLog = null
                         coroutineScope.launch { LinuxEnvironmentSettingsRepository.select(distribution) }
                     }
                 },
@@ -337,6 +373,7 @@ internal fun LinuxEnvironmentScreen(
                         (selectedBackend == LinuxExecutionBackend.PROOT || capabilities.root.isGranted)
                     ) {
                         resultMessage = null
+                        resultDetailLog = null
                         coroutineScope.launch {
                             LinuxEnvironmentSettingsRepository.selectBackend(selectedDistribution, selectedBackend)
                         }
@@ -414,19 +451,23 @@ internal fun LinuxEnvironmentScreen(
                             if (busyTarget == null && !ready) {
                                 busyTarget = profileUi.target
                                 resultMessage = null
+                                resultDetailLog = null
                                 val profileTitle = context.getString(profileUi.titleRes)
                                 launchInstallation {
                                     val profileInstaller = profileInstallers.getValue(profileUi.target)
                                     val result = profileInstaller.install { update ->
                                         withContext(Dispatchers.Main.immediate) {
-                                            profileProgressSummary = update.summary(context, profileTitle)
+                                            trackDownload(update.stage, update.downloadedBytes, update.totalBytes)
+                                            profileProgressSummary = update.summary(context, profileTitle, downloadMetrics)
                                         }
                                     }
                                     profileReady = profileReady +
                                         (profileUi.target to profileInstaller.isReady())
                                     profileProgressSummary = null
                                     busyTarget = null
-                                    resultMessage = result.toMessage(context, profileTitle)
+                                    val feedback = result.toFeedback(context, profileTitle)
+                                    resultMessage = feedback.message
+                                    resultDetailLog = feedback.detailLog
                                 }
                             }
                         }
@@ -446,7 +487,7 @@ internal fun LinuxEnvironmentScreen(
                         )
                     }
 
-                    val apkSummary = apkAnalysisProgress?.summary(context) ?: if (apkAnalysisReady) {
+                    val apkSummary = apkAnalysisProgress?.summary(context, downloadMetrics) ?: if (apkAnalysisReady) {
                         context.getString(R.string.linux_apk_tools_ready)
                     } else {
                         context.getString(R.string.linux_apk_tools_summary)
@@ -461,16 +502,20 @@ internal fun LinuxEnvironmentScreen(
                         if (busyTarget == null && !apkAnalysisReady) {
                             busyTarget = InstallTarget.APK_ANALYSIS
                             resultMessage = null
+                            resultDetailLog = null
                             launchInstallation {
                                 val result = apkAnalysisInstaller.install { update ->
                                     withContext(Dispatchers.Main.immediate) {
+                                        trackDownload(update.stage, update.downloadedBytes, update.totalBytes)
                                         apkAnalysisProgress = update
                                     }
                                 }
                                 apkAnalysisReady = apkAnalysisInstaller.isReady()
                                 apkAnalysisProgress = null
                                 busyTarget = null
-                                resultMessage = result.toMessage(context)
+                                val feedback = result.toFeedback(context)
+                                resultMessage = feedback.message
+                                resultDetailLog = feedback.detailLog
                             }
                         }
                     }
@@ -684,31 +729,34 @@ private fun String.isIncompleteCacheName(): Boolean =
         endsWith(".tmp", ignoreCase = true) ||
         endsWith(".download", ignoreCase = true)
 
-private fun AlpineInstallProgress.summary(context: Context): String {
+private fun AlpineInstallProgress.summary(context: Context, metrics: DownloadTransferMetrics? = null): String {
     val stageName = stage.displayName(context)
     if (stage != AlpineInstallStage.DOWNLOADING || totalBytes <= 0L) {
         return stageName
     }
     val percent = (downloadedBytes * 100L / totalBytes).coerceIn(0L, 100L)
-    return context.getString(R.string.linux_progress_percent, stageName, percent)
+    val base = context.getString(R.string.linux_progress_percent, stageName, percent)
+    return metrics?.let { context.getString(R.string.linux_progress_with_rate, base, formatTransferRate(it.bytesPerSec), formatEta(it.etaSeconds)) } ?: base
 }
 
-private fun DebianInstallProgress.summary(context: Context): String {
+private fun DebianInstallProgress.summary(context: Context, metrics: DownloadTransferMetrics? = null): String {
     val stageName = stage.displayName(context)
     if (stage != DebianInstallStage.DOWNLOADING || totalBytes <= 0L) return stageName
     val percent = (downloadedBytes * 100L / totalBytes).coerceIn(0L, 100L)
-    return context.getString(R.string.linux_progress_percent, stageName, percent)
+    val base = context.getString(R.string.linux_progress_percent, stageName, percent)
+    return metrics?.let { context.getString(R.string.linux_progress_with_rate, base, formatTransferRate(it.bytesPerSec), formatEta(it.etaSeconds)) } ?: base
 }
 
-private fun PackageProfileInstallProgress.summary(context: Context, profileTitle: String): String =
+private fun PackageProfileInstallProgress.summary(context: Context, profileTitle: String, metrics: DownloadTransferMetrics? = null): String =
     when (stage) {
         PackageProfileInstallStage.CHECKING -> context.getString(R.string.linux_profile_stage_checking)
         PackageProfileInstallStage.DOWNLOADING -> if (totalBytes > 0L) {
-            context.getString(
+            val base = context.getString(
                 R.string.linux_profile_stage_downloading_percent,
                 profileTitle,
                 (downloadedBytes * 100L / totalBytes).coerceIn(0L, 100L),
             )
+            metrics?.let { context.getString(R.string.linux_progress_with_rate, base, formatTransferRate(it.bytesPerSec), formatEta(it.etaSeconds)) } ?: base
         } else {
             context.getString(R.string.linux_profile_stage_downloading, profileTitle)
         }
@@ -717,7 +765,7 @@ private fun PackageProfileInstallProgress.summary(context: Context, profileTitle
         PackageProfileInstallStage.COMPLETE -> context.getString(R.string.linux_profile_stage_complete)
     }
 
-private fun ApkAnalysisInstallProgress.summary(context: Context): String {
+private fun ApkAnalysisInstallProgress.summary(context: Context, metrics: DownloadTransferMetrics? = null): String {
     val stageName = stage.displayName(context)
     if (stage != ApkAnalysisInstallStage.DOWNLOADING || totalBytes <= 0L) {
         return stageName
@@ -730,66 +778,125 @@ private fun ApkAnalysisInstallProgress.summary(context: Context): String {
         "baksmali" -> "baksmali"
         else -> context.getString(R.string.linux_tool)
     }
-    return context.getString(R.string.linux_tool_progress_percent, stageName, name, percent)
+    val base = context.getString(R.string.linux_tool_progress_percent, stageName, name, percent)
+    return metrics?.let { context.getString(R.string.linux_progress_with_rate, base, formatTransferRate(it.bytesPerSec), formatEta(it.etaSeconds)) } ?: base
 }
 
-private fun AlpineInstallResult.toMessage(context: Context): String = when (this) {
-    AlpineInstallResult.AlreadyReady -> context.getString(R.string.linux_already_ready)
-    is AlpineInstallResult.BaseInstalled -> context.getString(R.string.linux_base_install_complete, version)
-    is AlpineInstallResult.ToolsInstalled -> context.getString(R.string.linux_install_complete, version)
-    AlpineInstallResult.BaseNotInstalled -> context.getString(R.string.linux_base_required)
-    is AlpineInstallResult.UnsupportedAbi -> context.getString(R.string.linux_unsupported_abi, abi)
-    AlpineInstallResult.RootUnavailable -> context.getString(R.string.linux_root_unavailable)
-    AlpineInstallResult.BusyBoxUnavailable -> context.getString(R.string.linux_busybox_unavailable)
-    AlpineInstallResult.EnvironmentUnavailable -> context.getString(R.string.linux_environment_unavailable)
-    is AlpineInstallResult.Failed -> message ?: context.getString(R.string.linux_stage_failed, stage.displayName(context))
+internal data class DownloadTransferMetrics(val bytesPerSec: Double, val etaSeconds: Long)
+
+internal class DownloadRateTracker(private val nowMsProvider: () -> Long = { android.os.SystemClock.elapsedRealtime() }) {
+    private var lastBytes = 0L
+    private var lastTime = 0L
+    private var smoothedRate: Double? = null
+    private var metrics: DownloadTransferMetrics? = null
+    fun reset() { lastBytes = 0L; lastTime = 0L; smoothedRate = null; metrics = null }
+    fun update(downloadedBytes: Long, totalBytes: Long): DownloadTransferMetrics? {
+        if (totalBytes <= 0L || downloadedBytes <= 0L || downloadedBytes >= totalBytes) { reset(); return null }
+        val now = nowMsProvider()
+        if (lastTime == 0L) { lastTime = now; lastBytes = downloadedBytes; return null }
+        val elapsed = now - lastTime
+        if (elapsed >= 300L) {
+            val delta = downloadedBytes - lastBytes
+            if (delta > 0L) {
+                val sample = delta * 1000.0 / elapsed
+                smoothedRate = smoothedRate?.let { it * 0.7 + sample * 0.3 } ?: sample
+                val eta = ((totalBytes - downloadedBytes) / (smoothedRate ?: sample)).toLong().coerceAtLeast(1L)
+                metrics = DownloadTransferMetrics(smoothedRate!!, eta)
+                lastBytes = downloadedBytes
+                lastTime = now
+            }
+        }
+        return metrics
+    }
 }
 
-private fun DebianInstallResult.toMessage(context: Context): String = when (this) {
-    DebianInstallResult.AlreadyReady -> context.getString(R.string.linux_debian_already_ready)
-    is DebianInstallResult.BaseInstalled -> context.getString(R.string.linux_debian_base_install_complete, version)
-    is DebianInstallResult.ToolsInstalled -> context.getString(R.string.linux_debian_install_complete, version)
-    DebianInstallResult.BaseNotInstalled -> context.getString(R.string.linux_base_required)
-    is DebianInstallResult.UnsupportedAbi -> context.getString(R.string.linux_unsupported_abi, abi)
-    DebianInstallResult.RootUnavailable -> context.getString(R.string.linux_root_unavailable)
-    DebianInstallResult.BusyBoxUnavailable -> context.getString(R.string.linux_busybox_unavailable)
-    DebianInstallResult.EnvironmentUnavailable -> context.getString(R.string.linux_environment_unavailable)
-    is DebianInstallResult.Failed -> message ?: context.getString(R.string.linux_stage_failed, stage.displayName(context))
+internal fun formatTransferRate(bytesPerSec: Double): String {
+    val divisor = if (bytesPerSec >= 1024.0 * 1024.0) 1024.0 * 1024.0 else 1024.0
+    val unit = if (divisor > 1024.0) "MB/s" else "KB/s"
+    return String.format(Locale.US, "%.1f %s", bytesPerSec / divisor, unit)
 }
 
-private fun PackageProfileInstallResult.toMessage(
+internal fun formatEta(seconds: Long): String = when {
+    seconds < 60 -> "${seconds}s"
+    seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
+    else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+}
+
+private data class InstallUiFeedback(val message: String, val detailLog: String? = null)
+
+/** 把安装过程中抛出的异常转成简洁的用户可见反馈。 */
+private fun Throwable.toUiFeedback(context: Context): InstallUiFeedback {
+    val detail = message?.trim()?.take(600)?.takeIf { it.isNotEmpty() } ?: javaClass.simpleName
+    return InstallUiFeedback(
+        message = context.getString(R.string.provider_error, detail),
+        detailLog = detail,
+    )
+}
+
+private fun AlpineInstallResult.toFeedback(context: Context): InstallUiFeedback = when (this) {
+    AlpineInstallResult.AlreadyReady -> InstallUiFeedback(context.getString(R.string.linux_already_ready))
+    is AlpineInstallResult.BaseInstalled -> InstallUiFeedback(context.getString(R.string.linux_base_install_complete, version))
+    is AlpineInstallResult.ToolsInstalled -> InstallUiFeedback(context.getString(R.string.linux_install_complete, version))
+    AlpineInstallResult.BaseNotInstalled -> InstallUiFeedback(context.getString(R.string.linux_base_required))
+    is AlpineInstallResult.UnsupportedAbi -> InstallUiFeedback(context.getString(R.string.linux_unsupported_abi, abi))
+    AlpineInstallResult.RootUnavailable -> InstallUiFeedback(context.getString(R.string.linux_root_unavailable))
+    AlpineInstallResult.BusyBoxUnavailable -> InstallUiFeedback(context.getString(R.string.linux_busybox_unavailable))
+    AlpineInstallResult.EnvironmentUnavailable -> InstallUiFeedback(context.getString(R.string.linux_environment_unavailable))
+    is AlpineInstallResult.Failed -> failedFeedback(context, message ?: context.getString(R.string.linux_stage_failed, stage.displayName(context)), exitCode, detailLog)
+}
+
+private fun failedFeedback(context: Context, message: String, exitCode: Int?, detailLog: String?) = InstallUiFeedback(
+    message = if (exitCode == null) message else "$message · ${context.getString(R.string.linux_install_exit_code, exitCode)}",
+    detailLog = detailLog,
+)
+
+private fun DebianInstallResult.toFeedback(context: Context): InstallUiFeedback = when (this) {
+    DebianInstallResult.AlreadyReady -> InstallUiFeedback(context.getString(R.string.linux_debian_already_ready))
+    is DebianInstallResult.BaseInstalled -> InstallUiFeedback(context.getString(R.string.linux_debian_base_install_complete, version))
+    is DebianInstallResult.ToolsInstalled -> InstallUiFeedback(context.getString(R.string.linux_debian_install_complete, version))
+    DebianInstallResult.BaseNotInstalled -> InstallUiFeedback(context.getString(R.string.linux_base_required))
+    is DebianInstallResult.UnsupportedAbi -> InstallUiFeedback(context.getString(R.string.linux_unsupported_abi, abi))
+    DebianInstallResult.RootUnavailable -> InstallUiFeedback(context.getString(R.string.linux_root_unavailable))
+    DebianInstallResult.BusyBoxUnavailable -> InstallUiFeedback(context.getString(R.string.linux_busybox_unavailable))
+    DebianInstallResult.EnvironmentUnavailable -> InstallUiFeedback(context.getString(R.string.linux_environment_unavailable))
+    is DebianInstallResult.Failed -> failedFeedback(context, message ?: context.getString(R.string.linux_stage_failed, stage.displayName(context)), exitCode, detailLog)
+}
+
+private fun PackageProfileInstallResult.toFeedback(
     context: Context,
     profileTitle: String,
-): String = when (this) {
+): InstallUiFeedback = when (this) {
     PackageProfileInstallResult.AlreadyReady ->
-        context.getString(R.string.linux_profile_already_ready, profileTitle)
-    PackageProfileInstallResult.EnvironmentNotReady -> context.getString(R.string.linux_base_required)
+        InstallUiFeedback(context.getString(R.string.linux_profile_already_ready, profileTitle))
+    PackageProfileInstallResult.EnvironmentNotReady -> InstallUiFeedback(context.getString(R.string.linux_base_required))
     is PackageProfileInstallResult.DependencyMissing -> {
         val dependencyTitle = packageProfileUis
             .firstOrNull { it.profile.id == profileId }
             ?.let { context.getString(it.titleRes) }
             ?: profileId
-        context.getString(R.string.linux_profile_dependency_missing, dependencyTitle)
+        InstallUiFeedback(context.getString(R.string.linux_profile_dependency_missing, dependencyTitle))
     }
     PackageProfileInstallResult.Installed ->
-        context.getString(R.string.linux_profile_installed, profileTitle)
-    is PackageProfileInstallResult.Failed -> context.getString(
+        InstallUiFeedback(context.getString(R.string.linux_profile_installed, profileTitle))
+    is PackageProfileInstallResult.Failed -> failedFeedback(context, message ?: context.getString(
         R.string.linux_profile_stage_failed,
         PackageProfileInstallProgress(stage).summary(context, profileTitle),
-    )
+    ), exitCode, detailLog)
 }
 
-private fun ApkAnalysisInstallResult.toMessage(context: Context): String = when (this) {
-    ApkAnalysisInstallResult.AlreadyReady -> context.getString(R.string.linux_apk_analysis_ready)
-    ApkAnalysisInstallResult.EnvironmentNotReady -> context.getString(R.string.linux_base_required)
+private fun ApkAnalysisInstallResult.toFeedback(context: Context): InstallUiFeedback = when (this) {
+    ApkAnalysisInstallResult.AlreadyReady -> InstallUiFeedback(context.getString(R.string.linux_apk_analysis_ready))
+    ApkAnalysisInstallResult.EnvironmentNotReady -> InstallUiFeedback(context.getString(R.string.linux_base_required))
     is ApkAnalysisInstallResult.InsufficientSpace ->
-        context.getString(
-            R.string.linux_insufficient_space,
-            requiredBytes.toReadableSize(context),
-            availableBytes.toReadableSize(context),
+        InstallUiFeedback(
+            context.getString(
+                R.string.linux_insufficient_space,
+                requiredBytes.toReadableSize(context),
+                availableBytes.toReadableSize(context),
+            ),
         )
-    ApkAnalysisInstallResult.Installed -> context.getString(R.string.linux_apk_analysis_installed)
-    is ApkAnalysisInstallResult.Failed -> context.getString(R.string.linux_apk_stage_failed, stage.displayName(context))
+    ApkAnalysisInstallResult.Installed -> InstallUiFeedback(context.getString(R.string.linux_apk_analysis_installed))
+    is ApkAnalysisInstallResult.Failed -> failedFeedback(context, message ?: context.getString(R.string.linux_apk_stage_failed, stage.displayName(context)), exitCode, detailLog)
 }
 
 private fun AlpineInstallStage.displayName(context: Context): String = context.getString(
