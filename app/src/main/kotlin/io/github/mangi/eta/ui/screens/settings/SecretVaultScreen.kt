@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,10 +57,20 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Edit
+import top.yukonga.miuix.kmp.icon.symbol.Hide
+import top.yukonga.miuix.kmp.icon.symbol.Key
+import top.yukonga.miuix.kmp.icon.symbol.Lock
+import top.yukonga.miuix.kmp.icon.symbol.Security2
+import top.yukonga.miuix.kmp.icon.symbol.Show
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -360,9 +371,21 @@ private fun InfoBadges() {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        DshTagBadge(text = "不进入常规备份", color = DshPalette.blue())
-        DshTagBadge(text = "不进入 AI 上下文", color = DshPalette.purple())
-        DshTagBadge(text = "运行时自动脱敏", color = DshPalette.green())
+        DshTagBadge(
+            text = "不进入常规备份",
+            color = DshPalette.blue(),
+            icon = MiuixIcons.Symbol.Security2,
+        )
+        DshTagBadge(
+            text = "不进入 AI 上下文",
+            color = DshPalette.purple(),
+            icon = MiuixIcons.Symbol.Lock,
+        )
+        DshTagBadge(
+            text = "运行时自动脱敏",
+            color = DshPalette.green(),
+            icon = MiuixIcons.Symbol.Key,
+        )
     }
 }
 
@@ -374,6 +397,13 @@ private fun EmptySecretVaultCard(onCreate: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentPadding = PaddingValues(16.dp),
     ) {
+        Icon(
+            painter = rememberSymbolPainter(MiuixIcons.Symbol.Key),
+            contentDescription = null,
+            tint = MiuixTheme.colorScheme.primary,
+            modifier = Modifier.size(32.dp),
+        )
+        Spacer(Modifier.height(10.dp))
         Text(
             text = "保险箱还是空的",
             style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.SemiBold),
@@ -391,6 +421,7 @@ private fun EmptySecretVaultCard(onCreate: () -> Unit) {
         DshTagBadge(
             text = "新增密钥",
             color = MiuixTheme.colorScheme.primary,
+            icon = MiuixIcons.Symbol.Add,
             onClick = onCreate,
         )
     }
@@ -414,8 +445,15 @@ private fun SecretEntryCard(
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentPadding = PaddingValues(14.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 Text(
                     text = entry.alias,
                     style = MiuixTheme.textStyles.body1.copy(
@@ -426,7 +464,6 @@ private fun SecretEntryCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(Modifier.height(3.dp))
                 Text(
                     text = "更新于 ${formatVaultTimestamp(entry.updatedAt)}",
                     fontSize = 11.5.sp,
@@ -435,10 +472,10 @@ private fun SecretEntryCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.width(8.dp))
             DshTagBadge(
                 text = if (revealedValue == null) "显示" else "隐藏",
                 color = MiuixTheme.colorScheme.primary,
+                icon = if (revealedValue == null) MiuixIcons.Symbol.Show else MiuixIcons.Symbol.Hide,
                 onClick = onToggleReveal,
             )
         }
@@ -460,14 +497,14 @@ private fun SecretEntryCard(
                 .clip(RoundedCornerShape(8.dp))
                 .background(MiuixTheme.colorScheme.surfaceContainerHigh)
                 .clickable { onToggleReveal() }
-                .padding(10.dp),
+                .padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(
                 text = "当前值",
                 fontSize = 11.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             )
-            Spacer(Modifier.height(4.dp))
             Text(
                 text = revealedValue ?: "••••••••",
                 fontSize = 13.sp,
@@ -477,7 +514,6 @@ private fun SecretEntryCard(
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(4.dp))
             Text(
                 text = when {
                     revealedValue != null -> "明文仅本次显示，离开页面后自动隐藏"
@@ -492,24 +528,31 @@ private fun SecretEntryCard(
                 },
             )
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             DshTagBadge(
                 text = "复制占位符",
                 color = DshPalette.blue(),
+                icon = MiuixIcons.Symbol.Copy,
                 onClick = onCopyPlaceholder,
             )
             DshTagBadge(
                 text = "编辑",
                 color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                icon = MiuixIcons.Symbol.Edit,
                 onClick = onEdit,
             )
-            DshTagBadge(text = "删除", color = DshPalette.red(), onClick = onDelete)
+            DshTagBadge(
+                text = "删除",
+                color = DshPalette.red(),
+                icon = MiuixIcons.Symbol.Delete,
+                onClick = onDelete,
+            )
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
             text = "模板引用：{{secret:${entry.alias}}}",
             fontSize = 11.sp,

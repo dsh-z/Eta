@@ -66,9 +66,11 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.Copy
 import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
 import top.yukonga.miuix.kmp.icon.symbol.Document
+import top.yukonga.miuix.kmp.icon.symbol.Download
 import top.yukonga.miuix.kmp.icon.symbol.Share
 import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
@@ -182,9 +184,9 @@ internal fun UsageDashboardScreen(
         onBack = onBack,
         actions = {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(end = 6.dp),
+                modifier = Modifier.padding(end = 4.dp),
             ) {
                 UsageTopActionPill(
                     text = customDateLabel ?: "区间",
@@ -360,7 +362,7 @@ internal fun UsageDashboardScreen(
                             )
                             ExportActionChip(
                                 label = "分享 / 保存 CSV 文件",
-                                symbol = MiuixIcons.Symbol.Copy,
+                                symbol = MiuixIcons.Symbol.Download,
                                 onClick = {
                                     @Suppress("DEPRECATION")
                                     val csv = TokenUsageAnalyticsRepository.formatUsageReportCsv(
@@ -556,8 +558,9 @@ internal fun UsageDashboardScreen(
                     horizontalArrangement = Arrangement.Start,
                 ) {
                     DshTagBadge(
-                        text = "命令：$selectedCommand  ×",
+                        text = "命令：$selectedCommand",
                         color = DshPalette.cyan(),
+                        icon = MiuixIcons.Symbol.Close1,
                         modifier = Modifier.clickable { selectedCommand = null },
                     )
                 }
@@ -608,6 +611,7 @@ internal fun UsageDashboardScreen(
                                 selectedDayKey = null
                                 selectedTool = null
                                 selectedSkill = null
+                                selectedCommand = null
                                 selectedProjectKey = null
                                 coverageFilter = ConversationCoverageFilter.ALL
                                 searchQuery = ""

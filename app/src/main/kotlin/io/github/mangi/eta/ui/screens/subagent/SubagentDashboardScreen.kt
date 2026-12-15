@@ -2,7 +2,6 @@ package io.github.mangi.eta.ui.screens.subagent
 
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +19,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -34,7 +32,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -76,6 +73,7 @@ import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Checkbox
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
@@ -86,8 +84,18 @@ import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Error2
+import top.yukonga.miuix.kmp.icon.symbol.Forward
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Settings
+import top.yukonga.miuix.kmp.icon.symbol.Waiting
 import top.yukonga.miuix.kmp.squircle.squircleSurface
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /** 快捷派发弹窗中“自定义角色”的哨兵值；真实 subagent_type 不允许以此命名。 */
@@ -754,20 +762,27 @@ private fun ActiveRunCard(
 private fun ActiveStepRow(step: SubagentStepSnapshot) {
     val running = step.status == SubagentStepSnapshot.STATUS_RUNNING
     val failed = step.status == SubagentStepSnapshot.STATUS_FAILED
+    val cancelled = step.status == "cancelled"
+    val statusIcon = when {
+        failed || cancelled -> MiuixIcons.Symbol.Error2
+        running -> MiuixIcons.Symbol.Waiting
+        step.status == SubagentStepSnapshot.STATUS_SUCCESS -> MiuixIcons.Symbol.Ok
+        else -> MiuixIcons.Symbol.Waiting
+    }
     val dotColor = when {
         running -> MiuixTheme.colorScheme.primary
-        failed -> StatusError
+        failed || cancelled -> StatusError
         else -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.55f)
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(dotColor),
+        Icon(
+            painter = rememberSymbolPainter(statusIcon),
+            contentDescription = null,
+            modifier = Modifier.size(13.dp),
+            tint = dotColor,
         )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
@@ -776,6 +791,7 @@ private fun ActiveStepRow(step: SubagentStepSnapshot) {
             color = when {
                 running -> MiuixTheme.colorScheme.onSurface
                 failed -> StatusError
+                cancelled -> StatusError
                 else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
             },
             maxLines = 1,
@@ -786,10 +802,15 @@ private fun ActiveStepRow(step: SubagentStepSnapshot) {
             text = when {
                 running -> "进行中"
                 failed -> "失败"
+                cancelled -> "已取消"
                 else -> "完成"
             },
             style = MiuixTheme.textStyles.footnote2.copy(fontFamily = FontFamily.Monospace),
-            color = if (running) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            color = when {
+                running -> MiuixTheme.colorScheme.primary
+                failed || cancelled -> StatusError
+                else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+            },
             maxLines = 1,
             modifier = Modifier.padding(start = 8.dp),
         )
@@ -1179,44 +1200,80 @@ private fun HistoryDetailDialogContent(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        TextButton(
+        DashboardActionButton(
             text = "复制摘要",
+            icon = MiuixIcons.Symbol.Copy,
             onClick = onCopy,
-            minHeight = 36.dp,
-            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
         )
-        TextButton(
+        DashboardActionButton(
             text = "发往对话",
+            icon = MiuixIcons.Symbol.Forward,
             onClick = onSendToChat,
-            colors = ButtonDefaults.textButtonColorsPrimary(),
-            minHeight = 36.dp,
-            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
         )
-        TextButton(
+        DashboardActionButton(
             text = "续接 / 重跑",
+            icon = MiuixIcons.Symbol.Refresh,
             onClick = onResume,
-            colors = ButtonDefaults.textButtonColorsPrimary(),
-            minHeight = 36.dp,
-            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
         )
-        TextButton(
+        DashboardActionButton(
             text = "删除记录",
+            icon = MiuixIcons.Symbol.Delete,
+            color = StatusError,
             onClick = onDelete,
-            colors = ButtonDefaults.textButtonColors(textColor = StatusError),
-            minHeight = 36.dp,
-            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
         )
         GlassDialogButton(
             onClick = onClose,
             role = GlassDialogButtonRole.Normal,
         ) {
-            Text(
-                text = "关闭",
-                style = MiuixTheme.textStyles.button,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "关闭",
+                    style = MiuixTheme.textStyles.button,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun DashboardActionButton(
+    text: String,
+    icon: VariableSymbol,
+    onClick: () -> Unit,
+    color: Color = MiuixTheme.colorScheme.primary,
+) {
+    Row(
+        modifier = Modifier
+            .heightIn(min = 36.dp)
+            .squircleSurface(color = color.copy(alpha = 0.10f), cornerRadius = 9.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            painter = rememberSymbolPainter(icon),
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = color,
+        )
+        Text(
+            text = text,
+            style = MiuixTheme.textStyles.button,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1250,9 +1307,16 @@ private fun DashboardStepRow(step: SubagentStepSnapshot) {
     }
     val running = step.status == SubagentStepSnapshot.STATUS_RUNNING
     val failed = step.status == SubagentStepSnapshot.STATUS_FAILED
+    val cancelled = step.status == "cancelled"
+    val statusIcon = when {
+        failed || cancelled -> MiuixIcons.Symbol.Error2
+        running -> MiuixIcons.Symbol.Waiting
+        step.status == SubagentStepSnapshot.STATUS_SUCCESS -> MiuixIcons.Symbol.Ok
+        else -> MiuixIcons.Symbol.Waiting
+    }
     val dotColor = when {
         running -> MiuixTheme.colorScheme.primary
-        failed -> StatusError
+        failed || cancelled -> StatusError
         else -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.55f)
     }
 
@@ -1271,11 +1335,11 @@ private fun DashboardStepRow(step: SubagentStepSnapshot) {
                 .padding(vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(dotColor),
+            Icon(
+                painter = rememberSymbolPainter(statusIcon),
+                contentDescription = null,
+                modifier = Modifier.size(13.dp),
+                tint = dotColor,
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
@@ -1284,6 +1348,7 @@ private fun DashboardStepRow(step: SubagentStepSnapshot) {
                 color = when {
                     running -> MiuixTheme.colorScheme.onSurface
                     failed -> StatusError
+                    cancelled -> StatusError
                     else -> MiuixTheme.colorScheme.onSurfaceVariantSummary
                 },
                 maxLines = 1,

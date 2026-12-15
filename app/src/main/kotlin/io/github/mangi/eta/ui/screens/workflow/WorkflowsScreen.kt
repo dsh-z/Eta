@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -89,8 +90,16 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.CollapseList
 import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Edit
+import top.yukonga.miuix.kmp.icon.symbol.Error2
 import top.yukonga.miuix.kmp.icon.symbol.ListView
+import top.yukonga.miuix.kmp.icon.symbol.Notes
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Play
+import top.yukonga.miuix.kmp.icon.symbol.Waiting
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -360,6 +369,7 @@ internal fun WorkflowsScreen(
                 DshTagBadge(
                     text = "执行历史",
                     color = MiuixTheme.colorScheme.primary,
+                    icon = MiuixIcons.Symbol.Notes,
                     onClick = openHistory,
                 )
             }
@@ -554,6 +564,7 @@ private fun WorkflowRunInputDialog(
                 DshTagBadge(
                     text = "开始运行",
                     color = MiuixTheme.colorScheme.primary,
+                    icon = MiuixIcons.Symbol.Play,
                     onClick = { onConfirm(inputState.text.toString()) },
                 )
             }
@@ -585,7 +596,12 @@ private fun EmptyWorkflowsCard(
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
         Spacer(Modifier.height(12.dp))
-        DshTagBadge(text = "新建工作流", color = MiuixTheme.colorScheme.primary, onClick = onCreate)
+        DshTagBadge(
+            text = "新建工作流",
+            color = MiuixTheme.colorScheme.primary,
+            icon = MiuixIcons.Symbol.Add,
+            onClick = onCreate,
+        )
         Spacer(Modifier.height(12.dp))
         Text(
             text = "常用模板",
@@ -651,7 +667,12 @@ private fun WorkflowCard(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            DshTagBadge(text = "运行", color = MiuixTheme.colorScheme.primary, onClick = onRun)
+            DshTagBadge(
+                text = "运行",
+                color = MiuixTheme.colorScheme.primary,
+                icon = MiuixIcons.Symbol.Play,
+                onClick = onRun,
+            )
         }
         if (workflow.description.isNotBlank()) {
             Spacer(Modifier.height(8.dp))
@@ -695,6 +716,7 @@ private fun WorkflowCard(
             DshTagBadge(
                 text = "编辑",
                 color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                icon = MiuixIcons.Symbol.Edit,
                 onClick = onEdit,
             )
             DshTagBadge(
@@ -707,7 +729,12 @@ private fun WorkflowCard(
                 color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                 onClick = onCopyTrigger,
             )
-            DshTagBadge(text = "删除", color = DshPalette.red(), onClick = onDelete)
+            DshTagBadge(
+                text = "删除",
+                color = DshPalette.red(),
+                icon = MiuixIcons.Symbol.Delete,
+                onClick = onDelete,
+            )
         }
     }
 }
@@ -757,7 +784,12 @@ private fun ConfirmDeleteDialog(
                     onClick = onDismiss,
                 )
                 Spacer(Modifier.width(8.dp))
-                DshTagBadge(text = "删除", color = DshPalette.red(), onClick = onConfirm)
+                DshTagBadge(
+                    text = "删除",
+                    color = DshPalette.red(),
+                    icon = MiuixIcons.Symbol.Delete,
+                    onClick = onConfirm,
+                )
             }
         }
     }
@@ -824,6 +856,7 @@ private fun WorkflowRunDialog(
                     DshTagBadge(
                         text = "再次运行",
                         color = MiuixTheme.colorScheme.primary,
+                        icon = MiuixIcons.Symbol.Play,
                         onClick = onRerun,
                     )
                 }
@@ -932,6 +965,7 @@ private fun WorkflowRunDialog(
                 DshTagBadge(
                     text = "关闭",
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    icon = MiuixIcons.Symbol.Close1,
                     onClick = onDismiss,
                 )
             }
@@ -1009,6 +1043,7 @@ private fun WorkflowHistoryDialog(
                 DshTagBadge(
                     text = "关闭",
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    icon = MiuixIcons.Symbol.Close1,
                     onClick = onDismiss,
                 )
             }
@@ -1105,11 +1140,17 @@ private fun WorkflowHistoryRecordCard(record: WorkflowRunHistoryRecord) {
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = if (stepResult.success) "✓" else "✗",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = stepColor,
+                        Icon(
+                            painter = rememberSymbolPainter(
+                                if (stepResult.success) {
+                                    MiuixIcons.Symbol.Ok
+                                } else {
+                                    MiuixIcons.Symbol.Error2
+                                },
+                            ),
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = stepColor,
                         )
                         Spacer(Modifier.width(5.dp))
                         Text(
@@ -1181,11 +1222,17 @@ private fun RunStepRow(
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = if (result == null && !active) "○" else if (result?.success == true) "✓" else if (result != null) "✗" else "…",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = statusColor,
+            Icon(
+                painter = rememberSymbolPainter(
+                    when {
+                        result?.success == true -> MiuixIcons.Symbol.Ok
+                        result != null -> MiuixIcons.Symbol.Error2
+                        else -> MiuixIcons.Symbol.Waiting
+                    },
+                ),
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = statusColor,
             )
             Spacer(Modifier.width(6.dp))
             Text(
@@ -1268,7 +1315,7 @@ private fun WorkflowEditorDialog(
         DshSurfaceCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.94f)
+                .fillMaxHeight(0.88f)
                 .padding(horizontal = 12.dp),
             contentPadding = PaddingValues(14.dp),
         ) {
@@ -1410,8 +1457,9 @@ private fun WorkflowEditorDialog(
                     }
                 }
                 DshTagBadge(
-                    text = "+ 添加步骤",
+                    text = "添加步骤",
                     color = MiuixTheme.colorScheme.primary,
+                    icon = MiuixIcons.Symbol.Add,
                     onClick = {
                         draft = draft.copy(steps = draft.steps + newWorkflowStep(draft.steps.size))
                     },
@@ -1500,18 +1548,28 @@ private fun StepEditorCard(
                 modifier = Modifier.weight(1f),
             )
             if (index > 0) {
-                DshTagBadge(
-                    text = "↑",
-                    color = MiuixTheme.colorScheme.primary,
-                    onClick = onMoveUp,
-                )
+                IconButton(onClick = onMoveUp) {
+                    Icon(
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.CollapseList),
+                        contentDescription = "上移步骤",
+                        tint = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .graphicsLayer { rotationZ = 0f },
+                    )
+                }
             }
             if (index < stepCount - 1) {
-                DshTagBadge(
-                    text = "↓",
-                    color = MiuixTheme.colorScheme.primary,
-                    onClick = onMoveDown,
-                )
+                IconButton(onClick = onMoveDown) {
+                    Icon(
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.CollapseList),
+                        contentDescription = "下移步骤",
+                        tint = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .graphicsLayer { rotationZ = 180f },
+                    )
+                }
             }
             Spacer(Modifier.width(4.dp))
             IconButton(onClick = onRequestRemove) {
@@ -1543,6 +1601,7 @@ private fun StepEditorCard(
                     DshTagBadge(
                         text = "确认删除",
                         color = DshPalette.red(),
+                        icon = MiuixIcons.Symbol.Delete,
                         onClick = onConfirmRemove,
                     )
                     DshTagBadge(

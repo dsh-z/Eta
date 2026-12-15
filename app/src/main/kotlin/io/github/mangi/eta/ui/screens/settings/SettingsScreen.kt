@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -23,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -54,6 +56,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassDialog
@@ -63,6 +66,49 @@ import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import androidx.compose.runtime.setValue
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Ai
+import top.yukonga.miuix.kmp.icon.symbol.AiWriting
+import top.yukonga.miuix.kmp.icon.symbol.Alarm
+import top.yukonga.miuix.kmp.icon.symbol.Bookmark
+import top.yukonga.miuix.kmp.icon.symbol.Compress
+import top.yukonga.miuix.kmp.icon.symbol.Computer
+import top.yukonga.miuix.kmp.icon.symbol.Contacts
+import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
+import top.yukonga.miuix.kmp.icon.symbol.Document
+import top.yukonga.miuix.kmp.icon.symbol.Favorites
+import top.yukonga.miuix.kmp.icon.symbol.Feedback2
+import top.yukonga.miuix.kmp.icon.symbol.Folder
+import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
+import top.yukonga.miuix.kmp.icon.symbol.GridView
+import top.yukonga.miuix.kmp.icon.symbol.HapticIntensity
+import top.yukonga.miuix.kmp.icon.symbol.Image
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Key
+import top.yukonga.miuix.kmp.icon.symbol.Layers
+import top.yukonga.miuix.kmp.icon.symbol.ListView
+import top.yukonga.miuix.kmp.icon.symbol.Lock
+import top.yukonga.miuix.kmp.icon.symbol.Maintenance
+import top.yukonga.miuix.kmp.icon.symbol.MemoryFunction
+import top.yukonga.miuix.kmp.icon.symbol.MoreConnections
+import top.yukonga.miuix.kmp.icon.symbol.Phone
+import top.yukonga.miuix.kmp.icon.symbol.Processor
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Rocket
+import top.yukonga.miuix.kmp.icon.symbol.Router
+import top.yukonga.miuix.kmp.icon.symbol.Scan
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.Security2
+import top.yukonga.miuix.kmp.icon.symbol.Settings
+import top.yukonga.miuix.kmp.icon.symbol.Show
+import top.yukonga.miuix.kmp.icon.symbol.SmallWindow
+import top.yukonga.miuix.kmp.icon.symbol.Sort1
+import top.yukonga.miuix.kmp.icon.symbol.Tune
+import top.yukonga.miuix.kmp.icon.symbol.VolumeUp
+import top.yukonga.miuix.kmp.icon.symbol.Waiting
+import top.yukonga.miuix.kmp.icon.symbol.Widget
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 
 @Composable
 private fun SettingsGroupCard(content: @Composable () -> Unit) {
@@ -75,6 +121,16 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
     }
 }
 
+@Composable
+private fun SettingsStartIcon(symbol: VariableSymbol) {
+    Icon(
+        painter = rememberSymbolPainter(symbol),
+        contentDescription = null,
+        modifier = Modifier.padding(end = 8.dp).size(24.dp),
+        tint = MiuixTheme.colorScheme.primary,
+    )
+}
+
 /**
  * 一级分组内的二级小标题。字号与颜色都比 [SmallTitle] 更弱，
  * 用来说明「扩展能力」「权限与增强」这类子区块的分组边界。
@@ -83,9 +139,9 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
 private fun SettingsSubsectionLabel(text: String) {
     Text(
         text = text,
-        style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.SemiBold),
-        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
-        modifier = Modifier.padding(start = 24.dp, top = 2.dp, bottom = 6.dp),
+        style = MiuixTheme.textStyles.footnote1.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+        color = MiuixTheme.colorScheme.onSurfaceVariantActions.copy(alpha = 0.86f),
+        modifier = Modifier.padding(start = 24.dp, top = 10.dp, bottom = 8.dp),
     )
 }
 
@@ -483,12 +539,14 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.ui_model_provider_e8c7f5),
                     summary = providerSummary,
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Ai) },
                     onClick = { onNavigate(AppRoute.ModelProviders) },
                 )
                 if (effortOptions.size > 1) {
                     GlassDropdownPreference(
                         title = defaultEffortTitle,
                         summary = stringResource(R.string.settings_default_reasoning_effort_summary),
+                        startAction = { SettingsStartIcon(MiuixIcons.Symbol.MemoryFunction) },
                         items = effortLabels,
                         selectedIndex = selectedEffortIndex,
                         backdrop = currentGlassOverlayBackdrop(),
@@ -499,12 +557,14 @@ private fun SettingsPageContent(
                     BasicComponent(
                         title = defaultEffortTitle,
                         summary = defaultEffortUnsupported,
+                        startAction = { SettingsStartIcon(MiuixIcons.Symbol.MemoryFunction) },
                         enabled = false,
                     )
                 }
                 ArrowPreference(
                     title = "原生网关",
                     summary = "本地 OpenAI/Anthropic 兼容网关（127.0.0.1:3425）",
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Router) },
                     onClick = { onNavigate(AppRoute.LocalGateway) },
                 )
             }
@@ -523,6 +583,7 @@ private fun SettingsPageContent(
                     summary = stringResource(R.string.settings_auto_compaction_summary),
                     key = Prefs.Keys.AGENT_AUTO_COMPACTION_ENABLED,
                     history = enhancementHistory,
+                    symbol = MiuixIcons.Symbol.Compress,
                 )
                 SwitchPref(
                     context = context,
@@ -531,20 +592,24 @@ private fun SettingsPageContent(
                     summary = "允许助手输出可交互按钮与表单",
                     key = Prefs.Keys.AGENT_INLINE_UI_ENABLED,
                     history = enhancementHistory,
+                    symbol = MiuixIcons.Symbol.Widget,
                 )
                 ArrowPreference(
                     title = stringResource(R.string.conversation_title_settings_title),
                     summary = stringResource(R.string.settings_conversation_title_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.AiWriting) },
                     onClick = { onNavigate(AppRoute.ConversationTitleSettings) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_memory_b55ff5),
                     summary = stringResource(R.string.settings_memory_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Bookmark) },
                     onClick = { onNavigate(AppRoute.Memory) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.usage_dashboard_title),
                     summary = stringResource(R.string.settings_usage_dashboard_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.DigitalStatistics) },
                     onClick = { onNavigate(AppRoute.UsageDashboard) },
                 )
             }
@@ -558,26 +623,31 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.conversation_dock_characters),
                     summary = stringResource(R.string.settings_characters_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Contacts) },
                     onClick = { onNavigate(AppRoute.Characters) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.route_skills),
                     summary = stringResource(R.string.settings_skills_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Layers) },
                     onClick = { onNavigate(AppRoute.Skills) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.route_mcp_servers),
                     summary = stringResource(R.string.settings_mcp_servers_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.MoreConnections) },
                     onClick = { onNavigate(AppRoute.McpServers) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_misc_route_subagents),
                     summary = stringResource(R.string.settings_subagents_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.GridView) },
                     onClick = { onNavigate(AppRoute.Subagents) },
                 )
                 ArrowPreference(
                     title = "子代理看板",
                     summary = "查看活跃子代理、运行历史与快捷派发",
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.ListView) },
                     onClick = { onNavigate(AppRoute.SubagentDashboard) },
                 )
             }
@@ -591,16 +661,19 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.route_scheduled_tasks),
                     summary = stringResource(R.string.settings_scheduled_tasks_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Alarm) },
                     onClick = { onNavigate(AppRoute.ScheduledTasks) },
                 )
                 ArrowPreference(
                     title = "可视化工作流",
                     summary = "编排多步任务并复用为固定流程",
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Sort1) },
                     onClick = onOpenWorkflows,
                 )
                 ArrowPreference(
                     title = "密钥保险箱",
                     summary = "工作流 HTTP/SHELL 使用的本地加密密钥",
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Key) },
                     onClick = { onNavigate(AppRoute.SecretVault) },
                 )
             }
@@ -615,16 +688,19 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.settings_tools_list),
                     summary = stringResource(R.string.settings_tools_list_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Maintenance) },
                     onClick = { onNavigate(AppRoute.Tools) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.web_tools_settings_title),
                     summary = stringResource(R.string.settings_web_tools_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Search) },
                     onClick = { onNavigate(AppRoute.WebToolsSettings) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.image_gen_settings_title),
                     summary = stringResource(R.string.settings_image_gen_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Image) },
                     onClick = { onNavigate(AppRoute.ImageGenSettings) },
                 )
                 SwitchPref(
@@ -634,10 +710,12 @@ private fun SettingsPageContent(
                     summary = stringResource(R.string.settings_virtual_display_summary),
                     key = Prefs.Keys.AGENT_VIRTUAL_DISPLAY_ENABLED,
                     history = enhancementHistory,
+                    symbol = MiuixIcons.Symbol.SmallWindow,
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_linux_tool_environment_314d22),
                     summary = stringResource(R.string.settings_linux_environment_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Computer) },
                     onClick = { onNavigate(AppRoute.LinuxEnvironment) },
                 )
             }
@@ -651,17 +729,20 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.ui_eta_system_assistant_003e9b),
                     summary = stringResource(R.string.settings_system_assistant_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Phone) },
                     onClick = openAssistantSettings,
                 )
                 ArrowPreference(
                     title = stringResource(R.string.assistant_overlay_settings_title),
                     summary = stringResource(R.string.settings_assistant_overlay_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Widget) },
                     onClick = { onNavigate(AppRoute.AssistantOverlaySettings) },
                 )
                 if (prefs != null || hasConnectedFramework) {
                     GlassDropdownPreference(
                         title = stringResource(R.string.ui_long_press_the_power_button_1958d0),
                         summary = stringResource(R.string.settings_power_button_summary),
+                        startAction = { SettingsStartIcon(MiuixIcons.Symbol.Tune) },
                         items = powerAssistantItems,
                         selectedIndex = powerAssistantTargets.indexOf(powerAssistantTarget),
                         backdrop = currentGlassOverlayBackdrop(),
@@ -674,6 +755,7 @@ private fun SettingsPageContent(
                         title = stringResource(R.string.ui_automatically_set_default_assistant_f86963),
                         summary = stringResource(R.string.settings_auto_default_assistant_summary),
                         key = Prefs.Keys.ASSISTANT_AUTO_CONFIG,
+                        symbol = MiuixIcons.Symbol.Settings,
                     )
                     // 「一圈即搜」两个手势开关并入系统接管卡，避免独立的过短分组。
                     SwitchPref(
@@ -682,6 +764,7 @@ private fun SettingsPageContent(
                         title = stringResource(R.string.ui_long_press_on_the_gesture_bar_triggers_a_circle_to_s_b80117),
                         summary = stringResource(R.string.settings_gesture_bar_cts_summary),
                         key = Prefs.Keys.GESTURE_BAR_CIRCLE_TO_SEARCH,
+                        symbol = MiuixIcons.Symbol.HapticIntensity,
                     )
                     SwitchPref(
                         context = context,
@@ -689,6 +772,7 @@ private fun SettingsPageContent(
                         title = stringResource(R.string.ui_long_press_with_two_fingers_to_trigger_a_circle_sear_ab597a),
                         summary = stringResource(R.string.settings_double_finger_cts_summary),
                         key = Prefs.Keys.DOUBLE_FINGER_CIRCLE_TO_SEARCH,
+                        symbol = MiuixIcons.Symbol.Scan,
                     )
                 }
             }
@@ -702,11 +786,13 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.ui_permission_health_3048bb),
                     summary = stringResource(R.string.settings_permission_health_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Security2) },
                     onClick = { onNavigate(AppRoute.Permissions) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_accessibility_enhancement_tools_8fd257),
                     summary = stringResource(R.string.settings_accessibility_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Show) },
                     endActions = {
                         val enabled = accessibilityGranted || AgentAccessibilityService.isAvailable()
                         Text(
@@ -736,11 +822,13 @@ private fun SettingsPageContent(
                         checked = accessibilityProtectionEnabled,
                         onCheckedChange = onAccessibilityProtectionToggle,
                         enabled = prefs != null && !accessibilityProtectionPending,
+                        startAction = { SettingsStartIcon(MiuixIcons.Symbol.Lock) },
                     )
                 }
                 ArrowPreference(
                     title = stringResource(R.string.capability_enhancements),
                     summary = stringResource(R.string.capability_enhancements_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Processor) },
                     onClick = { onNavigate(AppRoute.SystemEnhance) },
                 )
             }
@@ -755,11 +843,13 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.appearance_title),
                     summary = stringResource(R.string.settings_appearance_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Favorites) },
                     onClick = { onNavigate(AppRoute.AppearanceSettings) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.speech_settings_title),
                     summary = stringResource(R.string.settings_speech_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.VolumeUp) },
                     onClick = { onNavigate(AppRoute.SpeechSettings) },
                 )
                 LanguagePreference(
@@ -772,10 +862,12 @@ private fun SettingsPageContent(
                     summary = stringResource(R.string.settings_keep_screen_on_summary),
                     key = Prefs.Keys.AGENT_KEEP_SCREEN_ON_ENABLED,
                     history = enhancementHistory,
+                    symbol = MiuixIcons.Symbol.Waiting,
                 )
                 ArrowPreference(
                     title = stringResource(R.string.data_backup_title),
                     summary = stringResource(R.string.settings_data_backup_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Folder) },
                     onClick = { onNavigate(AppRoute.DataBackup) },
                 )
             }
@@ -789,6 +881,7 @@ private fun SettingsPageContent(
                 BasicComponent(
                     title = stringResource(R.string.ui_about_version_title),
                     summary = appVersionSummary,
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Info) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_about_update_title),
@@ -798,11 +891,13 @@ private fun SettingsPageContent(
                         stringResource(R.string.settings_about_update_summary)
                     },
                     enabled = !updateController.checkingUpdate,
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Refresh) },
                     onClick = { updateController.checkManual(updateFeedUrl, appVersionName) },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_update_feed_title),
                     summary = updateFeedDisplaySummary,
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.GlobalVpn) },
                     onClick = {
                         updateFeedDraft = updateFeedUrl
                         showUpdateFeedDialog = true
@@ -819,10 +914,12 @@ private fun SettingsPageContent(
                             ?.putBoolean(Prefs.Keys.UPDATE_AUTO_CHECK_ON_LAUNCH, enabled)
                             ?.apply()
                     },
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Alarm) },
                 )
                 SwitchPreference(
                     title = "GitHub 下载加速",
                     summary = "优先镜像下载，失败自动回退直连",
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Rocket) },
                     checked = githubMirrorEnabled,
                     enabled = updateFeedPrefs != null,
                     onCheckedChange = { enabled ->
@@ -835,11 +932,13 @@ private fun SettingsPageContent(
                 ArrowPreference(
                     title = stringResource(R.string.ui_about_feedback_title),
                     summary = stringResource(R.string.settings_about_feedback_summary),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Feedback2) },
                     onClick = { openUrl("https://github.com/Mangi-11/Eta/issues") },
                 )
                 ArrowPreference(
                     title = stringResource(R.string.ui_about_github_star_title),
                     summary = stringResource(R.string.ui_about_github_star_hint),
+                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Document) },
                     onClick = { openUrl("https://github.com/Mangi-11/Eta") },
                 )
             }
@@ -854,6 +953,7 @@ private fun SwitchPref(
     title: String,
     summary: String? = null,
     key: String,
+    symbol: VariableSymbol? = null,
     history: EnhancementSettingsHistory = remember(context.applicationContext) {
         EnhancementSettingsHistory(context)
     },
@@ -895,6 +995,7 @@ private fun SwitchPref(
     SwitchPreference(
         title = title,
         summary = summary,
+        startAction = symbol?.let { { SettingsStartIcon(it) } },
         checked = checked,
         onCheckedChange = onToggle,
         enabled = enabled,

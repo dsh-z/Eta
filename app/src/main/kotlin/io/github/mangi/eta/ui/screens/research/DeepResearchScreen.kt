@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -42,6 +41,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.mangi.eta.data.repository.DeepResearchPhase
@@ -65,15 +65,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.glass.GlassDialog
 import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Copy
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Document
+import top.yukonga.miuix.kmp.icon.symbol.Forward
+import top.yukonga.miuix.kmp.icon.symbol.Info
+import top.yukonga.miuix.kmp.icon.symbol.Notes
+import top.yukonga.miuix.kmp.icon.symbol.Pause
+import top.yukonga.miuix.kmp.icon.symbol.Play
+import top.yukonga.miuix.kmp.icon.symbol.Show
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private data class ResearchModelChoice(
@@ -247,6 +259,7 @@ internal fun DeepResearchScreen(
                 text = "历史报告",
                 active = showHistory,
                 onClick = { showHistory = true },
+                icon = MiuixIcons.Symbol.Notes,
             )
         },
         overlay = {
@@ -344,13 +357,15 @@ internal fun DeepResearchScreen(
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(
+                        ResearchActionButton(
                             text = "开始深度研究",
+                            icon = MiuixIcons.Symbol.Play,
+                            primary = true,
                             enabled = !isRunning && !isPaused && topicState.text.isNotBlank(),
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
                             onClick = { startResearch() },
                             minHeight = 38.dp,
-                            insideMargin = PaddingValues(horizontal = 18.dp, vertical = 7.dp),
+                            horizontalPadding = 18.dp,
+                            verticalPadding = 7.dp,
                         )
                     }
                 }
@@ -412,11 +427,12 @@ private fun ResearchTopActionPill(
     text: String,
     active: Boolean,
     onClick: () -> Unit,
+    icon: VariableSymbol? = null,
 ) {
-    Text(
-        text = text,
-        style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.Medium),
-        color = if (active) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface,
+    val contentColor = if (active) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.onSurface
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         modifier = Modifier
             .padding(end = 8.dp)
             .clip(RoundedCornerShape(999.dp))
@@ -426,7 +442,73 @@ private fun ResearchTopActionPill(
             )
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
-    )
+    ) {
+        if (icon != null) {
+            Icon(
+                painter = rememberSymbolPainter(icon),
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = text,
+            style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.Medium),
+            color = contentColor,
+        )
+    }
+}
+
+/**
+ * 深度研究页统一的带图标操作按钮：圆角胶囊底 + 14dp 语义图标 + 单行文案。
+ */
+@Composable
+private fun ResearchActionButton(
+    text: String,
+    icon: VariableSymbol,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    primary: Boolean = false,
+    danger: Boolean = false,
+    minHeight: Dp = 32.dp,
+    horizontalPadding: Dp = 12.dp,
+    verticalPadding: Dp = 5.dp,
+) {
+    val contentColor = when {
+        !enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.45f)
+        danger -> MiuixTheme.colorScheme.error
+        primary -> MiuixTheme.colorScheme.primary
+        else -> MiuixTheme.colorScheme.onSurface
+    }
+    val backgroundColor = if (primary && enabled) {
+        MiuixTheme.colorScheme.primary.copy(alpha = 0.12f)
+    } else {
+        MiuixTheme.colorScheme.surfaceContainer
+    }
+    Row(
+        modifier = modifier
+            .heightIn(min = minHeight)
+            .clip(RoundedCornerShape(999.dp))
+            .background(backgroundColor)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            painter = rememberSymbolPainter(icon),
+            contentDescription = null,
+            tint = contentColor,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = text,
+            style = MiuixTheme.textStyles.footnote1.copy(fontWeight = FontWeight.Medium),
+            color = contentColor,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable
@@ -518,18 +600,22 @@ private fun ResearchProgressCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                 ) {
-                    TextButton(
+                    ResearchActionButton(
                         text = "暂停",
+                        icon = MiuixIcons.Symbol.Pause,
                         onClick = onPause,
                         minHeight = 34.dp,
-                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                        horizontalPadding = 14.dp,
+                        verticalPadding = 5.dp,
                     )
-                    TextButton(
+                    ResearchActionButton(
                         text = "停止",
-                        colors = ButtonDefaults.textButtonColors(textColor = MiuixTheme.colorScheme.error),
+                        icon = MiuixIcons.Symbol.Close1,
+                        danger = true,
                         onClick = onCancel,
                         minHeight = 34.dp,
-                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                        horizontalPadding = 14.dp,
+                        verticalPadding = 5.dp,
                     )
                 }
             } else if (isPaused) {
@@ -551,19 +637,23 @@ private fun ResearchProgressCard(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                     ) {
-                        TextButton(
+                        ResearchActionButton(
                             text = "继续研究",
-                            colors = ButtonDefaults.textButtonColorsPrimary(),
+                            icon = MiuixIcons.Symbol.Play,
+                            primary = true,
                             onClick = onResume,
                             minHeight = 36.dp,
-                            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                            horizontalPadding = 16.dp,
+                            verticalPadding = 6.dp,
                         )
-                        TextButton(
+                        ResearchActionButton(
                             text = "停止",
-                            colors = ButtonDefaults.textButtonColors(textColor = MiuixTheme.colorScheme.error),
+                            icon = MiuixIcons.Symbol.Close1,
+                            danger = true,
                             onClick = onCancel,
                             minHeight = 36.dp,
-                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            horizontalPadding = 14.dp,
+                            verticalPadding = 6.dp,
                         )
                     }
                 }
@@ -683,11 +773,22 @@ private fun ResearchSourcesCard(sources: List<ResearchSourceItem>) {
                     style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.SemiBold),
                     color = MiuixTheme.colorScheme.onSurface,
                 )
-                Text(
-                    text = "点击来源查看 URL",
-                    style = MiuixTheme.textStyles.footnote2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Info),
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "点击来源查看 URL",
+                        style = MiuixTheme.textStyles.footnote2,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
             }
             sources.forEach { source ->
                 ResearchSourceRow(source = source)
@@ -785,24 +886,30 @@ private fun ResearchReportCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TextButton(
+                ResearchActionButton(
                     text = if (copied) "已复制" else "复制报告",
+                    icon = MiuixIcons.Symbol.Copy,
                     onClick = onCopy,
                     minHeight = 32.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalPadding = 12.dp,
+                    verticalPadding = 4.dp,
                 )
-                TextButton(
+                ResearchActionButton(
                     text = "导出 .md",
+                    icon = MiuixIcons.Symbol.Document,
                     onClick = onExport,
                     minHeight = 32.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalPadding = 12.dp,
+                    verticalPadding = 4.dp,
                 )
-                TextButton(
+                ResearchActionButton(
                     text = "发往对话",
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    icon = MiuixIcons.Symbol.Forward,
+                    primary = true,
                     onClick = onSendToChat,
                     minHeight = 32.dp,
-                    insideMargin = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalPadding = 12.dp,
+                    verticalPadding = 4.dp,
                 )
             }
             SelectionContainer {
@@ -863,7 +970,17 @@ private fun ResearchHistoryDialog(
                 role = GlassDialogButtonRole.Normal,
                 modifier = Modifier.weight(1f),
             ) {
-                Text(text = "关闭", style = MiuixTheme.textStyles.button)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(text = "关闭", style = MiuixTheme.textStyles.button)
+                }
             }
         }
     }
@@ -899,18 +1016,22 @@ private fun ResearchHistoryRow(
             overflow = TextOverflow.Ellipsis,
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(
+            ResearchActionButton(
                 text = "查看",
+                icon = MiuixIcons.Symbol.Show,
                 onClick = onOpen,
                 minHeight = 30.dp,
-                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                horizontalPadding = 10.dp,
+                verticalPadding = 4.dp,
             )
-            TextButton(
+            ResearchActionButton(
                 text = "删除",
-                colors = ButtonDefaults.textButtonColors(textColor = MiuixTheme.colorScheme.error),
+                icon = MiuixIcons.Symbol.Delete,
+                danger = true,
                 onClick = onDelete,
                 minHeight = 30.dp,
-                insideMargin = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                horizontalPadding = 10.dp,
+                verticalPadding = 4.dp,
             )
         }
     }
@@ -977,35 +1098,51 @@ private fun ResearchHistoryDetailDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TextButton(
+                ResearchActionButton(
                     text = "复制",
+                    icon = MiuixIcons.Symbol.Copy,
                     onClick = { onCopy(record) },
                     minHeight = 36.dp,
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                    horizontalPadding = 14.dp,
+                    verticalPadding = 5.dp,
                 )
-                TextButton(
+                ResearchActionButton(
                     text = "导出 .md",
+                    icon = MiuixIcons.Symbol.Document,
                     onClick = { onExport(record) },
                     minHeight = 36.dp,
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                    horizontalPadding = 14.dp,
+                    verticalPadding = 5.dp,
                 )
-                TextButton(
+                ResearchActionButton(
                     text = "发往对话",
-                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    icon = MiuixIcons.Symbol.Forward,
+                    primary = true,
                     onClick = { onSendToChat(record) },
                     minHeight = 36.dp,
-                    insideMargin = PaddingValues(horizontal = 14.dp, vertical = 5.dp),
+                    horizontalPadding = 14.dp,
+                    verticalPadding = 5.dp,
                 )
                 GlassDialogButton(
                     onClick = onDismiss,
                     role = GlassDialogButtonRole.Normal,
                 ) {
-                    Text(
-                        text = "关闭",
-                        style = MiuixTheme.textStyles.button,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            painter = rememberSymbolPainter(MiuixIcons.Symbol.Close1),
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "关闭",
+                            style = MiuixTheme.textStyles.button,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

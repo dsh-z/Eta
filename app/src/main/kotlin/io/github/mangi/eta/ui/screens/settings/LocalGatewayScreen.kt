@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -98,12 +99,27 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
+import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.Error2
+import top.yukonga.miuix.kmp.icon.symbol.Forward
+import top.yukonga.miuix.kmp.icon.symbol.Notes
+import top.yukonga.miuix.kmp.icon.symbol.Ok
+import top.yukonga.miuix.kmp.icon.symbol.Pause
+import top.yukonga.miuix.kmp.icon.symbol.Play
+import top.yukonga.miuix.kmp.icon.symbol.Refresh
+import top.yukonga.miuix.kmp.icon.symbol.Reset
+import top.yukonga.miuix.kmp.icon.symbol.Router
+import top.yukonga.miuix.kmp.icon.symbol.Search
+import top.yukonga.miuix.kmp.icon.symbol.Waiting
+import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val GATEWAY_STRATEGY_FAILOVER = "failover"
@@ -1165,6 +1181,7 @@ private fun GatewayStatusCard(
                 text = if (status.running) "运行中" else "已停止",
                 color = runningColor,
                 selected = status.running,
+                icon = if (status.running) MiuixIcons.Symbol.Play else MiuixIcons.Symbol.Pause,
             )
         }
         Spacer(Modifier.height(10.dp))
@@ -1282,12 +1299,14 @@ private fun GatewayStatusCard(
                 DshTagBadge(
                     text = stringResource(R.string.gateway_retry_start),
                     color = DshPalette.green(),
+                    icon = MiuixIcons.Symbol.Refresh,
                     onClick = onRetryStart,
                 )
                 if (canRestoreDefaultPort) {
                     DshTagBadge(
                         text = stringResource(R.string.gateway_restore_default_port),
                         color = DshPalette.blue(),
+                        icon = MiuixIcons.Symbol.Reset,
                         onClick = onRestoreDefaultPort,
                     )
                 }
@@ -1301,21 +1320,25 @@ private fun GatewayStatusCard(
             DshTagBadge(
                 text = "启动",
                 color = DshPalette.green(),
+                icon = MiuixIcons.Symbol.Play,
                 onClick = { if (!status.running) onStart() },
             )
             DshTagBadge(
                 text = "停止",
                 color = DshPalette.red(),
+                icon = MiuixIcons.Symbol.Close1,
                 onClick = { if (status.running) onStop() },
             )
             DshTagBadge(
                 text = "重启",
                 color = DshPalette.orange(),
+                icon = MiuixIcons.Symbol.Refresh,
                 onClick = onRestart,
             )
             DshTagBadge(
                 text = "一键同步到对话模型",
                 color = MiuixTheme.colorScheme.primary,
+                icon = MiuixIcons.Symbol.Forward,
                 onClick = onSyncToChatModels,
             )
         }
@@ -1996,6 +2019,13 @@ private fun GatewayEmptyGroupsCard(onAddGroup: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 6.dp),
         contentPadding = PaddingValues(16.dp),
     ) {
+        Icon(
+            painter = rememberSymbolPainter(MiuixIcons.Symbol.Router),
+            contentDescription = null,
+            modifier = Modifier.size(32.dp),
+            tint = MiuixTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.height(8.dp))
         Text(
             text = "还没有渠道分组",
             style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
@@ -2013,6 +2043,7 @@ private fun GatewayEmptyGroupsCard(onAddGroup: () -> Unit) {
         DshTagBadge(
             text = "新增渠道分组",
             color = MiuixTheme.colorScheme.primary,
+            icon = MiuixIcons.Symbol.Add,
             onClick = onAddGroup,
         )
     }
@@ -2113,12 +2144,21 @@ private fun GatewayGroupCard(
         }
         if (group.nodes.isEmpty()) {
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = "该分组还没有节点，添加后才会参与调度。",
-                fontSize = 12.sp,
-                lineHeight = 17.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Router),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "该分组还没有节点，添加后才会参与调度。",
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
         } else {
             group.nodes.forEach { node ->
                 Spacer(Modifier.height(10.dp))
@@ -2162,6 +2202,12 @@ private fun GatewayNodeRow(
         !node.enabled -> MiuixTheme.colorScheme.onSurfaceVariantSummary
         coolingDown || halfOpen -> DshPalette.orange()
         else -> DshPalette.green()
+    }
+    val stateIcon = when {
+        !node.enabled -> MiuixIcons.Symbol.Waiting
+        coolingDown -> MiuixIcons.Symbol.Error2
+        halfOpen -> MiuixIcons.Symbol.Waiting
+        else -> MiuixIcons.Symbol.Ok
     }
     val circuitDetail = when {
         circuit.state == GatewayCircuitState.CLOSED -> null
@@ -2231,11 +2277,17 @@ private fun GatewayNodeRow(
             )
         }
         Spacer(Modifier.height(7.dp))
+        // 只读状态信息：状态 / 熔断 / 鉴权 / 配额 / 探活结果，单独换行避免与操作按钮挤成一团。
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            DshTagBadge(text = stateLabel, color = stateColor, selected = coolingDown || halfOpen)
+            DshTagBadge(
+                text = stateLabel,
+                color = stateColor,
+                selected = coolingDown || halfOpen,
+                icon = stateIcon,
+            )
             if (circuitDetail != null) {
                 DshTagBadge(
                     text = circuitDetail,
@@ -2260,15 +2312,6 @@ private fun GatewayNodeRow(
             } else if (retryAfterActive) {
                 DshTagBadge(text = "限流冷却中", color = DshPalette.orange(), selected = true)
             }
-            DshTagBadge(
-                text = when {
-                    probing -> "探活中…"
-                    !node.enabled -> "启用后可探活"
-                    else -> "探活测试"
-                },
-                color = DshPalette.blue(),
-                onClick = if (probing || !node.enabled) null else onProbe,
-            )
             if (probeResult != null) {
                 DshTagBadge(
                     text = if (probeResult.ok) {
@@ -2282,16 +2325,35 @@ private fun GatewayNodeRow(
                     selected = probeResult.ok,
                 )
             }
+        }
+        Spacer(Modifier.height(6.dp))
+        // 操作按钮：探活 / 清除冷却 / 删除，独立一行。
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DshTagBadge(
+                text = when {
+                    probing -> "探活中…"
+                    !node.enabled -> "启用后可探活"
+                    else -> "探活测试"
+                },
+                color = DshPalette.blue(),
+                icon = MiuixIcons.Symbol.Search,
+                onClick = if (probing || !node.enabled) null else onProbe,
+            )
             if (circuit.state != GatewayCircuitState.CLOSED) {
                 DshTagBadge(
                     text = "清除冷却",
                     color = DshPalette.orange(),
+                    icon = MiuixIcons.Symbol.Refresh,
                     onClick = onClearCooldown,
                 )
             }
             DshTagBadge(
                 text = "删除节点",
                 color = DshPalette.red(),
+                icon = MiuixIcons.Symbol.Delete,
                 onClick = onDelete,
             )
         }
@@ -2370,12 +2432,21 @@ private fun GatewayLogsCard(
         )
         if (logs.isEmpty()) {
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = "暂无请求记录。启动网关并在首页把模型 ID 指向虚拟模型后，这里会实时显示调度流水。",
-                fontSize = 12.sp,
-                lineHeight = 18.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    painter = rememberSymbolPainter(MiuixIcons.Symbol.Notes),
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "暂无请求记录。启动网关并在首页把模型 ID 指向虚拟模型后，这里会实时显示调度流水。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
         } else {
             logs.asReversed().forEach { log ->
                 Spacer(Modifier.height(8.dp))
