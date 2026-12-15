@@ -3,6 +3,8 @@ package io.github.mangi.eta.agent.gateway
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.annotation.VisibleForTesting
+import java.util.Calendar
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +26,8 @@ import kotlinx.serialization.json.Json
 @Serializable
 internal data class GatewayUsageSnapshot(
     val entries: List<GatewayUsageEntry> = emptyList(),
+    val hourlyBuckets: List<GatewayUsageBucket> = emptyList(),
+    val dailyBuckets: List<GatewayUsageBucket> = emptyList(),
 )
 
 /**
@@ -54,6 +58,12 @@ internal object LocalGatewayUsageStore {
     /** `model -> 累计值`；[LinkedHashMap] 只为遍历顺序稳定，对外顺序由 [publishLocked] 统一排序。 */
     private val totals = LinkedHashMap<String, MutableTotals>()
 
+    /** `bucketStartMs -> 小时桶`。 */
+    private val hourlyBuckets = LinkedHashMap<Long, MutableBucket>()
+
+    /** `bucketStartMs -> 天桶`。 */
+    private val dailyBuckets = LinkedHashMap<Long, MutableBucket>()
+
     /** 是否已经把磁盘历史并入内存；避免重复 [init] 把同一份历史加两次。 */
     private var loaded = false
 
@@ -72,6 +82,13 @@ internal object LocalGatewayUsageStore {
         var estimatedUsd: Double = 0.0
     }
 
+    private class MutableBucket(val startMs: Long, var label: String) {
+        var requests: Long = 0L
+        var promptTokens: Long = 0L
+        var completionTokens: Long = 0L
+        var estimatedUsd: Double = 0.0
+    }
+
     /**
      * 加载磁盘历史并记住落盘用的 `Context`。
      *
@@ -83,7 +100,11 @@ internal object LocalGatewayUsageStore {
             appContext = application
             if (loaded) return
             loaded = true
-            readSnapshot(application).entries.forEach { entry -> mergeLocked(entry) }
+            val snapshot = readSnapshot(application)
+            snapshot.entries.forEach { entry -> mergeLocked(entry) }
+            snapshot.hourlyBuckets.forEach { bucket -> mergeBucketLocked(bucket, hourlyBuckets) }
+            snapshot.dailyBuckets.forEach { bucket -> mergeBucketLocked(bucket, dailyBuckets) }
+            trimBucketsLocked(System.currentTimeMillis())
             publishLocked()
         }
     }
@@ -99,6 +120,7 @@ internal object LocalGatewayUsageStore {
         promptTokens: Long,
         completionTokens: Long,
         estimatedUsd: Double,
+        nowMs: Long = System.currentTimeMillis(),
     ) {
         val key = model.trim().ifBlank { UNKNOWN_MODEL }
         val prompt = promptTokens.coerceAtLeast(0L)
@@ -112,6 +134,21 @@ internal object LocalGatewayUsageStore {
             entry.promptTokens += prompt
             entry.completionTokens += completion
             entry.estimatedUsd += usd
+            val (hourStartMs, hourLabel) = hourBucketOf(nowMs)
+            val hourly = hourlyBuckets.getOrPut(hourStartMs) { MutableBucket(hourStartMs, hourLabel) }
+            hourly.label = hourLabel
+            hourly.requests += 1L
+            hourly.promptTokens += prompt
+            hourly.completionTokens += completion
+            hourly.estimatedUsd += usd
+            val (dayStartMs, dayLabel) = dayBucketOf(nowMs)
+            val daily = dailyBuckets.getOrPut(dayStartMs) { MutableBucket(dayStartMs, dayLabel) }
+            daily.label = dayLabel
+            daily.requests += 1L
+            daily.promptTokens += prompt
+            daily.completionTokens += completion
+            daily.estimatedUsd += usd
+            trimBucketsLocked(nowMs)
             publishLocked()
             appContext?.let { context -> persistLocked(context) }
         }
@@ -128,8 +165,9 @@ internal object LocalGatewayUsageStore {
         promptTokens: Int,
         completionTokens: Int,
         estimatedUsd: Double,
+        nowMs: Long = System.currentTimeMillis(),
     ) {
-        record(model, promptTokens.toLong(), completionTokens.toLong(), estimatedUsd)
+        record(model, promptTokens.toLong(), completionTokens.toLong(), estimatedUsd, nowMs)
     }
 
     /** 当前汇总快照（非 Flow 的便捷读法）。 */
@@ -144,6 +182,8 @@ internal object LocalGatewayUsageStore {
     fun clear(context: Context? = null) {
         synchronized(lock) {
             totals.clear()
+            hourlyBuckets.clear()
+            dailyBuckets.clear()
             loaded = true
             publishLocked()
             val target = context?.applicationContext ?: appContext
@@ -163,6 +203,8 @@ internal object LocalGatewayUsageStore {
     fun resetForTests() {
         synchronized(lock) {
             totals.clear()
+            hourlyBuckets.clear()
+            dailyBuckets.clear()
             loaded = false
             appContext = null
             _summary.value = GatewayUsageSummary()
@@ -181,6 +223,33 @@ internal object LocalGatewayUsageStore {
         } else {
             0.0
         }
+    }
+
+    /** 合并一条持久化的趋势桶（同一时间桶的磁盘历史与内存新增量相加）。 */
+    private fun mergeBucketLocked(
+        bucket: GatewayUsageBucket,
+        target: LinkedHashMap<Long, MutableBucket>,
+    ) {
+        val merged = target.getOrPut(bucket.bucketStartMs) {
+            MutableBucket(bucket.bucketStartMs, bucket.label)
+        }
+        if (bucket.label.isNotBlank()) merged.label = bucket.label
+        merged.requests += bucket.requests.coerceAtLeast(0L)
+        merged.promptTokens += bucket.promptTokens.coerceAtLeast(0L)
+        merged.completionTokens += bucket.completionTokens.coerceAtLeast(0L)
+        merged.estimatedUsd += if (bucket.estimatedUsd.isFinite() && bucket.estimatedUsd > 0.0) {
+            bucket.estimatedUsd
+        } else {
+            0.0
+        }
+    }
+
+    /** 裁剪超出最近 24 小时 / 最近 7 天窗口的过期桶；调用方须持 [lock]。 */
+    private fun trimBucketsLocked(nowMs: Long) {
+        val hourCutoffMs = hourCutoffMs(nowMs)
+        hourlyBuckets.entries.removeAll { (startMs, _) -> startMs < hourCutoffMs }
+        val dayCutoffMs = dayCutoffMs(nowMs)
+        dailyBuckets.entries.removeAll { (startMs, _) -> startMs < dayCutoffMs }
     }
 
     /** 重新计算并发布汇总；调用方须持 [lock]。 */
@@ -202,13 +271,32 @@ internal object LocalGatewayUsageStore {
             totalCompletionTokens = entries.sumOf { it.completionTokens },
             totalEstimatedUsd = entries.sumOf { it.estimatedUsd },
             byModel = entries,
+            hourlyTrend = hourlyBuckets.values
+                .sortedBy { it.startMs }
+                .map { it.toUsageBucket() },
+            dailyTrend = dailyBuckets.values
+                .sortedBy { it.startMs }
+                .map { it.toUsageBucket() },
         )
     }
+
+    private fun MutableBucket.toUsageBucket(): GatewayUsageBucket = GatewayUsageBucket(
+        bucketStartMs = startMs,
+        label = label,
+        requests = requests,
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        estimatedUsd = estimatedUsd,
+    )
 
     /** 落盘当前汇总；调用方须持 [lock]。写失败只丢历史，不影响正在运行的网关。 */
     private fun persistLocked(context: Context) {
         runCatching {
-            val payload = GatewayUsageSnapshot(entries = _summary.value.byModel)
+            val payload = GatewayUsageSnapshot(
+                entries = _summary.value.byModel,
+                hourlyBuckets = _summary.value.hourlyTrend,
+                dailyBuckets = _summary.value.dailyTrend,
+            )
             val raw = json.encodeToString(GatewayUsageSnapshot.serializer(), payload)
             preferences(context).edit().putString(KEY_USAGE, raw).apply()
         }
@@ -225,4 +313,55 @@ internal object LocalGatewayUsageStore {
 
     private fun preferences(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+
+    private fun hourBucketOf(nowMs: Long): Pair<Long, String> {
+        val calendar = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val label = String.format(Locale.US, "%02d:00", calendar.get(Calendar.HOUR_OF_DAY))
+        return calendar.timeInMillis to label
+    }
+
+    private fun dayBucketOf(nowMs: Long): Pair<Long, String> {
+        val calendar = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val label = String.format(
+            Locale.US,
+            "%02d-%02d",
+            calendar.get(Calendar.MONTH) + 1,
+            calendar.get(Calendar.DAY_OF_MONTH),
+        )
+        return calendar.timeInMillis to label
+    }
+
+    private fun hourCutoffMs(nowMs: Long): Long {
+        val calendar = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.HOUR_OF_DAY, -23)
+        }
+        return calendar.timeInMillis
+    }
+
+    private fun dayCutoffMs(nowMs: Long): Long {
+        val calendar = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, -6)
+        }
+        return calendar.timeInMillis
+    }
 }

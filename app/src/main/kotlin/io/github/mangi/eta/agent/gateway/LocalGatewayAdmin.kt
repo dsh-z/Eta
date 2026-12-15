@@ -181,6 +181,7 @@ internal class DefaultLocalGatewayAdminHandler(
                 put("lastError", status.lastError)
             })
             put("authRequired", config.inboundApiKey.trim().isNotEmpty())
+            put("preferFastestProbe", config.preferFastestProbe)
             put("circuitSnapshot", circuitSnapshot)
             put("quotaTracker", quotaTracker)
             put("rateLimiter", rateLimiterSnapshot)
@@ -880,6 +881,21 @@ internal class DefaultLocalGatewayAdminHandler(
                 })
             }
         })
+        put("hourlyTrend", buildJsonArray {
+            summary.hourlyTrend.forEach { bucket -> add(usageBucketJson(bucket)) }
+        })
+        put("dailyTrend", buildJsonArray {
+            summary.dailyTrend.forEach { bucket -> add(usageBucketJson(bucket)) }
+        })
+    }
+
+    private fun usageBucketJson(bucket: GatewayUsageBucket): JsonObject = buildJsonObject {
+        put("bucketStartMs", bucket.bucketStartMs)
+        put("label", bucket.label)
+        put("requests", bucket.requests)
+        put("promptTokens", bucket.promptTokens)
+        put("completionTokens", bucket.completionTokens)
+        put("estimatedUsd", bucket.estimatedUsd)
     }
 
     private companion object {

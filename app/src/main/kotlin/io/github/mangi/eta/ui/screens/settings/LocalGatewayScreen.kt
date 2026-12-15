@@ -8,12 +8,15 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -51,6 +54,7 @@ import io.github.mangi.eta.agent.gateway.GatewayNodeProbeResult
 import io.github.mangi.eta.agent.gateway.GatewayRequestLog
 import io.github.mangi.eta.agent.gateway.GatewayRouteGroup
 import io.github.mangi.eta.agent.gateway.GatewayUpstreamNode
+import io.github.mangi.eta.agent.gateway.GatewayUsageBucket
 import io.github.mangi.eta.agent.gateway.GatewayUsageSummary
 import io.github.mangi.eta.agent.gateway.LocalGatewayConfig
 import io.github.mangi.eta.agent.gateway.LocalGatewayHost
@@ -1608,6 +1612,38 @@ private fun GatewayConfigCard(
                 },
             )
         }
+        Spacer(Modifier.height(14.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "测速优选同级节点",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "开启后同优先级节点会按最近一次探活延迟从低到高优选；关闭时保持原优先级顺序。",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Switch(
+                checked = config.preferFastestProbe,
+                onCheckedChange = { enabled ->
+                    onApplyConfig(
+                        { current -> current.copy(preferFastestProbe = enabled) },
+                        if (enabled) {
+                            "已开启测速优选同级节点"
+                        } else {
+                            "已关闭测速优选同级节点"
+                        },
+                    )
+                },
+            )
+        }
     }
 }
 
@@ -1617,6 +1653,7 @@ private fun GatewayUsageCard(
     summary: GatewayUsageSummary,
     onClear: () -> Unit,
 ) {
+    var trendRange by remember { mutableStateOf("24h") }
     DshSurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -1685,6 +1722,35 @@ private fun GatewayUsageCard(
             lineHeight = 15.sp,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "用量趋势",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            ChoiceChip(
+                text = "24h",
+                selected = trendRange == "24h",
+                onClick = { trendRange = "24h" },
+            )
+            Spacer(Modifier.width(4.dp))
+            ChoiceChip(
+                text = "7d",
+                selected = trendRange == "7d",
+                onClick = { trendRange = "7d" },
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        GatewayUsageTrendChart(
+            buckets = if (trendRange == "24h") summary.hourlyTrend else summary.dailyTrend,
+            rangeLabel = if (trendRange == "24h") "24 小时" else "7 天",
+        )
         if (summary.byModel.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             Text(
@@ -1714,6 +1780,142 @@ private fun GatewayUsageCard(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GatewayUsageTrendChart(
+    buckets: List<GatewayUsageBucket>,
+    rangeLabel: String,
+) {
+    if (buckets.isEmpty()) {
+        Text(
+            text = "暂无 $rangeLabel 趋势数据：产生请求后会自动按时间分桶统计。",
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        return
+    }
+    val ordered = buckets.sortedBy { it.bucketStartMs }
+    val maxRequests = ordered.maxOf { it.requests }.coerceAtLeast(1L)
+    val maxTokens = ordered.maxOf { it.promptTokens + it.completionTokens }.coerceAtLeast(1L)
+    val maxUsd = ordered.maxOf { it.estimatedUsd }.coerceAtLeast(0.000001)
+    val requestColor = DshPalette.blue()
+    val tokenColor = DshPalette.green()
+    val usdColor = DshPalette.orange()
+    val labelColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val trackColor = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.07f)
+    val peak = ordered.maxByOrNull { it.requests }
+    val totalRequests = ordered.sumOf { it.requests }
+    val totalTokens = ordered.sumOf { it.promptTokens + it.completionTokens }
+    val totalUsd = ordered.sumOf { it.estimatedUsd }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        ordered.forEach { bucket ->
+            val tokenCount = bucket.promptTokens + bucket.completionTokens
+            val requestFraction = (bucket.requests.toFloat() / maxRequests.toFloat()).coerceIn(0f, 1f)
+            val tokenFraction = (tokenCount.toFloat() / maxTokens.toFloat()).coerceIn(0f, 1f)
+            val usdFraction = (bucket.estimatedUsd.toFloat() / maxUsd.toFloat()).coerceIn(0f, 1f)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+                horizontalArrangement = Arrangement.spacedBy(1.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                GatewayTrendBar(fraction = requestFraction, color = requestColor, emptyColor = trackColor)
+                GatewayTrendBar(fraction = tokenFraction, color = tokenColor, emptyColor = trackColor)
+                GatewayTrendBar(fraction = usdFraction, color = usdColor, emptyColor = trackColor)
+            }
+        }
+    }
+    Spacer(Modifier.height(5.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = ordered.first().label,
+            fontSize = 10.sp,
+            color = labelColor,
+            maxLines = 1,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            text = ordered.last().label,
+            fontSize = 10.sp,
+            color = labelColor,
+            maxLines = 1,
+        )
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        GatewayTrendLegend(label = "请求", color = requestColor)
+        GatewayTrendLegend(label = "Token", color = tokenColor)
+        GatewayTrendLegend(label = "费用", color = usdColor)
+    }
+    Spacer(Modifier.height(5.dp))
+    Text(
+        text = "区间合计：${formatGatewayCount(totalRequests)} 次 · ${formatGatewayCount(totalTokens)} Token · ${formatGatewayUsd(totalUsd)}",
+        fontSize = 11.sp,
+        lineHeight = 15.sp,
+        color = labelColor,
+    )
+    if (peak != null) {
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = "峰值 ${peak.label}：${formatGatewayCount(peak.requests)} 次 · ${formatGatewayCount(peak.promptTokens + peak.completionTokens)} Token · ${formatGatewayUsd(peak.estimatedUsd)}",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = labelColor,
+        )
+    }
+}
+
+@Composable
+private fun RowScope.GatewayTrendBar(
+    fraction: Float,
+    color: Color,
+    emptyColor: Color,
+) {
+    val safeFraction = if (fraction > 0f) fraction.coerceIn(0.06f, 1f) else 0.04f
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight(safeFraction)
+            .clip(RoundedCornerShape(topStart = 1.5.dp, topEnd = 1.5.dp))
+            .background(if (fraction > 0f) color else emptyColor),
+    )
+}
+
+@Composable
+private fun GatewayTrendLegend(
+    label: String,
+    color: Color,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(7.dp)
+                .height(7.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(color),
+        )
+        Text(
+            text = label,
+            fontSize = 10.5.sp,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
     }
 }
 

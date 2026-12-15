@@ -61,6 +61,19 @@ code{font-family:ui-monospace,Consolas,monospace;background:var(--chip);border-r
 .connbox{margin-top:10px;border:1px solid var(--bd);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:8px}
 .connbox .row{gap:6px}
 .warnbox{background:rgba(217,119,6,.10);border:1px solid rgba(217,119,6,.35);color:var(--warn);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.5}
+.trend-chart{display:flex;align-items:flex-end;gap:4px;overflow-x:auto;padding:4px 0 2px}
+.trend-col{flex:1 0 36px;min-width:36px;display:flex;flex-direction:column;align-items:center;gap:4px}
+.trend-bars{height:120px;width:100%;display:flex;align-items:flex-end;justify-content:center;gap:2px}
+.trend-bars i{display:block;width:7px;max-width:30%;border-radius:3px 3px 0 0;min-height:2px}
+.trend-bars i.tb-req{background:var(--ac)}
+.trend-bars i.tb-tok{background:var(--ok)}
+.trend-bars i.tb-usd{background:var(--warn)}
+.trend-lbl{font-size:10px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.trend-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;font-size:11px;color:var(--muted)}
+.trend-legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px;vertical-align:middle}
+.trend-detail{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.trend-item{background:var(--chip);border-radius:8px;padding:5px 8px;font-size:11px;color:var(--muted);line-height:1.5}
+.trend-item b{color:var(--fg);font-size:12px}
 @media(max-width:640px){main{padding:10px}header{padding:8px 10px}}
 </style>
 </head>
@@ -202,6 +215,14 @@ code{font-family:ui-monospace,Consolas,monospace;background:var(--chip);border-r
 
 <section class="tab" id="tab-usage">
   <div class="grid g2" id="uKpis"></div>
+  <div class="card" style="margin-top:12px">
+    <div class="row" style="margin-bottom:8px">
+      <h3 style="margin-right:auto">用量趋势</h3>
+      <button class="btn sm" id="btnTrend24">24 小时</button>
+      <button class="btn ghost sm" id="btnTrend7d">7 天</button>
+    </div>
+    <div id="uTrend" class="mut">加载中…</div>
+  </div>
   <div class="card" style="margin-top:12px"><h3>各模型占比（请求 / Token / 费用）</h3><div id="uBars"></div></div>
   <div class="card" style="margin-top:12px">
     <div class="row">
@@ -226,6 +247,7 @@ code{font-family:ui-monospace,Consolas,monospace;background:var(--chip);border-r
       <div class="field"><label><input type="checkbox" id="setAutoStart"> 开机自启</label></div>
       <div class="field"><label><input type="checkbox" id="setBindLan"> 绑定局域网 (0.0.0.0)</label></div>
       <div class="field"><label><input type="checkbox" id="setAudit"> 记录审计请求体</label></div>
+      <div class="field"><label><input type="checkbox" id="setPreferFastest"> 测速优选同级节点（按最近探测延迟）</label></div>
       <div class="field"><label>首选端口</label><input id="setPort" type="number"></div>
       <div class="field"><label>熔断冷却秒数</label><input id="setCooldown" type="number"></div>
       <div class="field"><label>入站密钥（留空保持 *** 不覆盖）</label><input id="setKey" type="password" placeholder="***"></div>
@@ -266,6 +288,7 @@ code{font-family:ui-monospace,Consolas,monospace;background:var(--chip);border-r
 var $ = function(id){ return document.getElementById(id); };
 var API = "/v1/gateway";
 function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+function escapeHtml(s){ return esc(s); }
 var toastTimer=null;
 function toast(m){ var t=$("toast"); t.textContent=m; t.classList.add("on"); clearTimeout(toastTimer); toastTimer=setTimeout(function(){t.classList.remove("on");},2600); }
 function getKey(){ try{ return localStorage.getItem("eta_gateway_api_key")||""; }catch(e){ return ""; } }
@@ -1106,9 +1129,65 @@ $("btnPgSend").addEventListener("click", function(){
 
 /* ===================== 4 用量与日志 ===================== */
 var lastLogs=[];
+var lastUsage=null, trendRange="24h";
+function trendBucketHtml(b, maxReq, maxTok, maxUsd){
+  var req=Number(b.requests||0), pt=Number(b.promptTokens||0), ct=Number(b.completionTokens||0);
+  var tok=pt+ct, usd=Number(b.estimatedUsd||0), label=b.label||"";
+  var hReq=maxReq>0?Math.max(2,Math.round(req/maxReq*100)):2;
+  var hTok=maxTok>0?Math.max(2,Math.round(tok/maxTok*100)):2;
+  var hUsd=maxUsd>0?Math.max(2,Math.round(usd/maxUsd*100)):2;
+  var tip=label+" · 请求 "+req+" · Token "+tok+"（入"+pt+" / 出"+ct+"） · $"+usd.toFixed(4);
+  return '<div class="trend-col" title="'+escapeHtml(tip)+'">'+
+    '<div class="trend-bars">'+
+      '<i class="tb-req" style="height:'+hReq+'%"></i>'+
+      '<i class="tb-tok" style="height:'+hTok+'%"></i>'+
+      '<i class="tb-usd" style="height:'+hUsd+'%"></i>'+
+    '</div>'+
+    '<div class="trend-lbl">'+escapeHtml(label)+'</div>'+
+    '</div>';
+}
+function renderTrend(){
+  var box=$("uTrend"); if(!box) return;
+  var u=lastUsage||{};
+  var isDaily=trendRange==="7d";
+  var list=(isDaily?(u.dailyTrend||[]):(u.hourlyTrend||[])).slice();
+  $("btnTrend24").className="btn sm"+(isDaily?" ghost":"");
+  $("btnTrend7d").className="btn sm"+(isDaily?"":" ghost");
+  if(!list.length){
+    box.className="mut";
+    box.innerHTML='<div class="warnbox" style="background:var(--chip);border-color:var(--bd);color:var(--muted)">暂无趋势数据：产生请求后会自动按'+(isDaily?"天":"小时")+'分桶统计。</div>';
+    return;
+  }
+  list.sort(function(a,b){ return Number(a.bucketStartMs||0)-Number(b.bucketStartMs||0); });
+  var maxReq=0, maxTok=0, maxUsd=0;
+  list.forEach(function(b){
+    var pt=Number(b.promptTokens||0), ct=Number(b.completionTokens||0);
+    maxReq=Math.max(maxReq,Number(b.requests||0));
+    maxTok=Math.max(maxTok,pt+ct);
+    maxUsd=Math.max(maxUsd,Number(b.estimatedUsd||0));
+  });
+  var chart='<div class="trend-chart">';
+  list.forEach(function(b){ chart+=trendBucketHtml(b,maxReq,maxTok,maxUsd); });
+  chart+='</div>';
+  chart+='<div class="trend-legend">'+
+    '<span><i style="background:var(--ac)"></i>请求数</span>'+
+    '<span><i style="background:var(--ok)"></i>Token 总数</span>'+
+    '<span><i style="background:var(--warn)"></i>估算费用 ($)</span>'+
+    '<span>柱高按各指标最大值归一化；悬停查看明细</span></div>';
+  var items='<div class="trend-detail">';
+  list.forEach(function(b){
+    var req=Number(b.requests||0), pt=Number(b.promptTokens||0), ct=Number(b.completionTokens||0);
+    var tok=pt+ct, usd=Number(b.estimatedUsd||0);
+    items+='<div class="trend-item"><b>'+escapeHtml(b.label||"")+'</b> · 请求 '+escapeHtml(req)+' · Token '+escapeHtml(tok)+'（入'+escapeHtml(pt)+' / 出'+escapeHtml(ct)+'） · $'+escapeHtml(usd.toFixed(4))+'</div>';
+  });
+  items+='</div>';
+  box.className="";
+  box.innerHTML=chart+items;
+}
 function loadUsage(){
   return apiFetch("/admin/usage").then(function(d){
     var u=d.usage||d;
+    lastUsage=u;
     $("uKpis").innerHTML =
       '<div class="card kpi"><b>'+esc(u.totalRequests||0)+'</b><span>总请求</span></div>'+
       '<div class="card kpi"><b>'+esc((u.totalPromptTokens||0)+(u.totalCompletionTokens||0))+'</b><span>总 Token</span></div>'+
@@ -1127,6 +1206,7 @@ function loadUsage(){
         '<div class="barwrap"><div class="lbl"><span>费用 $'+esc(Number(usd).toFixed(4))+'</span><span>'+esc(maxC?Math.round(usd/maxC*100):0)+'%</span></div><div class="bar"><i style="width:'+(maxC?Math.max(2,Math.round(usd/maxC*100)):0)+'%"></i></div></div></div>';
     });
     $("uBars").innerHTML=html||'<span class="mut">暂无数据</span>';
+    renderTrend();
     var rows='<tr><th>模型</th><th>请求</th><th>输入Tok</th><th>输出Tok</th><th>费用($)</th></tr>';
     by.forEach(function(m){ rows+='<tr><td>'+esc(m.model||m.name)+'</td><td>'+esc(m.requests||0)+'</td><td>'+esc(m.promptTokens||0)+'</td><td>'+esc(m.completionTokens||0)+'</td><td>'+esc(Number(m.estimatedUsd||0).toFixed(4))+'</td></tr>'; });
     $("usageTbl").innerHTML=rows;
@@ -1136,6 +1216,8 @@ function loadUsage(){
     loadLogs();
   }).catch(function(e){ if(e.message!=="401 未授权") toast("加载用量失败: "+e.message); });
 }
+$("btnTrend24").addEventListener("click", function(){ trendRange="24h"; renderTrend(); });
+$("btnTrend7d").addEventListener("click", function(){ trendRange="7d"; renderTrend(); });
 $("btnUsageClear").addEventListener("click", function(){
   if(!confirm("确认清空全部用量统计？")) return;
   apiFetch("/admin/usage",{method:"DELETE"}).then(function(){ toast("用量已清空"); loadUsage(); })
@@ -1217,6 +1299,7 @@ function loadSettings(){
     $("setAutoStart").checked=!!s.autoStart;
     $("setBindLan").checked=!!s.bindLan;
     $("setAudit").checked=!!s.captureAuditBody;
+    $("setPreferFastest").checked=!!s.preferFastestProbe;
     $("setPort").value=s.preferredPort==null?"":s.preferredPort;
     $("setCooldown").value=s.cooldownSeconds==null?"":s.cooldownSeconds;
     $("setKey").value="";
@@ -1230,6 +1313,7 @@ $("btnSetSave").addEventListener("click", function(){
     body.autoStart=$("setAutoStart").checked;
     body.bindLan=$("setBindLan").checked;
     body.captureAuditBody=$("setAudit").checked;
+    body.preferFastestProbe=$("setPreferFastest").checked;
     if($("setPort").value) body.preferredPort=Number($("setPort").value);
     if($("setCooldown").value) body.cooldownSeconds=Number($("setCooldown").value);
     var k=$("setKey").value;

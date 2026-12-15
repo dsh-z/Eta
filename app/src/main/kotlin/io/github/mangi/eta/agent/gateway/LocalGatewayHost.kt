@@ -240,7 +240,14 @@ internal object LocalGatewayHost {
             candidateProvider = { virtualModel ->
                 val selected = LocalGatewayRepository.selectCandidateNodes(virtualModel)
                 // 优先避开配额头判定已耗尽的节点；若全部耗尽则仍按原顺序兜底尝试。
-                selected.filterNot { LocalGatewayQuotaTracker.isDepleted(it.id) }.ifEmpty { selected }
+                val candidates = selected
+                    .filterNot { LocalGatewayQuotaTracker.isDepleted(it.id) }
+                    .ifEmpty { selected }
+                orderCandidatesByFastestProbe(
+                    candidates = candidates,
+                    probeResults = _probeResults.value,
+                    preferFastestProbe = LocalGatewayRepository.currentConfig().preferFastestProbe,
+                )
             },
             virtualModelsProvider = {
                 LocalGatewayRepository.currentConfig().groups
@@ -435,6 +442,7 @@ internal object LocalGatewayHost {
         lastDispatchedSyncBaseUrlForTests = null
         appContext = null
         providerSyncHook = ::syncProviderDefault
+        _probeResults.value = emptyMap()
     }
 
     /**
@@ -605,4 +613,37 @@ internal object LocalGatewayHost {
 
     private fun Throwable.toErrorMessage(): String =
         message?.takeIf { it.isNotBlank() } ?: this.javaClass.simpleName
+}
+
+/**
+ * 按最近一次探活结果优选同优先级节点。
+ *
+ * 仅在 [preferFastestProbe] 为 `true` 且 [probeResults] 非空时生效：
+ * - 先按 `priority` 升序，保持原有优先级语义；
+ * - 同优先级内探活成功（`ok == true`）的节点优先，并按 `latencyMs` 升序；
+ * - 未探测或探活失败的节点排在后面，并保持它们在原列表里的相对顺序。
+ *
+ * 排序带原始下标兜底，避免不稳定排序打乱未探测节点的兜底顺序。
+ */
+internal fun orderCandidatesByFastestProbe(
+    candidates: List<GatewayUpstreamNode>,
+    probeResults: Map<String, GatewayNodeProbeResult>,
+    preferFastestProbe: Boolean,
+): List<GatewayUpstreamNode> {
+    if (!preferFastestProbe || probeResults.isEmpty() || candidates.size < 2) return candidates
+    return candidates.withIndex()
+        .sortedWith(
+            compareBy<IndexedValue<GatewayUpstreamNode>> { it.value.priority }
+                .thenBy { item ->
+                    if (probeResults[item.value.id]?.ok == true) 0 else 1
+                }
+                .thenBy { item ->
+                    probeResults[item.value.id]
+                        ?.takeIf { it.ok }
+                        ?.latencyMs
+                        ?: Long.MAX_VALUE
+                }
+                .thenBy { it.index },
+        )
+        .map { it.value }
 }

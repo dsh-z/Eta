@@ -3,7 +3,11 @@ package io.github.mangi.eta.agent.gateway
 import android.content.Context
 import io.github.mangi.eta.data.repository.SecretVaultCipher
 import java.util.Base64
+import java.util.Calendar
+import java.util.Locale
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -747,6 +751,173 @@ class LocalGatewayRoutingTest {
     }
 
     @Test
+    fun usageStoreBucketsHourlyAndDailyTrendsAndTrimsExpiredBuckets() {
+        LocalGatewayUsageStore.init(context)
+        val base = Calendar.getInstance().apply {
+            timeInMillis = System.currentTimeMillis()
+            set(Calendar.MINUTE, 15)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val calendar = Calendar.getInstance().apply { timeInMillis = base }
+        val expectedHourLabel = String.format(
+            Locale.US,
+            "%02d:00",
+            calendar.get(Calendar.HOUR_OF_DAY),
+        )
+        val expectedDayLabel = String.format(
+            Locale.US,
+            "%02d-%02d",
+            calendar.get(Calendar.MONTH) + 1,
+            calendar.get(Calendar.DAY_OF_MONTH),
+        )
+
+        LocalGatewayUsageStore.record("magpie-auto", 100L, 50L, 0.10, nowMs = base)
+        LocalGatewayUsageStore.record("magpie-auto", 20L, 10L, 0.05, nowMs = base + 10 * 60_000L)
+
+        // 同一小时 / 同一天内的多次请求累加到同一个桶。
+        val sameBucket = LocalGatewayUsageStore.currentSummary()
+        assertEquals(1, sameBucket.hourlyTrend.size)
+        assertEquals(1, sameBucket.dailyTrend.size)
+        val hourly = sameBucket.hourlyTrend.single()
+        assertEquals(expectedHourLabel, hourly.label)
+        assertEquals(2L, hourly.requests)
+        assertEquals(120L, hourly.promptTokens)
+        assertEquals(60L, hourly.completionTokens)
+        assertEquals(0.15, hourly.estimatedUsd, 1e-9)
+        val daily = sameBucket.dailyTrend.single()
+        assertEquals(expectedDayLabel, daily.label)
+        assertEquals(2L, daily.requests)
+        assertEquals(0.15, daily.estimatedUsd, 1e-9)
+
+        // 推进 25 小时：旧小时桶超出最近 24 小时窗口被裁剪，天桶仍保留 2 个且按时间升序。
+        val nextDay = addHours(base, 25)
+        LocalGatewayUsageStore.record("magpie-auto", 5L, 5L, 0.01, nowMs = nextDay)
+        val afterOneDay = LocalGatewayUsageStore.currentSummary()
+        assertEquals(1, afterOneDay.hourlyTrend.size)
+        assertEquals(2, afterOneDay.dailyTrend.size)
+        assertTrue(afterOneDay.dailyTrend[0].bucketStartMs < afterOneDay.dailyTrend[1].bucketStartMs)
+        assertEquals(3L, afterOneDay.totalRequests)
+
+        // 推进 8 天：更早的天桶也超出最近 7 天窗口，仅保留当前天桶；累计统计不受裁剪影响。
+        val later = addDays(base, 8)
+        LocalGatewayUsageStore.record("magpie-auto", 1L, 1L, 0.0, nowMs = later)
+        val trimmed = LocalGatewayUsageStore.currentSummary()
+        assertEquals(1, trimmed.hourlyTrend.size)
+        assertEquals(1, trimmed.dailyTrend.size)
+        assertEquals(4L, trimmed.totalRequests)
+        assertEquals(126L, trimmed.totalPromptTokens)
+        assertEquals(66L, trimmed.totalCompletionTokens)
+        assertEquals(0.16, trimmed.totalEstimatedUsd, 1e-9)
+    }
+
+    @Test
+    fun usageStorePersistsTrendsAndLoadsLegacySnapshot() {
+        LocalGatewayUsageStore.init(context)
+        val nowMs = System.currentTimeMillis()
+        LocalGatewayUsageStore.record("magpie-auto", 30L, 20L, 0.03, nowMs = nowMs)
+
+        LocalGatewayUsageStore.resetForTests()
+        LocalGatewayUsageStore.init(context)
+        val restored = LocalGatewayUsageStore.currentSummary()
+        assertEquals(1L, restored.totalRequests)
+        assertEquals(1, restored.hourlyTrend.size)
+        assertEquals(1, restored.dailyTrend.size)
+        assertEquals(1L, restored.hourlyTrend.single().requests)
+        assertEquals(30L, restored.hourlyTrend.single().promptTokens)
+        assertEquals(20L, restored.hourlyTrend.single().completionTokens)
+        assertEquals(0.03, restored.hourlyTrend.single().estimatedUsd, 1e-9)
+        assertEquals(1L, restored.dailyTrend.single().requests)
+
+        // 旧 JSON 只有 entries 字段：加载时趋势桶默认为空，不能破坏原有累计统计。
+        usagePrefs().edit().putString(
+            "usage_json",
+            """{"entries":[{"model":"legacy","requests":2,"promptTokens":10,"completionTokens":5,"estimatedUsd":0.02}]}""",
+        ).commit()
+        LocalGatewayUsageStore.resetForTests()
+        LocalGatewayUsageStore.init(context)
+        val legacy = LocalGatewayUsageStore.currentSummary()
+        assertEquals(2L, legacy.totalRequests)
+        assertEquals("legacy", legacy.byModel.single().model)
+        assertTrue(legacy.hourlyTrend.isEmpty())
+        assertTrue(legacy.dailyTrend.isEmpty())
+
+        // clear 同时清空趋势桶与累计统计。
+        LocalGatewayUsageStore.clear(context)
+        assertTrue(LocalGatewayUsageStore.currentSummary().hourlyTrend.isEmpty())
+        assertTrue(LocalGatewayUsageStore.currentSummary().dailyTrend.isEmpty())
+        assertTrue(LocalGatewayUsageStore.currentSummary().byModel.isEmpty())
+    }
+
+    @Test
+    fun preferFastestProbeOrdersSamePriorityNodesByProbeResult() {
+        val candidates = listOf(
+            node("slow", priority = 0),
+            node("fast", priority = 0),
+            node("failed", priority = 0),
+            node("unprobed", priority = 0),
+            node("lower-priority", priority = 1),
+        )
+        val probes = mapOf(
+            "slow" to probeResult("slow", ok = true, latencyMs = 300L),
+            "fast" to probeResult("fast", ok = true, latencyMs = 40L),
+            "failed" to probeResult("failed", ok = false, latencyMs = 5L),
+            "lower-priority" to probeResult("lower-priority", ok = true, latencyMs = 1L),
+        )
+
+        // 同优先级内：成功按延迟升序，失败 / 未探测保持原顺序靠后；低优先级不越级。
+        assertEquals(
+            listOf("fast", "slow", "failed", "unprobed", "lower-priority"),
+            orderCandidatesByFastestProbe(candidates, probes, preferFastestProbe = true)
+                .map { it.id },
+        )
+        // 开关关闭或没有任何探活结果时保持原顺序。
+        assertEquals(
+            candidates.map { it.id },
+            orderCandidatesByFastestProbe(candidates, probes, preferFastestProbe = false)
+                .map { it.id },
+        )
+        assertEquals(
+            candidates.map { it.id },
+            orderCandidatesByFastestProbe(candidates, emptyMap(), preferFastestProbe = true)
+                .map { it.id },
+        )
+    }
+
+    @Test
+    fun preferFastestProbeConfigDefaultsFalseAndSurvivesJsonRoundTrip() {
+        val legacy = Json { ignoreUnknownKeys = true }
+            .decodeFromString(LocalGatewayConfig.serializer(), """{"autoStart":false}""")
+        assertFalse(legacy.preferFastestProbe)
+
+        val enabled = LocalGatewayConfig(preferFastestProbe = true)
+        val encoded = Json { encodeDefaults = true }
+            .encodeToString(LocalGatewayConfig.serializer(), enabled)
+        assertTrue(encoded.contains("\"preferFastestProbe\":true"))
+        assertTrue(
+            Json { ignoreUnknownKeys = true }
+                .decodeFromString(LocalGatewayConfig.serializer(), encoded)
+                .preferFastestProbe,
+        )
+
+        // Admin usage JSON 同时输出小时与天趋势桶字段。
+        LocalGatewayUsageStore.init(context)
+        LocalGatewayUsageStore.record("magpie-auto", 10, 5, 0.01)
+        val usage = Json.parseToJsonElement(
+            DefaultLocalGatewayAdminHandler(context).usageJson(),
+        ).jsonObject
+        assertEquals(1, usage["hourlyTrend"]!!.jsonArray.size)
+        assertEquals(1, usage["dailyTrend"]!!.jsonArray.size)
+        val bucket = usage["hourlyTrend"]!!.jsonArray.single().jsonObject
+        assertTrue(bucket.containsKey("bucketStartMs"))
+        assertTrue(bucket.containsKey("label"))
+        assertTrue(bucket.containsKey("requests"))
+        assertTrue(bucket.containsKey("promptTokens"))
+        assertTrue(bucket.containsKey("completionTokens"))
+        assertTrue(bucket.containsKey("estimatedUsd"))
+    }
+
+    @Test
     fun exportConfigJsonRedactsStaticKeysAndInboundKey() {
         val config = LocalGatewayConfig(
             autoStart = false,
@@ -875,6 +1046,30 @@ class LocalGatewayRoutingTest {
 
     private fun usagePrefs() =
         context.getSharedPreferences("eta_local_gateway_usage_v1", Context.MODE_PRIVATE)
+
+    private fun addHours(baseMs: Long, hours: Int): Long =
+        Calendar.getInstance().apply {
+            timeInMillis = baseMs
+            add(Calendar.HOUR_OF_DAY, hours)
+        }.timeInMillis
+
+    private fun addDays(baseMs: Long, days: Int): Long =
+        Calendar.getInstance().apply {
+            timeInMillis = baseMs
+            add(Calendar.DAY_OF_YEAR, days)
+        }.timeInMillis
+
+    private fun probeResult(
+        nodeId: String,
+        ok: Boolean,
+        latencyMs: Long,
+    ): GatewayNodeProbeResult = GatewayNodeProbeResult(
+        nodeId = nodeId,
+        nodeName = "节点-$nodeId",
+        ok = ok,
+        statusCode = if (ok) 200 else 500,
+        latencyMs = latencyMs,
+    )
 
     private fun decodeConfig(raw: String): LocalGatewayConfig = Json { ignoreUnknownKeys = true }
         .decodeFromString(LocalGatewayConfig.serializer(), raw)

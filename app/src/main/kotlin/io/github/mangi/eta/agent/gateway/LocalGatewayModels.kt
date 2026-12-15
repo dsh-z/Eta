@@ -106,6 +106,8 @@ internal data class LocalGatewayConfig(
     val inboundApiKey: String = "",
     /** 是否把请求/响应正文片段写进审计日志；默认关闭，避免日志占满内存。 */
     val captureAuditBody: Boolean = false,
+    /** 是否按最近一次探活延迟优选同优先级节点；默认关闭以兼容旧配置。 */
+    val preferFastestProbe: Boolean = false,
 )
 
 /** 单次请求日志；只在内存中保留最近若干条，不落盘。 */
@@ -146,6 +148,17 @@ internal data class GatewayUsageEntry(
     val estimatedUsd: Double = 0.0,
 )
 
+/** 用量趋势分桶：按小时或按天聚合请求数 / Token / 估算费用。 */
+@Serializable
+internal data class GatewayUsageBucket(
+    val bucketStartMs: Long,
+    val label: String,
+    val requests: Long = 0L,
+    val promptTokens: Long = 0L,
+    val completionTokens: Long = 0L,
+    val estimatedUsd: Double = 0.0,
+)
+
 /** 网关用量的全局汇总；[byModel] 按请求数降序、同数量按模型名升序，保证展示稳定。 */
 internal data class GatewayUsageSummary(
     val totalRequests: Long = 0L,
@@ -153,6 +166,10 @@ internal data class GatewayUsageSummary(
     val totalCompletionTokens: Long = 0L,
     val totalEstimatedUsd: Double = 0.0,
     val byModel: List<GatewayUsageEntry> = emptyList(),
+    /** 最近 24 小时按小时分桶，按时间升序。 */
+    val hourlyTrend: List<GatewayUsageBucket> = emptyList(),
+    /** 最近 7 天按天分桶，按时间升序。 */
+    val dailyTrend: List<GatewayUsageBucket> = emptyList(),
 )
 
 /** 单节点连通性探测结果，供设置页「测试」按钮与批量探测展示。 */
