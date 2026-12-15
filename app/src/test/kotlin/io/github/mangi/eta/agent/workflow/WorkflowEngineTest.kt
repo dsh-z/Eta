@@ -32,11 +32,13 @@ class WorkflowEngineTest {
     fun setUp() {
         context = RuntimeEnvironment.getApplication()
         secretPrefs().edit().clear().commit()
+        WorkflowRepository.clearRunHistory(context)
     }
 
     @After
     fun tearDown() {
         secretPrefs().edit().clear().commit()
+        WorkflowRepository.clearRunHistory(context)
     }
 
     private val json = Json {
@@ -271,6 +273,104 @@ class WorkflowEngineTest {
         assertEquals("", decoded.description)
         assertEquals(60, decoded.steps.single().timeoutSeconds)
         assertEquals(WorkflowStepType.DELAY, decoded.steps.single().type)
+    }
+
+    // ---------- 执行历史持久化 ----------
+
+    @Test
+    fun runHistoryRecordSurvivesJsonRoundTrip() {
+        val original = WorkflowRunHistoryRecord(
+            id = "hist-1",
+            workflowId = "wf-daily-brief",
+            workflowName = "每日信息简报",
+            executedAtMs = 1_700_000_000_000L,
+            success = false,
+            finalOutput = "最终输出",
+            errorMessage = "第 1 步失败：超时",
+            stepResults = listOf(
+                WorkflowStepRunResult(
+                    stepId = "s1",
+                    title = "抓取",
+                    type = WorkflowStepType.HTTP,
+                    success = false,
+                    output = "第 1 步失败：超时",
+                    elapsedMs = 120L,
+                ),
+                WorkflowStepRunResult(
+                    stepId = "s2",
+                    title = "推送",
+                    type = WorkflowStepType.NOTIFY,
+                    success = true,
+                    output = "已通知",
+                    elapsedMs = 30L,
+                ),
+            ),
+        )
+
+        val decoded = json.decodeFromString<WorkflowRunHistoryRecord>(
+            json.encodeToString(original),
+        )
+
+        assertEquals(original, decoded)
+        assertEquals(2, decoded.stepResults.size)
+        assertEquals(WorkflowStepType.HTTP, decoded.stepResults.first().type)
+        assertEquals("第 1 步失败：超时", decoded.errorMessage)
+    }
+
+    @Test
+    fun appendRunHistoryKeepsNewestFirstAndRespectsLimit() {
+        listOf(
+            historyRecord(id = "h-old", executedAtMs = 100L, success = true),
+            historyRecord(id = "h-new", executedAtMs = 300L, success = false),
+            historyRecord(id = "h-mid", executedAtMs = 200L, success = true),
+        ).forEach { WorkflowRepository.appendRunHistory(context, it) }
+
+        val all = WorkflowRepository.listRunHistory(context)
+        val limited = WorkflowRepository.listRunHistory(context, limit = 2)
+
+        assertEquals(listOf("h-new", "h-mid", "h-old"), all.map { it.id })
+        assertEquals(listOf("h-new", "h-mid"), limited.map { it.id })
+        assertFalse(all.first().success)
+    }
+
+    @Test
+    fun appendRunHistoryTrimsOldestBeyondDefaultCapOfThirty() {
+        repeat(35) { index ->
+            WorkflowRepository.appendRunHistory(
+                context,
+                historyRecord(id = "h-${index + 1}", executedAtMs = (index + 1).toLong()),
+            )
+        }
+
+        val stored = WorkflowRepository.listRunHistory(context, limit = 100)
+
+        assertEquals(30, stored.size)
+        assertEquals("h-35", stored.first().id)
+        assertEquals("h-6", stored.last().id)
+        assertFalse(stored.any { it.id == "h-5" })
+    }
+
+    @Test
+    fun clearRunHistoryRemovesHistoryWithoutTouchingWorkflows() {
+        val workflow = WorkflowDefinition(
+            id = "wf-keep",
+            name = "保留的工作流",
+            steps = listOf(
+                step(id = "s1", type = WorkflowStepType.NOTIFY, template = "完成"),
+            ),
+        )
+        WorkflowRepository.saveWorkflow(context, workflow)
+        WorkflowRepository.appendRunHistory(
+            context,
+            historyRecord(id = "h-clear", executedAtMs = 10L),
+        )
+        assertEquals(1, WorkflowRepository.listRunHistory(context).size)
+
+        WorkflowRepository.clearRunHistory(context)
+
+        assertTrue(WorkflowRepository.listRunHistory(context).isEmpty())
+        assertEquals(workflow.id, WorkflowRepository.getWorkflow(context, workflow.id)?.id)
+        WorkflowRepository.deleteWorkflow(context, workflow.id)
     }
 
     // ---------- 模板预设 ----------
@@ -846,6 +946,20 @@ class WorkflowEngineTest {
 
     private fun workflowOf(vararg steps: WorkflowStep): WorkflowDefinition =
         WorkflowDefinition(id = "wf-engine-test", name = "引擎测试", steps = steps.toList())
+
+    private fun historyRecord(
+        id: String,
+        executedAtMs: Long,
+        success: Boolean = true,
+    ): WorkflowRunHistoryRecord = WorkflowRunHistoryRecord(
+        id = id,
+        workflowId = "wf-history",
+        workflowName = "历史测试",
+        executedAtMs = executedAtMs,
+        success = success,
+        finalOutput = "输出-$id",
+        errorMessage = if (success) null else "失败-$id",
+    )
 
     private fun secretPrefs() =
         context.getSharedPreferences(SecretVaultRepository.PREFERENCES_NAME, Context.MODE_PRIVATE)

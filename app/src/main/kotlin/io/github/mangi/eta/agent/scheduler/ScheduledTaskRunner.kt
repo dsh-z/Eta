@@ -11,8 +11,12 @@ import io.github.mangi.eta.agent.runtime.AgentExecutionService
 import io.github.mangi.eta.agent.runtime.archive.AgentExternalArchivePayload
 import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeClient
 import io.github.mangi.eta.agent.runtime.ipc.AgentRuntimeWire
+import io.github.mangi.eta.agent.workflow.WorkflowDefinition
 import io.github.mangi.eta.agent.workflow.WorkflowRepository
+import io.github.mangi.eta.agent.workflow.WorkflowRunHistoryRecord
+import io.github.mangi.eta.agent.workflow.WorkflowRunResult
 import io.github.mangi.eta.agent.workflow.WorkflowRunner
+import io.github.mangi.eta.agent.workflow.WorkflowStepRunResult
 import io.github.mangi.eta.config.Prefs
 import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.AppStrings
@@ -36,12 +40,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** 定时任务触发码前缀；后接工作流 id，可选 `?input=<urlEncoded>`。 */
@@ -115,6 +121,63 @@ internal object ScheduledTaskRunner {
     private val activeByTaskId = ConcurrentHashMap<String, ActiveExecution>()
     private val _activeTaskIds = MutableStateFlow<Set<String>>(emptySet())
     val activeTaskIds: StateFlow<Set<String>> = _activeTaskIds.asStateFlow()
+
+    /**
+     * 记录一次定时触发的工作流运行历史。
+     *
+     * - [record] 通过 CAS 保证同一次运行只写一条，取消/异常路径被内外两层 catch 同时覆盖时不会重复追加；
+     * - 写入放在 [NonCancellable] 中并只触发 `SharedPreferences.apply()` 的异步落盘，
+     *   既不阻塞取消链路，也不会因为协程已取消而跳过；
+     * - 持久化失败只告警不影响定时任务结果；[CancellationException] 原样抛出，绝不吞掉。
+     */
+    private class WorkflowRunHistoryTracker(private val context: Context) {
+        private val recorded = AtomicBoolean(false)
+        @Volatile
+        private var workflow: WorkflowDefinition? = null
+
+        fun bind(workflow: WorkflowDefinition) {
+            this.workflow = workflow
+        }
+
+        suspend fun record(
+            success: Boolean,
+            finalOutput: String = "",
+            errorMessage: String? = null,
+            stepResults: List<WorkflowStepRunResult> = emptyList(),
+            executedAtMs: Long = System.currentTimeMillis(),
+        ) {
+            val target = workflow ?: return
+            if (!recorded.compareAndSet(false, true)) return
+            withContext(NonCancellable) {
+                try {
+                    WorkflowRepository.appendRunHistory(
+                        context = context,
+                        record = WorkflowRunHistoryRecord(
+                            id = "run-" + UUID.randomUUID().toString().replace("-", "").take(12),
+                            workflowId = target.id,
+                            workflowName = target.name.ifBlank { target.id },
+                            executedAtMs = executedAtMs,
+                            success = success,
+                            finalOutput = finalOutput,
+                            errorMessage = errorMessage,
+                            stepResults = stepResults,
+                        ),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    AndroidAgentLogger.warn(
+                        "Scheduled workflow run history append failed: type=${failure.safeLogType()}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun workflowFailureMessage(failure: Throwable): String {
+        val reason = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
+        return "工作流执行异常：$reason"
+    }
 
     fun isTaskRunning(taskId: String): Boolean = activeByTaskId.containsKey(taskId)
 
@@ -276,6 +339,7 @@ internal object ScheduledTaskRunner {
 
         // 使用 LAZY 启动：先完成 executionJobHolder 赋值与 activeByTaskId 注册，再显式 start()，
         // 保证协程体读取 execution 时句柄一定已就绪（watchdog 超时才能正确标记 timedOut）。
+        val workflowHistory = WorkflowRunHistoryTracker(context)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val execution = executionJobHolder[0]
             try {
@@ -289,10 +353,21 @@ internal object ScheduledTaskRunner {
                     advanceSchedule = advanceSchedule,
                     timeoutMs = timeoutMs,
                     execution = execution,
+                    workflowHistory = workflowHistory,
                 )
             } catch (cancelled: CancellationException) {
+                // 定时工作流在内部尚未兜底时被取消：补写一条取消历史后原样抛出，不吞掉取消。
+                workflowHistory.record(
+                    success = false,
+                    errorMessage = "工作流执行已取消",
+                )
                 throw cancelled
             } catch (failure: Throwable) {
+                // 定时工作流抛出未预期异常时补写历史；已写过则由 tracker 幂等跳过。
+                workflowHistory.record(
+                    success = false,
+                    errorMessage = workflowFailureMessage(failure),
+                )
                 AndroidAgentLogger.warn("Scheduled task execution crashed: type=${failure.safeLogType()}")
                 val finishedAt = System.currentTimeMillis()
                 val reason = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
@@ -361,6 +436,7 @@ internal object ScheduledTaskRunner {
         advanceSchedule: Boolean,
         timeoutMs: Long,
         execution: ActiveExecution?,
+        workflowHistory: WorkflowRunHistoryTracker,
     ) {
         // 定时任务也可以直接触发工作流：提示词写 `workflow:<id>` 或
         // `workflow:<id>?input=<urlEncoded>` 即可，无需任何 Room 迁移。
@@ -406,33 +482,72 @@ internal object ScheduledTaskRunner {
                 return
             }
 
+            workflowHistory.bind(workflow)
             val workflowLabel = "工作流 / ${workflow.name.ifBlank { workflow.id }}"
-            ScheduledTaskRepository.recordRunStarted(
-                run = ScheduledTaskRun(
-                    id = runId,
-                    taskId = task.id,
-                    triggerSource = triggerSource,
-                    scheduledForAt = scheduledForAt,
-                    startedAt = startedAt,
-                    status = ScheduledTaskRunStatus.RUNNING,
-                    modelLabel = workflowLabel,
-                ),
-                context = context,
-            )
+            val timeoutMessage = "工作流执行超时（${task.timeoutSeconds} 秒）"
+            val cancelledMessage = "工作流执行已取消"
+            val partialStepResults = mutableListOf<WorkflowStepRunResult>()
             // 与 Runtime 路径一致：任务级硬超时仍然生效，超时按 TIMEOUT 记录。
             // 工作流的 SHELL 步骤必须服从任务自身的终端权限：未勾选终端工具的任务不能借工作流越权执行命令。
-            val workflowResult = withTimeoutOrNull(timeoutMs) {
-                WorkflowRunner.run(
+            var workflowResult: WorkflowRunResult? = null
+            try {
+                ScheduledTaskRepository.recordRunStarted(
+                    run = ScheduledTaskRun(
+                        id = runId,
+                        taskId = task.id,
+                        triggerSource = triggerSource,
+                        scheduledForAt = scheduledForAt,
+                        startedAt = startedAt,
+                        status = ScheduledTaskRunStatus.RUNNING,
+                        modelLabel = workflowLabel,
+                    ),
                     context = context,
-                    workflow = workflow,
-                    userInput = workflowTrigger.input,
-                    allowShell = task.capabilities.terminalTools,
                 )
+                workflowResult = withTimeoutOrNull(timeoutMs) {
+                    WorkflowRunner.run(
+                        context = context,
+                        workflow = workflow,
+                        userInput = workflowTrigger.input,
+                        allowShell = task.capabilities.terminalTools,
+                        onStepProgress = { _, stepResult ->
+                            if (stepResult != null) partialStepResults += stepResult
+                        },
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                // 取消也必须留痕：在 NonCancellable 中写入失败记录后再原样抛出取消。
+                workflowHistory.record(
+                    success = false,
+                    errorMessage = cancelledMessage,
+                    stepResults = partialStepResults.toList(),
+                )
+                throw cancelled
+            } catch (failure: Throwable) {
+                // 工作流抛异常同样写入历史，再交给外层记录定时任务失败与熔断。
+                workflowHistory.record(
+                    success = false,
+                    errorMessage = workflowFailureMessage(failure),
+                    stepResults = partialStepResults.toList(),
+                )
+                throw failure
             }
             val finishedAt = System.currentTimeMillis()
             val workflowSucceeded = workflowResult?.success == true
+            // 定时触发的工作流同样写入执行历史，便于在「工作流」页面查看与重试；
+            // 正常结束与超时（workflowResult == null）都在这里落一条记录。
+            workflowHistory.record(
+                success = workflowSucceeded,
+                finalOutput = workflowResult?.finalOutput.orEmpty(),
+                errorMessage = if (workflowResult == null) {
+                    timeoutMessage
+                } else {
+                    workflowResult.errorMessage
+                },
+                stepResults = workflowResult?.stepResults ?: partialStepResults.toList(),
+                executedAtMs = finishedAt,
+            )
             val summary = if (workflowResult == null) {
-                "工作流执行超时（${task.timeoutSeconds} 秒）"
+                timeoutMessage
             } else if (!workflowResult.success) {
                 (workflowResult.errorMessage ?: "工作流执行失败").take(300)
             } else {

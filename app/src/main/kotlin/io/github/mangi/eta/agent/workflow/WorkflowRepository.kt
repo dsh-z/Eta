@@ -15,12 +15,14 @@ internal object WorkflowRepository {
     private const val PREFS_NAME = "eta_workflows_v1"
     private const val KEY_WORKFLOWS = "workflows"
     private const val KEY_SEEDED = "seeded_defaults"
+    private const val KEY_RUN_HISTORY = "workflow_run_history_json"
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
     private val workflowsSerializer = ListSerializer(WorkflowDefinition.serializer())
+    private val runHistorySerializer = ListSerializer(WorkflowRunHistoryRecord.serializer())
     private val mutationLock = Any()
 
     /** 读取全部工作流；首次且本地为空时自动预置开箱即用示例。 */
@@ -72,6 +74,39 @@ internal object WorkflowRepository {
         }
     }
 
+    /** 读取执行历史：按执行时间降序，最多返回 [limit] 条；独立 key，不影响工作流定义。 */
+    fun listRunHistory(context: Context, limit: Int = 30): List<WorkflowRunHistoryRecord> =
+        synchronized(mutationLock) {
+            decodeRunHistory(preferences(context).getString(KEY_RUN_HISTORY, null))
+                .sortedByDescending { it.executedAtMs }
+                .take(limit.coerceAtLeast(0))
+        }
+
+    /** 追加一条执行历史：新记录置顶，超过 [maxRecords] 截断；任何持久化失败都不应让运行崩溃。 */
+    fun appendRunHistory(
+        context: Context,
+        record: WorkflowRunHistoryRecord,
+        maxRecords: Int = 30,
+    ) {
+        runCatching {
+            synchronized(mutationLock) {
+                val prefs = preferences(context)
+                val current = decodeRunHistory(prefs.getString(KEY_RUN_HISTORY, null))
+                val next = (listOf(record) + current).take(maxRecords.coerceAtLeast(0))
+                prefs.edit()
+                    .putString(KEY_RUN_HISTORY, encodeRunHistory(next))
+                    .apply()
+            }
+        }
+    }
+
+    /** 清空执行历史；只移除历史 key，绝不触碰工作流定义。 */
+    fun clearRunHistory(context: Context) {
+        synchronized(mutationLock) {
+            preferences(context).edit().remove(KEY_RUN_HISTORY).apply()
+        }
+    }
+
     private fun persist(context: Context, workflows: List<WorkflowDefinition>) {
         preferences(context).edit()
             .putString(KEY_WORKFLOWS, encode(workflows))
@@ -102,6 +137,22 @@ internal object WorkflowRepository {
 
     private fun encode(workflows: List<WorkflowDefinition>): String =
         json.encodeToString(workflowsSerializer, workflows)
+
+    /** 逐条解码执行历史：单条损坏只丢弃该条，不牵连整份历史。 */
+    internal fun decodeRunHistory(raw: String?): List<WorkflowRunHistoryRecord> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val elements = runCatching { json.parseToJsonElement(raw) as? JsonArray }
+            .getOrNull()
+            ?: return emptyList()
+        return elements.mapNotNull { element ->
+            runCatching {
+                json.decodeFromJsonElement(WorkflowRunHistoryRecord.serializer(), element)
+            }.getOrNull()
+        }.filter { it.id.isNotBlank() }
+    }
+
+    private fun encodeRunHistory(records: List<WorkflowRunHistoryRecord>): String =
+        json.encodeToString(runHistorySerializer, records)
 
     /**
      * 三个开箱即用示例：模型+通知、终端+模型+通知、HTTP+模型摘要。

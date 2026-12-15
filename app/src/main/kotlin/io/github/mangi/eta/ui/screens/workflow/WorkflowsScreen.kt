@@ -51,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.mangi.eta.agent.workflow.WorkflowDefinition
 import io.github.mangi.eta.agent.workflow.WorkflowRepository
 import io.github.mangi.eta.agent.workflow.WorkflowRunResult
+import io.github.mangi.eta.agent.workflow.WorkflowRunHistoryRecord
 import io.github.mangi.eta.agent.workflow.WorkflowRunner
 import io.github.mangi.eta.agent.workflow.WorkflowStep
 import io.github.mangi.eta.agent.workflow.WorkflowStepRunResult
@@ -83,11 +84,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Delete
+import top.yukonga.miuix.kmp.icon.symbol.ListView
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -126,6 +129,9 @@ internal fun WorkflowsScreen(
     val runPanelFlow = remember { MutableStateFlow<WorkflowRunPanelState?>(null) }
     val runPanel by runPanelFlow.collectAsStateWithLifecycle()
     var runJob by remember { mutableStateOf<Job?>(null) }
+    var runSession by remember { mutableStateOf(0) }
+    var historyVisible by remember { mutableStateOf(false) }
+    var historyRecords by remember { mutableStateOf(emptyList<WorkflowRunHistoryRecord>()) }
 
     LaunchedEffect(Unit) {
         try {
@@ -151,46 +157,76 @@ internal fun WorkflowsScreen(
         runJob?.cancel()
         lastRunInput = userInput
         runningWorkflow = workflow
+        val session = runSession + 1
+        runSession = session
         runPanelFlow.value = WorkflowRunPanelState(workflowName = workflow.name.ifBlank { workflow.id })
         // 工作流步骤含阻塞式模型 / Shell / HTTP 调用，整段试跑放到 Dispatchers.IO，避免主线程 ANR。
         runJob = scope.launch(Dispatchers.IO) {
-            val result = try {
-                WorkflowRunner.run(
-                    context = context,
-                    workflow = workflow,
-                    allowShell = true,
-                    userInput = userInput,
-                    onStepProgress = progress@{ index, stepResult ->
-                        val current = runPanelFlow.value ?: return@progress
-                        runPanelFlow.value = if (stepResult == null) {
-                            current.copy(activeIndex = index)
-                        } else {
-                            current.copy(activeIndex = -1, results = current.results + stepResult)
-                        }
-                    },
+            try {
+                val result = try {
+                    WorkflowRunner.run(
+                        context = context,
+                        workflow = workflow,
+                        allowShell = true,
+                        userInput = userInput,
+                        onStepProgress = progress@{ index, stepResult ->
+                            val current = runPanelFlow.value ?: return@progress
+                            runPanelFlow.value = if (stepResult == null) {
+                                current.copy(activeIndex = index)
+                            } else {
+                                current.copy(activeIndex = -1, results = current.results + stepResult)
+                            }
+                        },
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    // 统一包装成中文提示：保留关键原因，但不把裸异常类名 / 栈暴露给用户。
+                    WorkflowRunResult(
+                        workflowId = workflow.id,
+                        success = false,
+                        stepResults = runPanelFlow.value?.results.orEmpty(),
+                        finalOutput = "",
+                        errorMessage = friendlyWorkflowErrorMessage(
+                            failure = failure,
+                            fallback = "工作流启动失败，请检查步骤配置后重试",
+                        ),
+                    )
+                }
+                runPanelFlow.value = runPanelFlow.value?.copy(
+                    running = false,
+                    activeIndex = -1,
+                    success = result.success,
+                    finalOutput = result.finalOutput,
+                    errorMessage = result.errorMessage,
                 )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                // 统一包装成中文提示：保留关键原因，但不把裸异常类名 / 栈暴露给用户。
-                WorkflowRunResult(
-                    workflowId = workflow.id,
-                    success = false,
-                    stepResults = runPanelFlow.value?.results.orEmpty(),
-                    finalOutput = "",
-                    errorMessage = friendlyWorkflowErrorMessage(
-                        failure = failure,
-                        fallback = "工作流启动失败，请检查步骤配置后重试",
-                    ),
-                )
+                // 运行结束即写执行历史；持久化失败不能影响本次结果展示。
+                try {
+                    WorkflowRepository.appendRunHistory(
+                        context,
+                        WorkflowRunHistoryRecord(
+                            id = "run-" + UUID.randomUUID().toString().replace("-", "").take(12),
+                            workflowId = workflow.id,
+                            workflowName = workflow.name.ifBlank { workflow.id },
+                            executedAtMs = System.currentTimeMillis(),
+                            success = result.success,
+                            finalOutput = result.finalOutput,
+                            errorMessage = result.errorMessage,
+                            stepResults = result.stepResults,
+                        ),
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // 历史记录写入失败时保持运行结果可用。
+                }
+            } finally {
+                // 取消（含 CancellationException）或异常退出时也要收尾，避免面板停在 running=true。
+                // 仅当仍是当前这次运行时才更新，防止旧任务取消后的 finally 覆盖新任务状态。
+                if (runSession == session) {
+                    runPanelFlow.value = runPanelFlow.value?.copy(running = false, activeIndex = -1)
+                }
             }
-            runPanelFlow.value = runPanelFlow.value?.copy(
-                running = false,
-                activeIndex = -1,
-                success = result.success,
-                finalOutput = result.finalOutput,
-                errorMessage = result.errorMessage,
-            )
         }
     }
 
@@ -220,6 +256,8 @@ internal fun WorkflowsScreen(
                     step.copy(
                         title = step.title.trim().ifBlank { step.type.defaultTitle() },
                         timeoutSeconds = step.timeoutSeconds.coerceIn(1, 600),
+                        maxRetries = step.maxRetries.coerceIn(0, 3),
+                        continueOnFailure = step.continueOnFailure,
                     )
                 },
             )
@@ -256,10 +294,52 @@ internal fun WorkflowsScreen(
         editing = preset.toWorkflowDefinition(newWorkflowId())
     }
 
+    /** 打开历史弹窗时从持久化仓库重新读取，避免看到过期的运行记录。 */
+    val openHistory: () -> Unit = {
+        historyVisible = true
+        scope.launch {
+            historyRecords = try {
+                withContext(Dispatchers.IO) { WorkflowRepository.listRunHistory(context) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                Toast.makeText(
+                    context,
+                    "读取执行历史失败：" + friendlyWorkflowErrorMessage(failure, "本地存储读取异常"),
+                    Toast.LENGTH_LONG,
+                ).show()
+                emptyList()
+            }
+        }
+    }
+
+    val clearHistory: () -> Unit = {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { WorkflowRepository.clearRunHistory(context) }
+                historyRecords = emptyList()
+                Toast.makeText(context, "已清空执行历史", Toast.LENGTH_SHORT).show()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                Toast.makeText(
+                    context,
+                    "清空执行历史失败：" + friendlyWorkflowErrorMessage(failure, "本地存储写入异常"),
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
     ScaffoldPage(
         title = "工作流",
         onBack = onBack,
         actions = {
+            TopBarActionButton(
+                icon = MiuixIcons.Symbol.ListView,
+                contentDescription = "执行历史",
+                onClick = openHistory,
+            )
             TopBarActionButton(
                 icon = MiuixIcons.Symbol.Add,
                 contentDescription = "新建工作流",
@@ -268,14 +348,21 @@ internal fun WorkflowsScreen(
         },
     ) {
         item(key = "workflow_intro") {
-            Text(
-                text = "把模型提示词、终端脚本、HTTP 请求、通知与延时串成可复用流程；" +
-                    "定时任务提示词填写 workflow:<id> 即可自动触发。",
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            )
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Text(
+                    text = "把模型提示词、终端脚本、HTTP 请求、通知与延时串成可复用流程；" +
+                        "定时任务提示词填写 workflow:<id> 即可自动触发。",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(Modifier.height(8.dp))
+                DshTagBadge(
+                    text = "执行历史",
+                    color = MiuixTheme.colorScheme.primary,
+                    onClick = openHistory,
+                )
+            }
         }
         if (loaded && workflows.isEmpty()) {
             item(key = "workflow_empty") {
@@ -324,7 +411,8 @@ internal fun WorkflowsScreen(
         }
         item(key = "workflow_footer") {
             Text(
-                text = "步骤按从上到下的顺序执行；任一步失败会立即中断，运行面板保留每步耗时与输出。",
+                text = "步骤按从上到下的顺序执行；默认失败即停，支持单步配置重试或失败后继续，" +
+                    "运行面板保留每步耗时与输出。",
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -388,6 +476,14 @@ internal fun WorkflowsScreen(
                 runningWorkflow = null
                 runPanelFlow.value = null
             },
+        )
+    }
+
+    if (historyVisible) {
+        WorkflowHistoryDialog(
+            records = historyRecords,
+            onClear = clearHistory,
+            onDismiss = { historyVisible = false },
         )
     }
 
@@ -838,6 +934,217 @@ private fun WorkflowRunDialog(
                     color = MiuixTheme.colorScheme.onSurfaceVariantActions,
                     onClick = onDismiss,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkflowHistoryDialog(
+    records: List<WorkflowRunHistoryRecord>,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        DshSurfaceCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "执行历史",
+                        style = MiuixTheme.textStyles.body1.copy(fontWeight = FontWeight.SemiBold),
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "最近 ${records.size} 条记录 · 最多保留 30 条",
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 470.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (records.isEmpty()) {
+                    Text(
+                        text = "暂无执行记录，运行任意工作流后会在此显示结果。",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                } else {
+                    records.forEach { record ->
+                        key(record.id) {
+                            WorkflowHistoryRecordCard(record)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (records.isNotEmpty()) {
+                    DshTagBadge(
+                        text = "清空历史",
+                        color = DshPalette.red(),
+                        onClick = onClear,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                DshTagBadge(
+                    text = "关闭",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    onClick = onDismiss,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkflowHistoryRecordCard(record: WorkflowRunHistoryRecord) {
+    var stepsExpanded by remember(record.id) { mutableStateOf(false) }
+    val statusColor = if (record.success) DshPalette.green() else DshPalette.red()
+    val successCount = record.stepResults.count { it.success }
+    val failCount = record.stepResults.size - successCount
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MiuixTheme.colorScheme.surfaceContainer)
+            .border(0.7.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            DshTagBadge(
+                text = if (record.success) "成功" else "失败",
+                color = statusColor,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = record.workflowName.ifBlank { record.workflowId },
+                style = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.Medium),
+                color = MiuixTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Text(
+            text = "触发码：workflow:${record.workflowId} · ${formatRunHistoryTime(record.executedAtMs)}",
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val errorText = record.errorMessage?.trim().orEmpty()
+        if (errorText.isNotEmpty()) {
+            Text(
+                text = "错误：$errorText",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = DshPalette.red(),
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else if (record.finalOutput.isNotBlank()) {
+            Text(
+                text = "输出摘要：${record.finalOutput.take(240)}",
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = if (record.stepResults.isEmpty()) {
+                    "步骤结果：无"
+                } else {
+                    "步骤结果：共 ${record.stepResults.size} 步（成功 $successCount · 失败 $failCount）"
+                },
+                fontSize = 11.sp,
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                modifier = Modifier.weight(1f),
+            )
+            if (record.stepResults.isNotEmpty()) {
+                DshTagBadge(
+                    text = if (stepsExpanded) "收起步骤" else "展开步骤",
+                    color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                    onClick = { stepsExpanded = !stepsExpanded },
+                )
+            }
+        }
+        if (stepsExpanded) {
+            record.stepResults.forEachIndexed { index, stepResult ->
+                val stepColor = if (stepResult.success) DshPalette.green() else DshPalette.red()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (stepResult.success) "✓" else "✗",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = stepColor,
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "#${index + 1} ${stepResult.title.ifBlank { stepResult.type.label() }}",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = formatElapsed(stepResult.elapsedMs),
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                    }
+                    if (stepResult.output.isNotBlank()) {
+                        Text(
+                            text = stepResult.output.take(200),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (stepResult.success) {
+                                MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            } else {
+                                DshPalette.red()
+                            },
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1295,6 +1602,51 @@ private fun StepEditorCard(
                 FieldErrorText(message)
             }
         }
+        Text(
+            text = "失败重试（0–3 次）",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            (0..3).forEach { retry ->
+                DshTagBadge(
+                    text = "$retry 次",
+                    color = MiuixTheme.colorScheme.primary,
+                    selected = step.maxRetries.coerceIn(0, 3) == retry,
+                    onClick = { onChange(step.copy(maxRetries = retry)) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "失败后继续",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "该步最终失败（含重试耗尽）后仍继续执行后续步骤，整条运行仍标记为失败。",
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Switch(
+                checked = step.continueOnFailure,
+                onCheckedChange = { checked ->
+                    onChange(step.copy(continueOnFailure = checked))
+                },
+            )
+        }
         PlaceholderChips(
             onInsert = { token ->
                 templateState.setTextAndPlaceCursorAtEnd(
@@ -1403,3 +1755,6 @@ private fun formatElapsed(ms: Long): String =
 
 private fun formatUpdatedAt(ms: Long): String =
     SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ms))
+
+private fun formatRunHistoryTime(ms: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(ms))

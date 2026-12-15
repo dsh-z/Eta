@@ -66,6 +66,7 @@ data class WorkflowDefinition(
 )
 
 /** 单步执行结果；成功与失败都会产出，供运行面板实时展示。 */
+@Serializable
 data class WorkflowStepRunResult(
     val stepId: String,
     val title: String,
@@ -82,12 +83,26 @@ data class WorkflowStepRunResult(
  * - 失败步骤开启 `continueOnFailure` 时继续执行后续步骤，但 [success] 仍为 false，
  *   [errorMessage] 汇总所有被跳过的失败步骤，避免「有步骤失败却显示全部成功」。
  */
+@Serializable
 data class WorkflowRunResult(
     val workflowId: String,
     val success: Boolean,
     val stepResults: List<WorkflowStepRunResult>,
     val finalOutput: String,
     val errorMessage: String? = null,
+)
+
+/** 一次工作流运行的历史记录，独立于工作流定义持久化，供历史列表与配置重试/跳过使用。 */
+@Serializable
+data class WorkflowRunHistoryRecord(
+    val id: String,
+    val workflowId: String,
+    val workflowName: String,
+    val executedAtMs: Long,
+    val success: Boolean,
+    val finalOutput: String = "",
+    val errorMessage: String? = null,
+    val stepResults: List<WorkflowStepRunResult> = emptyList(),
 )
 
 /** `{{prev}}` / `{{stepN}}` / `{{input}}` 共用一次正则替换，避免用户输入被二次展开。 */
