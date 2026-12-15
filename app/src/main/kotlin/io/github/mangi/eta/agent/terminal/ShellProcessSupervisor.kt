@@ -292,18 +292,30 @@ internal class ShellProcessSupervisor(
         command: String?,
         sharedMounts: List<SharedFolderMount> = emptyList(),
         termType: String = "dumb",
+        publicStorageGranted: Boolean = TerminalRuntime.publicStorageGranted,
     ): String {
         if (LinuxEnvironmentPaths.backendOf(rootfsPath) == LinuxExecutionBackend.PROOT) {
-            return ProotCommandBuilder.payload(rootfsPath, command, sharedMounts, termType)
+            return ProotCommandBuilder.payload(
+                rootfsPath, command, sharedMounts, termType, publicStorageGranted = publicStorageGranted,
+            )
         }
         val rootfs = shellQuote(rootfsPath)
         val mode = if (command == null) "session" else "command"
         val payload = shellQuote(command.orEmpty())
-        // name 经 SharedFolderMounts 校验只含 [A-Za-z0-9._-]，可安全拼进双引号路径。
-        val mountsBlock = sharedMounts.joinToString("\n") { mount ->
-            "eta_mount_optional ${shellQuote(mount.sourcePath)} " +
-                "\"\$eta_rootfs${SharedFolderMounts.LINUX_MOUNTS_ROOT}/${mount.name}\" bind"
-        }
+        // 拼进 shell 命令前再做一次运行期校验：非法名称/禁区路径/重名一律跳过，避免注入。
+        // 校验通过的名称只含 [A-Za-z0-9._-]，可安全拼进双引号路径。
+        val seenNames = mutableSetOf<String>()
+        val mountsBlock = sharedMounts.asSequence().mapNotNull { mount ->
+            val normalized = SharedFolderMounts.normalizeSourcePath(mount.sourcePath) ?: return@mapNotNull null
+            if (!ProotCommandBuilder.permittedSharedSource(normalized, publicStorageGranted)) return@mapNotNull null
+            if (SharedFolderMounts.isSafeRuntimeMount(mount, seenNames) != null) {
+                return@mapNotNull null
+            }
+            "eta_mount_shared ${shellQuote(normalized)} " +
+                "\"\$eta_rootfs${SharedFolderMounts.LINUX_MOUNTS_ROOT}/${mount.name.trim()}\""
+        }.take(SharedFolderMounts.MAX_MOUNTS).joinToString("\n")
+        val forbiddenSharedSources = SharedFolderMounts.runtimeForbiddenSourcePatterns(publicStorageGranted)
+        val hasStorageGrant = if (publicStorageGranted) "true" else "false"
         val innerScriptHead = """
             eta_rootfs=${'$'}1
             eta_busybox=${'$'}2
@@ -326,7 +338,7 @@ internal class ShellProcessSupervisor(
             "${'$'}eta_busybox" mount -t proc proc "${'$'}eta_rootfs/proc" || exit 125
             eta_mount_required /dev "${'$'}eta_rootfs/dev" rbind
             eta_mount_optional /sys "${'$'}eta_rootfs/sys" rbind
-            if [ -d /storage/emulated/0 ]; then
+            if $hasStorageGrant && [ -d /storage/emulated/0 ]; then
               eta_mount_optional /storage/emulated/0 "${'$'}eta_rootfs/storage/emulated/0" bind
             fi
             [ -d /data/local/tmp ] || exit 125
@@ -365,7 +377,20 @@ internal class ShellProcessSupervisor(
         val innerScript = if (mountsBlock.isEmpty()) {
             "$innerScriptHead\n$innerScriptTail"
         } else {
-            "$innerScriptHead\n$mountsBlock\n$innerScriptTail"
+            // Root 可能看见 App UID 无权解析的链接，在 namespace 里重新解析后再挂载。
+            val sharedMountFunction = """
+                eta_mount_shared() {
+                  eta_resolved=${'$'}("${'$'}eta_busybox" readlink -fn "${'$'}1" 2>/dev/null && printf .) || return 0
+                  eta_resolved=${'$'}{eta_resolved%.}
+                  case "${'$'}eta_resolved" in
+                    $forbiddenSharedSources|*:*|*${shellQuote("\r")}*|*${shellQuote("\n")}*) return 0 ;;
+                    /*) [ -d "${'$'}eta_resolved" ] || return 0 ;;
+                    *) return 0 ;;
+                  esac
+                  eta_mount_optional "${'$'}eta_resolved" "${'$'}2" bind
+                }
+            """.trimIndent()
+            "$innerScriptHead\n$sharedMountFunction\n$mountsBlock\n$innerScriptTail"
         }
         val discovery = AndroidBusyBox.discoveryScript()
         // Alpine 的 /bin/sh 是指向 /bin/busybox 的绝对符号链接，Android 侧 -x 会按宿主根目录

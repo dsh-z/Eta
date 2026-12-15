@@ -103,6 +103,42 @@ class SharedFolderMountsTest {
     }
 
     @Test
+    fun decodeFiltersUnsafeEntriesBeforeReservingNamesAndSources() {
+        val json = """[
+            {"name":"share","source":"/data/local/tmp/eta/mounts"},
+            {"name":"share","source":"/data/with:colon/../safe"},
+            {"name":"share","source":"/data/unsafe\r"},
+            {"name":"share","source":"/data/unsafe\u0000"},
+            {"name":"..","source":"/data/eta-test-safe"},
+            {"name":42,"source":"/data/eta-test-safe"},
+            {"name":" share ","source":"/data//eta-test-safe/."},
+            {"name":"share","source":"/data/eta-test-other"},
+            {"name":"duplicate-source","source":"/data/eta-test-safe"}
+        ]"""
+        assertEquals(
+            listOf(SharedFolderMount("share", "/data/eta-test-safe")),
+            SharedFolderMounts.decode(json),
+        )
+    }
+
+    @Test
+    fun runtimeValidationRejectsForbiddenCanonicalPathsBeforeReservingName() {
+        val mount = SharedFolderMount(" docs ", "/data/eta-test-alias")
+        val seen = mutableSetOf<String>()
+        for (target in listOf("/", "/proc/self", "/system/bin", "/data/with:colon", "/data/bad\n", "")) {
+            assertEquals("invalid-source", SharedFolderMounts.isSafeRuntimeMount(mount, seen) { target })
+            assertTrue(seen.isEmpty())
+        }
+        assertEquals(
+            "invalid-source",
+            SharedFolderMounts.isSafeRuntimeMount(mount, seen, listOf("/data/private")) { "/data/private/documents" },
+        )
+        assertNull(SharedFolderMounts.isSafeRuntimeMount(mount, seen) { "/proc-documents" })
+        assertEquals("duplicate-name", SharedFolderMounts.isSafeRuntimeMount(mount, seen) { null })
+        assertEquals(setOf("docs"), seen)
+    }
+
+    @Test
     fun decodeCapsAtMaxMounts() {
         val mounts = (1..SharedFolderMounts.MAX_MOUNTS + 4).map {
             SharedFolderMount(name = "m$it", sourcePath = "/sdcard/d$it")
@@ -122,6 +158,7 @@ class SharedFolderMountsTest {
         val payload = supervisor.buildLinuxPayload(
             rootfsPath = "/data/user/0/app/files/terminal/alpine/rootfs",
             command = "ls",
+            publicStorageGranted = true,
             sharedMounts = listOf(
                 SharedFolderMount(name = "dl", sourcePath = "/sdcard/Download"),
                 SharedFolderMount(name = "app", sourcePath = "/data/data/com.example.app/files"),
@@ -131,8 +168,8 @@ class SharedFolderMountsTest {
         // 整个 inner script 被 shellQuote 包裹，挂载源路径两侧的单引号会被转义；按无引号片段断言。
         assertTrue(payload.contains("/sdcard/Download"))
         assertTrue(payload.contains("/data/data/com.example.app/files"))
-        assertTrue(payload.contains("\$eta_rootfs/workspace/mounts/dl\" bind"))
-        assertTrue(payload.contains("\$eta_rootfs/workspace/mounts/app\" bind"))
+        assertTrue(payload.contains("\$eta_rootfs/workspace/mounts/dl\""))
+        assertTrue(payload.contains("\$eta_rootfs/workspace/mounts/app\""))
         // 共享挂载必须在 workspace bind 之后执行，目标路径才落在已挂载的 workspace 上。
         val workspaceBind = payload.indexOf("eta_mount_required /data/local/tmp/eta")
         val sharedMount = payload.indexOf("workspace/mounts/dl")

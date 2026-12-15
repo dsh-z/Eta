@@ -8,6 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import io.github.mangi.eta.agent.terminal.linux.AlpineEnvironmentPaths
+import io.github.mangi.eta.agent.terminal.linux.SharedFolderMount
 
 class ShellProcessSupervisorTest {
     @Test
@@ -64,6 +65,33 @@ class ShellProcessSupervisorTest {
             command = "python3 --version",
         )
         assertTrue(debianPayload.contains("/usr/bin/env -i"))
+    }
+
+    @Test
+    fun chrootSharedMountsFilterEntriesAndRecheckCanonicalSourceInNamespace() {
+        val supervisor = ShellProcessSupervisor()
+        val payload = supervisor.buildLinuxPayload(
+            rootfsPath = "/data/user/0/app/files/terminal/alpine/rootfs",
+            command = "true",
+            sharedMounts = listOf(
+                SharedFolderMount("docs", "/proc/eta-test-forbidden"),
+                SharedFolderMount("docs", "/data/eta-test:colon/../eta-test-invalid"),
+                SharedFolderMount("docs", "/sdcard/eta-test-ungranted"),
+                SharedFolderMount("bad name", "/data/eta-test-invalid-name"),
+                SharedFolderMount(" docs ", "/data//eta-test-valid/."),
+                SharedFolderMount("docs", "/data/eta-test-duplicate"),
+            ),
+            publicStorageGranted = false,
+        )
+        assertTrue(payload.contains("/data/eta-test-valid"))
+        assertEquals(1, Regex("/workspace/mounts/docs").findAll(payload).count())
+        for (suffix in listOf("forbidden", "invalid", "ungranted", "invalid-name", "duplicate")) {
+            assertFalse(payload.contains("eta-test-$suffix"))
+        }
+        assertTrue(payload.contains("readlink -fn \"\$1\""))
+        assertTrue(payload.contains("/|/proc|/proc/*"))
+        assertTrue(payload.contains("/storage|/storage/*"))
+        assertTrue(payload.contains("eta_mount_optional \"\$eta_resolved\" \"\$2\" bind"))
     }
 
     @Test

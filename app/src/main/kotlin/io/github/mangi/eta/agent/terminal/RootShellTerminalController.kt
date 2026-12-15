@@ -61,12 +61,12 @@ internal class RootShellTerminalController(
     private fun terminal(args: JSONObject): String = when (args.optString("action", "exec").lowercase()) {
         "open" -> openSession(
             identity = args.optString("identity"),
-            cwd = args.optString("cwd").ifBlank { null },
+            cwd = optionalTerminalCwd(args),
             environment = args.optString("environment", "android"),
         )
         "exec" -> execInTerminal(
             command = args.requiredText("command"),
-            cwd = args.optString("cwd").ifBlank { null },
+            cwd = optionalTerminalCwd(args),
             timeoutMs = args.optInt("timeout_ms", 30_000),
             identity = args.optString("identity"),
             environment = args.optString("environment", "android"),
@@ -86,7 +86,7 @@ internal class RootShellTerminalController(
                 val environment = normalizeEnvironment(args.optString("environment", "android"))
                 val identity = normalizeIdentity(args.optString("identity").ifBlank { defaultIdentity(environment) })
                 environmentPreflight(identity, environment)?.let { return it }
-                val cwd = normalizeCwd(args.optString("cwd").ifBlank { null }, environment, identity)
+                val cwd = normalizeCwd(optionalTerminalCwd(args), environment, identity)
                 val command = args.requiredText("command")
                 if (command.isBlank()) return errorJson("INVALID_ARGUMENT", "command 不能为空")
                 jobs.start(launcher, command, cwd, identity, environment,
@@ -103,7 +103,7 @@ internal class RootShellTerminalController(
     private fun terminalDaemon(args: JSONObject): String = when (args.optString("action").lowercase()) {
         "start" -> daemonStart(
             command = args.requiredText("command"),
-            cwd = args.optString("cwd").ifBlank { null },
+            cwd = optionalTerminalCwd(args),
             identity = args.optString("identity"),
             environment = args.optString("environment", "android"),
         )
@@ -685,10 +685,13 @@ internal class RootShellTerminalController(
         return safeCwd == workspace || safeCwd.startsWith("$workspace/")
     }
 
+    private fun optionalTerminalCwd(args: JSONObject): String? =
+        args.optString("cwd").takeUnless { it.isBlank() && '\r' !in it && '\n' !in it }
+
     private fun normalizeCwd(cwd: String?, environment: TerminalEnvironment, identity: String): String {
         val defaultCwd = if (environment.isLinux) executionContext.effectiveLinuxCwd else executionContext.effectiveAndroidCwd
         val requested = cwd.orEmpty().ifEmpty { defaultCwd }
-        require('\u0000' !in requested && requested.length <= 4096) { "工作目录无效或过长" }
+        require(requested.none { it == '\u0000' || it == '\r' || it == '\n' } && requested.length <= 4096) { "工作目录无效或过长" }
         val environmentPath = when {
             requested == "~" || requested.startsWith("~/") || requested.startsWith("/") -> requested
             else -> "$defaultCwd/$requested"
@@ -702,17 +705,25 @@ internal class RootShellTerminalController(
         } else normalizePath(environmentPath)
     }
 
-    private fun normalizePath(path: String): String {
+    internal fun normalizePath(path: String): String {
         val raw = path
-        require(raw.isNotEmpty() && '\u0000' !in raw) { "path 无效" }
+        require(raw.isNotEmpty() && raw.none { it == '\u0000' || it == '\r' || it == '\n' }) { "path 无效" }
         val effective = when {
             raw == "~" -> USER_STORAGE
             raw.startsWith("~/") -> USER_STORAGE + "/" + raw.removePrefix("~/")
             raw.startsWith("/") -> raw
             else -> "${TerminalRuntime.ROOT_WORKSPACE_PATH}/$raw"
         }
+        val segments = mutableListOf<String>()
+        effective.split('/').forEach { segment ->
+            when (segment) {
+                "", "." -> Unit
+                ".." -> segments.removeLastOrNull()
+                else -> segments += segment
+            }
+        }
         // Root 可见的链接未必对 App UID 可见，交给目标 Shell 按真实命名空间解析。
-        return effective
+        return "/" + segments.joinToString("/")
     }
 
     private fun startSessionProcess(

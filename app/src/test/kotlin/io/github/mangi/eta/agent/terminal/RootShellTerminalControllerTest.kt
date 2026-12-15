@@ -5,6 +5,7 @@ import java.io.File
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -15,6 +16,40 @@ class RootShellTerminalControllerTest {
 
     @get:Rule
     val temporaryFolder = TemporaryFolder()
+
+    @Test
+    fun rootPathNormalizationFoldsDotSegmentsWithoutCrossingRoot() {
+        val controller = RootShellTerminalController(NoopLogger)
+        try {
+            assertEquals("/data/a/c", controller.normalizePath("//data/a/./b/../c/"))
+            assertEquals("/", controller.normalizePath("/a/../../../."))
+            assertEquals("/etc", controller.normalizePath("/../../etc"))
+            assertEquals("/storage/emulated/0/docs", controller.normalizePath("~/tmp/../docs"))
+            assertEquals("${TerminalRuntime.ROOT_WORKSPACE_PATH}/docs", controller.normalizePath("./tmp/../docs"))
+            assertEquals("/data/two words", controller.normalizePath("/data/two words"))
+        } finally {
+            controller.closeAll()
+        }
+    }
+
+    @Test
+    fun terminalRejectsControlCharactersInCwdBeforeLaunchingShell() {
+        val controller = RootShellTerminalController(NoopLogger)
+        try {
+            for (cwd in listOf("\n", "\r", "/data/a\nb", "/data/a\rb", "/data/a\u0000b")) {
+                for (action in listOf("open", "exec")) {
+                    val args = JSONObject().put("action", action).put("identity", "user")
+                        .put("command", "true").put("cwd", cwd)
+                    val failure = assertThrows(IllegalArgumentException::class.java) {
+                        controller.executeTool("terminal", args)
+                    }
+                    assertEquals("工作目录无效或过长", failure.message)
+                }
+            }
+        } finally {
+            controller.closeAll()
+        }
+    }
 
     @Test
     fun sessionExecKeepsShellEnvironment() {

@@ -25,7 +25,7 @@ internal class LocalFileToolBackend(
 
     override fun resolve(path: String): String {
         checkActive()
-        if (path.indexOf('\u0000') >= 0) throw FileToolException("INVALID_PATH", "路径包含无效字符")
+        if (path.any { it == '\u0000' || it == '\r' || it == '\n' }) throw FileToolException("INVALID_PATH", "路径包含无效字符")
         val candidate = when {
             path.isEmpty() -> workspace
             path == "~" -> home
