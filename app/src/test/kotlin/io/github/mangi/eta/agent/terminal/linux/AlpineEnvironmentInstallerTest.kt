@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -90,6 +91,7 @@ class AlpineEnvironmentInstallerTest {
 
     @Test
     fun apkMirrorScriptIsValidPosixShell() {
+        assumePosixShellAvailable()
         val process = ProcessBuilder("sh", "-n").start()
         process.outputStream.use { output ->
             output.write(AlpineEnvironmentInstaller.apkMirrorScript().toByteArray())
@@ -191,5 +193,67 @@ class AlpineEnvironmentInstallerTest {
             "profile=${AlpineEnvironmentPaths.APK_ANALYSIS_REVISION}\n",
         )
         assertTrue(linuxApkAnalysisReady(rootfs))
+    }
+
+    @Test
+    fun rootfsActivationBacksUpExistingEnvironmentInsteadOfDeletingItFirst() {
+        val script = AlpineEnvironmentInstaller.rootfsActivationScript()
+
+        assertTrue(script.contains("eta_previous=\"${'$'}{eta_rootfs}.previous\""))
+        assertTrue(script.contains("\"${'$'}eta_busybox\" rm -rf \"${'$'}eta_previous\""))
+        assertTrue(script.contains("mv \"${'$'}eta_rootfs\" \"${'$'}eta_previous\" || exit 68"))
+        assertTrue(script.contains("mv \"${'$'}eta_previous\" \"${'$'}eta_rootfs\""))
+        assertTrue(script.contains("exit 69"))
+        // 激活前的残留备份清理失败必须中止，否则旧 rootfs 会被挪进残留目录。
+        assertTrue(script.contains("rm -rf \"${'$'}eta_previous\" || exit 66"))
+        // 激活成功后的备份清理失败只留下残留，不能把已成功的安装改判为失败。
+        assertTrue(script.contains("rm -rf \"${'$'}eta_previous\" || true"))
+        assertTrue(script.trimEnd().endsWith("rm -rf \"${'$'}eta_previous\" || true"))
+        // 旧环境必须先备份再切换，绝不能在切换前 rm -rf 正式 rootfs。
+        val backupIndex = script.indexOf("mv \"${'$'}eta_rootfs\" \"${'$'}eta_previous\"")
+        val activationIndex = script.indexOf("mv \"${'$'}eta_temporary\" \"${'$'}eta_rootfs\"")
+        assertTrue(backupIndex in 0 until activationIndex)
+        assertFalse(script.contains("rm -rf \"${'$'}eta_rootfs\""))
+    }
+
+    @Test
+    fun rootfsActivationScriptIsValidPosixShell() {
+        assumePosixShellAvailable()
+        val command = """
+            eta_busybox=true
+            eta_rootfs=/tmp/rootfs
+            eta_temporary=/tmp/rootfs.installing
+        """.trimIndent() + "\n" + AlpineEnvironmentInstaller.rootfsActivationScript()
+        val process = ProcessBuilder("sh", "-n").start()
+        process.outputStream.use { output -> output.write(command.toByteArray()) }
+        assertEquals(0, process.waitFor())
+    }
+
+    @Test
+    fun cleanupStagingRemovesLeftoverInstallingDirectory() {
+        val rootfs = temporaryFolder.newFolder("cleanup-rootfs")
+        val staging = File(rootfs.parentFile, "rootfs.installing")
+        assertTrue(staging.mkdirs())
+        File(staging, "partial").writeText("leftover")
+
+        AlpineEnvironmentInstaller.cleanupStaging(rootfs)
+
+        assertFalse(staging.exists())
+        assertTrue(rootfs.isDirectory)
+    }
+
+    /** Windows 等缺少 POSIX shell 的环境跳过语法校验；纯字符串断言仍跨平台执行。 */
+    private fun assumePosixShellAvailable() {
+        val usable = try {
+            val probe = ProcessBuilder("sh", "-c", "exit 0").redirectErrorStream(true).start()
+            probe.outputStream.close()
+            probe.inputStream.use { it.readBytes() }
+            probe.waitFor() == 0
+        } catch (_: java.io.IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+        assumeTrue("当前环境没有可用 sh，跳过 POSIX shell 校验", usable)
     }
 }

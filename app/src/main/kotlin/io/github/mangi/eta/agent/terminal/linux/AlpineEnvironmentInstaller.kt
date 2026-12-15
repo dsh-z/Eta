@@ -144,6 +144,7 @@ internal class AlpineEnvironmentInstaller(
             return@withContext AlpineInstallResult.Failed(AlpineInstallStage.EXTRACTING, "INVALID_ARCHIVE", "环境归档无效或包含不安全路径，请重新下载后重试")
         } finally {
             archive.delete()
+            cleanupStaging(rootfs)
         }
 
         onProgress(AlpineInstallProgress(AlpineInstallStage.COMPLETE))
@@ -219,7 +220,7 @@ internal class AlpineEnvironmentInstaller(
             return RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.ALPINE)
         }
         val parent = rootfs.parentFile ?: return false
-        val temporaryRootfs = File(parent, "rootfs.installing")
+        val temporaryRootfs = File(parent, STAGING_DIRECTORY_NAME)
         val markerBody = "version=${artifact.version}\\nsha256=${artifact.sha256}\\n"
         val command = """
             ${AndroidBusyBox.discoveryScript()}
@@ -231,7 +232,7 @@ internal class AlpineEnvironmentInstaller(
             eta_actual_sha=${'$'}("${'$'}eta_busybox" sha256sum "${'$'}eta_archive" | "${'$'}eta_busybox" awk '{print ${'$'}1}')
             [ "${'$'}eta_actual_sha" = ${shellQuote(artifact.sha256)} ] || exit 65
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_parent" || exit 66
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary"
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary" || exit 66
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary" || exit 66
             "${'$'}eta_busybox" tar -xzf "${'$'}eta_archive" -C "${'$'}eta_temporary" || exit 67
             "${'$'}eta_busybox" mkdir -p \
@@ -241,27 +242,25 @@ internal class AlpineEnvironmentInstaller(
               "${'$'}eta_temporary/workspace" \
               "${'$'}eta_temporary/storage/emulated/0" \
               "${'$'}eta_temporary/data/local/tmp" \
-              "${'$'}eta_temporary/tmp"
-            "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp"
-            "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard"
-            "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard"
-            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF'
+              "${'$'}eta_temporary/tmp" || exit 66
+            "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp" || exit 66
+            "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard" || exit 66
+            "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard" || exit 66
+            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF' || exit 66
             nameserver 223.5.5.5
             nameserver 119.29.29.29
             nameserver 1.1.1.1
             ETA_RESOLV_EOF
             printf '%s\n' \
               ${shellQuote("${APK_MIRROR_BASE_URLS.first()}/v3.24/main")} \
-              ${shellQuote("${APK_MIRROR_BASE_URLS.first()}/v3.24/community")} > "${'$'}eta_temporary/etc/apk/repositories"
-            "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/usr/local/bin"
-            printf '%s\n' '#!/bin/sh' > "${'$'}eta_temporary/usr/local/bin/eta-apk"
-            printf %s ${shellQuote(apkMirrorScriptBody())} >> "${'$'}eta_temporary/usr/local/bin/eta-apk"
-            "${'$'}eta_busybox" chmod 0755 "${'$'}eta_temporary/usr/local/bin/eta-apk"
-            printf ${shellQuote(markerBody)} > "${'$'}eta_temporary/${AlpineEnvironmentPaths.READY_MARKER}"
-            "${'$'}eta_busybox" chmod 0644 "${'$'}eta_temporary/${AlpineEnvironmentPaths.READY_MARKER}"
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_rootfs"
-            "${'$'}eta_busybox" mv "${'$'}eta_temporary" "${'$'}eta_rootfs" || exit 69
-        """.trimIndent()
+              ${shellQuote("${APK_MIRROR_BASE_URLS.first()}/v3.24/community")} > "${'$'}eta_temporary/etc/apk/repositories" || exit 66
+            "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/usr/local/bin" || exit 66
+            printf '%s\n' '#!/bin/sh' > "${'$'}eta_temporary/usr/local/bin/eta-apk" || exit 66
+            printf %s ${shellQuote(apkMirrorScriptBody())} >> "${'$'}eta_temporary/usr/local/bin/eta-apk" || exit 66
+            "${'$'}eta_busybox" chmod 0755 "${'$'}eta_temporary/usr/local/bin/eta-apk" || exit 66
+            printf ${shellQuote(markerBody)} > "${'$'}eta_temporary/${AlpineEnvironmentPaths.READY_MARKER}" || exit 66
+            "${'$'}eta_busybox" chmod 0644 "${'$'}eta_temporary/${AlpineEnvironmentPaths.READY_MARKER}" || exit 66
+        """.trimIndent() + "\n" + rootfsActivationScript()
         val result = InstallerShellRunner.run(
             command = command,
             timeoutSeconds = 120,
@@ -277,17 +276,17 @@ internal class AlpineEnvironmentInstaller(
     private suspend fun installCommonTools(rootfs: File): Boolean {
         val packages = AGENT_PACKAGES.joinToString(" ")
         val command = """
-            mkdir -p /usr/local/bin
-            printf '%s\n' '#!/bin/sh' > /usr/local/bin/eta-apk
-            printf %s ${shellQuote(apkMirrorScriptBody())} >> /usr/local/bin/eta-apk
-            chmod 0755 /usr/local/bin/eta-apk
+            mkdir -p /usr/local/bin || exit 70
+            printf '%s\n' '#!/bin/sh' > /usr/local/bin/eta-apk || exit 70
+            printf %s ${shellQuote(apkMirrorScriptBody())} >> /usr/local/bin/eta-apk || exit 70
+            chmod 0755 /usr/local/bin/eta-apk || exit 70
             /usr/local/bin/eta-apk install $packages || exit 70
-            cat > /${AlpineEnvironmentPaths.COMMON_TOOLS_MARKER} <<'ETA_TOOLSET_EOF'
+            cat > /${AlpineEnvironmentPaths.COMMON_TOOLS_MARKER} <<'ETA_TOOLSET_EOF' || exit 70
             alpine=$ALPINE_VERSION
             toolset=${AlpineEnvironmentPaths.TOOLSET_REVISION}
             profiles=agent
             ETA_TOOLSET_EOF
-            chmod 0644 /${AlpineEnvironmentPaths.COMMON_TOOLS_MARKER}
+            chmod 0644 /${AlpineEnvironmentPaths.COMMON_TOOLS_MARKER} || exit 70
         """.trimIndent()
         val result = InstallerShellRunner.run(
             command = command,
@@ -316,6 +315,7 @@ internal class AlpineEnvironmentInstaller(
     companion object {
         private const val ALPINE_VERSION = "3.24.1"
         private const val COMMON_TOOLS_TIMEOUT_SECONDS = 600L
+        private const val STAGING_DIRECTORY_NAME = "rootfs.installing"
         private const val PREFLIGHT_ROOT_UNAVAILABLE = 40
         private const val PREFLIGHT_BUSYBOX_UNAVAILABLE = 41
         private const val PREFLIGHT_BUSYBOX_INCOMPLETE = 42
@@ -363,6 +363,35 @@ internal class AlpineEnvironmentInstaller(
 
         /** 逐个尝试镜像并把成功者写回 repositories，后续 profile 安装会复用它。 */
         internal fun apkMirrorScript(): String = "#!/bin/sh\n${apkMirrorScriptBody()}"
+
+        /**
+         * 原子切换 rootfs：旧环境先改名为 .previous，激活失败立即回滚，成功后才删除备份。
+         * 激活前的清理/切换失败必须中止；激活成功后的备份清理失败只留下残留，不能改判安装失败。
+         * 依赖调用方已定义 eta_busybox / eta_rootfs / eta_temporary。
+         */
+        internal fun rootfsActivationScript(): String = """
+            eta_previous="${'$'}{eta_rootfs}.previous"
+            # 残留的旧备份必须先清干净，否则下面的 mv 会把新 rootfs 挪进旧目录里。
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || exit 66
+            if [ -e "${'$'}eta_rootfs" ]; then
+              "${'$'}eta_busybox" mv "${'$'}eta_rootfs" "${'$'}eta_previous" || exit 68
+            fi
+            if ! "${'$'}eta_busybox" mv "${'$'}eta_temporary" "${'$'}eta_rootfs"; then
+              "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary" || true
+              if [ -e "${'$'}eta_previous" ]; then
+                "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_rootfs" || exit 71
+              fi
+              exit 69
+            fi
+            # 新环境已经激活：备份清理失败只会留下可清理的残留，不能覆盖成功结果。
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || true
+        """.trimIndent()
+
+        /** 清理上次失败安装遗留的 staging，避免残缺目录被误认为可复用环境。 */
+        internal fun cleanupStaging(rootfs: File) {
+            val parent = rootfs.parentFile ?: return
+            File(parent, STAGING_DIRECTORY_NAME).takeIf { it.exists() }?.deleteRecursively()
+        }
 
         private fun apkMirrorScriptBody(): String = buildString {
             append("set -u; ")

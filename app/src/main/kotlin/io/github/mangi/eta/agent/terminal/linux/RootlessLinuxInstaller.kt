@@ -11,6 +11,7 @@ import org.tukaani.xz.XZInputStream
 import kotlin.coroutines.coroutineContext
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.terminalEnvironment
+import io.github.mangi.eta.core.AndroidAgentLogger
 
 internal class RootlessInstallFailure(val code: String, override val message: String) : IOException(message)
 
@@ -18,6 +19,8 @@ internal class RootlessInstallFailure(val code: String, override val message: St
 internal object RootlessLinuxInstaller {
     private const val MAX_EXPANDED_BYTES = 3L * 1024 * 1024 * 1024
     private const val MAX_ENTRIES = 200_000
+    private const val STAGING_DIRECTORY_NAME = "rootfs.installing"
+    private const val PREVIOUS_DIRECTORY_NAME = "rootfs.previous"
 
     suspend fun extract(archive: File, destination: File, xz: Boolean, stripComponents: Int = 0) {
         require(destination.mkdirs() || destination.isDirectory)
@@ -110,7 +113,8 @@ internal object RootlessLinuxInstaller {
     }
 
     suspend fun installBase(artifact: VerifiedArtifact, archive: File, rootfs: File, distribution: LinuxDistribution): Boolean {
-        val staging = File(rootfs.parentFile, "rootfs.installing")
+        val staging = File(rootfs.parentFile, STAGING_DIRECTORY_NAME)
+        val previous = File(rootfs.parentFile, PREVIOUS_DIRECTORY_NAME)
         try {
             if (!staging.parentFile!!.mkdirs() && !staging.parentFile!!.isDirectory) throw RootlessInstallFailure("INSTALL_DIRECTORY_UNAVAILABLE", "无法创建环境目录，请检查内部存储")
             val available = staging.parentFile!!.usableSpace
@@ -140,11 +144,50 @@ internal object RootlessLinuxInstaller {
             val result = InstallerShellRunner.run("/bin/sh -c ':'", 20, distribution.terminalEnvironment, staging.absolutePath)
             if (result.exitCode != 0) throw RootlessInstallFailure("PROOT_START_FAILED", "免 Root Linux 无法启动（退出码 ${result.exitCode}），请确认使用受支持的 64 位设备并重试")
             File(staging, LinuxEnvironmentPaths.READY_MARKER).writeText("version=${artifact.version}\nsha256=${artifact.sha256}\nbackend=proot\n")
-            if (rootfs.exists()) throw RootlessInstallFailure("ENVIRONMENT_ALREADY_EXISTS", "已保留原环境目录，无法覆盖；请先导出所需文件再处理未完成的环境")
-            if (!staging.renameTo(rootfs)) throw RootlessInstallFailure("ENVIRONMENT_ACTIVATION_FAILED", "无法启用新环境，请检查内部存储空间后重试")
+            activateStaging(staging, rootfs, previous)
             return true
         } finally {
+            // previous 只在激活成功后删除；回滚失败时保留它，避免连带丢掉唯一可恢复的旧目录。
             if (staging.exists()) staging.deleteRecursively()
+        }
+    }
+
+    /**
+     * 就绪环境绝不被覆盖；残缺目录先备份为 .previous 再激活，激活失败必须把旧目录放回原位。
+     * 成功后才删除备份，避免任何时刻同时丢失新旧两份环境。
+     */
+    internal fun activateStaging(staging: File, rootfs: File, previous: File) {
+        if (LinuxEnvironmentPaths.rootfsReady(rootfs.absolutePath)) {
+            throw RootlessInstallFailure("ENVIRONMENT_ALREADY_EXISTS", "已保留原环境目录，无法覆盖；请先导出所需文件再处理未完成的环境")
+        }
+        if (previous.exists() && !previous.deleteRecursively()) {
+            throw RootlessInstallFailure("STAGING_CLEANUP_FAILED", "无法清理上次安装的备份环境，请重启 Eta 后重试")
+        }
+        val hadPreviousRootfs = rootfs.exists()
+        if (hadPreviousRootfs && !rootfs.renameTo(previous)) {
+            throw RootlessInstallFailure("ENVIRONMENT_ACTIVATION_FAILED", "无法启用新环境，请检查内部存储空间后重试")
+        }
+        if (!staging.renameTo(rootfs)) {
+            val rollbackFailed = hadPreviousRootfs && previous.exists() && !previous.renameTo(rootfs)
+            if (rollbackFailed) {
+                AndroidAgentLogger.warn(
+                    "Rootless environment action=rollback outcome=failed step=restore_previous",
+                )
+            }
+            throw RootlessInstallFailure(
+                "ENVIRONMENT_ACTIVATION_FAILED",
+                if (rollbackFailed) {
+                    "无法启用新环境，请检查内部存储空间后重试；旧环境未能自动恢复，请从 ${previous.name} 手动恢复"
+                } else {
+                    "无法启用新环境，请检查内部存储空间后重试"
+                },
+            )
+        }
+        if (hadPreviousRootfs && previous.exists() && !previous.deleteRecursively()) {
+            // 新环境已经生效，备份残留只是可清理的垃圾，不能覆盖成功结果。
+            AndroidAgentLogger.warn(
+                "Rootless environment action=cleanup_previous outcome=failed step=remove_previous",
+            )
         }
     }
 }

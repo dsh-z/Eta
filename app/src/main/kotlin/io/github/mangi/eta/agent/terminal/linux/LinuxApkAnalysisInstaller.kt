@@ -144,7 +144,9 @@ internal class LinuxApkAnalysisInstaller(
         coroutineContext.ensureActive()
         onProgress(ApkAnalysisInstallProgress(ApkAnalysisInstallStage.VERIFYING))
         if (!verifyAndMark(rootfs)) {
-            rollback(rootfs)
+            if (!rollback(rootfs)) {
+                AndroidAgentLogger.warn("APK analysis profile action=rollback outcome=failed")
+            }
             return@withContext ApkAnalysisInstallResult.Failed(ApkAnalysisInstallStage.VERIFYING)
         }
 
@@ -232,58 +234,8 @@ internal class LinuxApkAnalysisInstaller(
         if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
             return activateRootless(rootfs, staging)
         }
-        val profileRoot = File(rootfs, "opt/eta/apk-analysis")
-        val current = File(profileRoot, "current")
-        val installing = File(profileRoot, "current.installing")
-        val previous = File(profileRoot, "previous")
-        val command = """
-            ${AndroidBusyBox.discoveryScript()}
-            [ -n "${'$'}eta_busybox" ] || exit 127
-            "${'$'}eta_busybox" mkdir -p ${shellQuote(profileRoot.absolutePath)} || exit 70
-            "${'$'}eta_busybox" rm -rf ${shellQuote(installing.absolutePath)} ${shellQuote(previous.absolutePath)}
-            "${'$'}eta_busybox" mv ${shellQuote(staging.absolutePath)} ${shellQuote(installing.absolutePath)} || exit 71
-            "${'$'}eta_busybox" chmod 0755 \
-              ${shellQuote(File(installing, "jadx/bin/jadx").absolutePath)} \
-              ${shellQuote(File(installing, "bin/java").absolutePath)} \
-              ${shellQuote(File(installing, "bin/apktool").absolutePath)} \
-              ${shellQuote(File(installing, "bin/smali").absolutePath)} \
-              ${shellQuote(File(installing, "bin/baksmali").absolutePath)} || exit 72
-            eta_link_commands() {
-              "${'$'}eta_busybox" mkdir -p ${shellQuote(File(rootfs, "usr/local/bin").absolutePath)} || return 1
-              for eta_command in java jadx apktool smali baksmali; do
-                "${'$'}eta_busybox" rm -f ${shellQuote(File(rootfs, "usr/local/bin").absolutePath)}/"${'$'}eta_command"
-              done
-              "${'$'}eta_busybox" ln -s ../../../opt/eta/apk-analysis/current/bin/java \
-                ${shellQuote(File(rootfs, "usr/local/bin/java").absolutePath)} || return 1
-              "${'$'}eta_busybox" ln -s ../../../opt/eta/apk-analysis/current/jadx/bin/jadx \
-                ${shellQuote(File(rootfs, "usr/local/bin/jadx").absolutePath)} || return 1
-              for eta_command in apktool smali baksmali; do
-                "${'$'}eta_busybox" ln -s ../../../opt/eta/apk-analysis/current/bin/"${'$'}eta_command" \
-                  ${shellQuote(File(rootfs, "usr/local/bin").absolutePath)}/"${'$'}eta_command" || return 1
-              done
-            }
-            eta_restore_previous() {
-              "${'$'}eta_busybox" rm -rf ${shellQuote(current.absolutePath)}
-              if [ -d ${shellQuote(previous.absolutePath)} ]; then
-                "${'$'}eta_busybox" mv ${shellQuote(previous.absolutePath)} ${shellQuote(current.absolutePath)}
-                eta_link_commands || true
-              fi
-            }
-            if [ -d ${shellQuote(current.absolutePath)} ]; then
-              "${'$'}eta_busybox" mv ${shellQuote(current.absolutePath)} ${shellQuote(previous.absolutePath)} || exit 73
-            fi
-            "${'$'}eta_busybox" mv ${shellQuote(installing.absolutePath)} ${shellQuote(current.absolutePath)} || {
-              eta_restore_previous
-              exit 74
-            }
-            eta_link_commands || {
-              eta_restore_previous
-              exit 76
-            }
-            "${'$'}eta_busybox" rm -f ${shellQuote(File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER).absolutePath)}
-        """.trimIndent()
         val result = InstallerShellRunner.run(
-            command = command,
+            command = apkAnalysisActivationCommand(rootfs, staging),
             timeoutSeconds = 60,
             environment = TerminalEnvironment.ANDROID,
         )
@@ -324,33 +276,20 @@ internal class LinuxApkAnalysisInstaller(
         return result.exitCode == 0
     }
 
-    private suspend fun rollback(rootfs: File) {
-        val profileRoot = File(rootfs, "opt/eta/apk-analysis")
-        val current = File(profileRoot, "current")
-        val previous = File(profileRoot, "previous")
-        if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
-            current.deleteRecursively()
-            File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER).delete()
-            if (previous.exists()) previous.renameTo(current)
-            return
-        }
-        val command = """
-            ${AndroidBusyBox.discoveryScript()}
-            [ -n "${'$'}eta_busybox" ] || exit 127
-            "${'$'}eta_busybox" rm -rf ${shellQuote(current.absolutePath)}
-            "${'$'}eta_busybox" rm -f ${shellQuote(File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER).absolutePath)}
-            if [ -d ${shellQuote(previous.absolutePath)} ]; then
-              "${'$'}eta_busybox" mv ${shellQuote(previous.absolutePath)} ${shellQuote(current.absolutePath)}
-            fi
-        """.trimIndent()
-        InstallerShellRunner.run(command, 30, TerminalEnvironment.ANDROID)
-    }
+    private suspend fun rollback(rootfs: File): Boolean =
+        rollbackProfile(rootfs, LinuxEnvironmentPaths.backendOf(rootfs.absolutePath))
 
     private suspend fun cleanupAfterSuccess(rootfs: File, artifacts: Collection<File>) {
-        artifacts.forEach(File::delete)
+        artifacts.forEach { artifact ->
+            if (artifact.exists() && !artifact.delete()) {
+                AndroidAgentLogger.warn("APK analysis profile action=cleanup outcome=failed target=artifact name=${artifact.name}")
+            }
+        }
         val previous = File(rootfs, "opt/eta/apk-analysis/previous")
         if (LinuxEnvironmentPaths.backendOf(rootfs.absolutePath) == LinuxExecutionBackend.PROOT) {
-            previous.deleteRecursively()
+            if (previous.exists() && !previous.deleteRecursively()) {
+                AndroidAgentLogger.warn("APK analysis profile action=cleanup backend=proot outcome=failed target=previous")
+            }
             return
         }
         val command = """
@@ -358,35 +297,16 @@ internal class LinuxApkAnalysisInstaller(
             [ -n "${'$'}eta_busybox" ] || exit 127
             "${'$'}eta_busybox" rm -rf ${shellQuote(previous.absolutePath)}
         """.trimIndent()
-        InstallerShellRunner.run(command, 30, TerminalEnvironment.ANDROID)
-    }
-
-    private fun activateRootless(rootfs: File, staging: File): Boolean {
-        val profileRoot = File(rootfs, "opt/eta/apk-analysis").apply { mkdirs() }
-        val current = File(profileRoot, "current")
-        val previous = File(profileRoot, "previous")
-        if (previous.exists() && !previous.deleteRecursively()) return false
-        if (current.exists() && !current.renameTo(previous)) return false
-        try {
-            if (!staging.renameTo(current)) throw java.io.IOException("无法激活工具目录")
-            listOf("jadx/bin/jadx", "bin/java", "bin/apktool", "bin/smali", "bin/baksmali").forEach {
-                if (!File(current, it).setExecutable(true, false)) throw java.io.IOException("无法设置工具权限")
-            }
-            val localBin = File(rootfs, "usr/local/bin").apply { mkdirs() }
-            listOf("java", "jadx", "apktool", "smali", "baksmali").forEach { name ->
-                val path = File(localBin, name).toPath()
-                java.nio.file.Files.deleteIfExists(path)
-                val relative = if (name == "jadx") "jadx/bin/jadx" else "bin/$name"
-                java.nio.file.Files.createSymbolicLink(path, java.nio.file.Paths.get("../../../opt/eta/apk-analysis/current/$relative"))
-            }
-            File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER).delete()
-            return true
-        } catch (_: java.io.IOException) {
-            current.deleteRecursively()
-            if (previous.exists()) previous.renameTo(current)
-            return false
+        val result = InstallerShellRunner.run(command, 30, TerminalEnvironment.ANDROID)
+        if (result.exitCode != 0) {
+            AndroidAgentLogger.warn(
+                "APK analysis profile action=cleanup backend=root outcome=failed exitCode=${result.exitCode}",
+            )
         }
     }
+
+    private fun activateRootless(rootfs: File, staging: File): Boolean =
+        activateRootlessProfile(rootfs, staging)
 
     companion object {
         private const val PROFILE_ID = "apk-analysis"
@@ -443,6 +363,308 @@ internal class LinuxApkAnalysisInstaller(
             SMALI_ARTIFACT,
             BAKSMALI_ARTIFACT,
         )
+
+        private const val PROFILE_DIRECTORY = "opt/eta/apk-analysis"
+        private const val ROLLBACK_FAILED_EXIT_CODE = 78
+        private val APK_ANALYSIS_LINKS = listOf(
+            "java" to "bin/java",
+            "jadx" to "jadx/bin/jadx",
+            "apktool" to "bin/apktool",
+            "smali" to "bin/smali",
+            "baksmali" to "bin/baksmali",
+        )
+
+        internal suspend fun rollbackProfile(rootfs: File, backend: LinuxExecutionBackend): Boolean {
+            if (backend == LinuxExecutionBackend.PROOT) return rollbackRootlessProfile(rootfs)
+            val result = InstallerShellRunner.run(
+                command = apkAnalysisRollbackCommand(rootfs),
+                timeoutSeconds = 30,
+                environment = TerminalEnvironment.ANDROID,
+            )
+            if (result.exitCode != 0) {
+                AndroidAgentLogger.warn(
+                    "APK analysis profile action=rollback backend=root outcome=failed exitCode=${result.exitCode}",
+                )
+                return false
+            }
+            return true
+        }
+
+        internal fun rollbackRootlessProfile(rootfs: File): Boolean {
+            val profileRoot = File(rootfs, PROFILE_DIRECTORY)
+            val current = File(profileRoot, "current")
+            val previous = File(profileRoot, "previous")
+            val marker = File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER)
+            var ok = true
+            try {
+                if (current.exists() && !current.deleteRecursively()) {
+                    AndroidAgentLogger.warn("APK analysis profile action=rollback backend=proot outcome=failed step=remove_current")
+                    ok = false
+                }
+                if (previous.exists() && !previous.renameTo(current)) {
+                    AndroidAgentLogger.warn("APK analysis profile action=rollback backend=proot outcome=failed step=restore_previous")
+                    ok = false
+                }
+                if (marker.exists() && !marker.delete()) {
+                    AndroidAgentLogger.warn("APK analysis profile action=rollback backend=proot outcome=failed step=remove_marker")
+                    ok = false
+                }
+            } catch (error: Exception) {
+                AndroidAgentLogger.warn(
+                    "APK analysis profile action=rollback backend=proot outcome=failed " +
+                        "errorType=${error.safeLogType()}",
+                )
+                ok = false
+            }
+            // 回滚未能完全恢复时清空入口，避免入口指向不存在或不完整的 profile。
+            if (!syncRootlessLinks(rootfs, active = ok && current.isDirectory)) ok = false
+            if (!ok) {
+                AndroidAgentLogger.warn("APK analysis profile action=rollback backend=proot outcome=failed")
+            }
+            return ok
+        }
+
+        internal fun activateRootlessProfile(rootfs: File, staging: File): Boolean {
+            val profileRoot = File(rootfs, PROFILE_DIRECTORY)
+            val current = File(profileRoot, "current")
+            val previous = File(profileRoot, "previous")
+            val marker = File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER)
+            if (!profileRoot.mkdirs() && !profileRoot.isDirectory) {
+                AndroidAgentLogger.warn("APK analysis profile action=activate_rootless outcome=failed step=create_profile_root")
+                return false
+            }
+            if (previous.exists() && !previous.deleteRecursively()) {
+                AndroidAgentLogger.warn("APK analysis profile action=activate_rootless outcome=failed step=cleanup_previous")
+                return false
+            }
+            if (current.exists() && !current.renameTo(previous)) {
+                AndroidAgentLogger.warn("APK analysis profile action=activate_rootless outcome=failed step=backup_current")
+                return false
+            }
+            return try {
+                if (!staging.renameTo(current)) throw java.io.IOException("无法激活工具目录")
+                APK_ANALYSIS_LINKS.forEach { (_, relative) ->
+                    if (!File(current, relative).setExecutable(true, false)) {
+                        throw java.io.IOException("无法设置工具权限")
+                    }
+                }
+                if (!syncRootlessLinks(rootfs, active = true)) throw java.io.IOException("无法创建工具链接")
+                if (!marker.delete() && marker.exists()) throw java.io.IOException("无法清理就绪标记")
+                if (previous.exists() && !previous.deleteRecursively()) {
+                    AndroidAgentLogger.warn("APK analysis profile action=cleanup_previous outcome=failed step=remove_previous")
+                }
+                true
+            } catch (cancellation: CancellationException) {
+                // 取消也要回滚，避免 current 已切换而入口仍指向半成品。
+                rollbackRootlessProfile(rootfs)
+                throw cancellation
+            } catch (error: Exception) {
+                AndroidAgentLogger.warn(
+                    "APK analysis profile action=activate_rootless outcome=failed errorType=${error.safeLogType()}",
+                )
+                if (!rollbackRootlessProfile(rootfs)) {
+                    AndroidAgentLogger.warn("APK analysis profile action=activate_rootless outcome=failed step=rollback")
+                    // 回滚未能完全恢复时也要确保 marker 不残留，避免入口与 profile 状态不一致。
+                    removeMarkerBestEffort(marker)
+                }
+                false
+            }
+        }
+
+        private fun removeMarkerBestEffort(marker: File) {
+            try {
+                if (marker.exists() && !marker.delete()) {
+                    AndroidAgentLogger.warn(
+                        "APK analysis profile action=cleanup_marker outcome=failed step=remove_marker",
+                    )
+                }
+            } catch (error: Exception) {
+                AndroidAgentLogger.warn(
+                    "APK analysis profile action=cleanup_marker outcome=failed errorType=${error.safeLogType()}",
+                )
+            }
+        }
+
+        internal fun syncRootlessLinks(rootfs: File, active: Boolean): Boolean {
+            val localBin = File(rootfs, "usr/local/bin")
+            if (!localBin.isDirectory && !localBin.mkdirs()) {
+                AndroidAgentLogger.warn("APK analysis profile action=sync_links outcome=failed step=create_local_bin")
+                return false
+            }
+            var ok = true
+            try {
+                APK_ANALYSIS_LINKS.forEach { (name, relative) ->
+                    val path = File(localBin, name).toPath()
+                    java.nio.file.Files.deleteIfExists(path)
+                    if (active) {
+                        java.nio.file.Files.createSymbolicLink(
+                            path,
+                            java.nio.file.Paths.get("../../../$PROFILE_DIRECTORY/current/$relative"),
+                        )
+                    }
+                }
+            } catch (cancellation: CancellationException) {
+                cleanupRootlessLinks(localBin)
+                throw cancellation
+            } catch (error: Exception) {
+                ok = false
+                AndroidAgentLogger.warn(
+                    "APK analysis profile action=sync_links outcome=failed errorType=${error.safeLogType()}",
+                )
+            }
+            if (!ok) {
+                // 中途失败可能已留下部分悬空链接，尽量清理，保证入口不指向回滚后的目录。
+                cleanupRootlessLinks(localBin)
+            }
+            return ok
+        }
+
+        private fun cleanupRootlessLinks(localBin: File) {
+            APK_ANALYSIS_LINKS.forEach { (name, _) ->
+                try {
+                    java.nio.file.Files.deleteIfExists(File(localBin, name).toPath())
+                } catch (cleanupError: Exception) {
+                    AndroidAgentLogger.warn(
+                        "APK analysis profile action=sync_links command=$name outcome=failed " +
+                            "step=cleanup_partial errorType=${cleanupError.safeLogType()}",
+                    )
+                }
+            }
+        }
+
+        internal fun apkAnalysisActivationCommand(rootfs: File, staging: File): String {
+            val profileRoot = File(rootfs, PROFILE_DIRECTORY)
+            val current = File(profileRoot, "current")
+            val installing = File(profileRoot, "current.installing")
+            val previous = File(profileRoot, "previous")
+            val marker = File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER)
+            val executables = APK_ANALYSIS_LINKS.joinToString(" ") { (_, relative) ->
+                shellQuote(File(installing, relative).absolutePath)
+            }
+            return """
+                ${AndroidBusyBox.discoveryScript()}
+                [ -n "${'$'}eta_busybox" ] || exit 127
+                eta_staging=${shellQuote(staging.absolutePath)}
+                eta_profile=${shellQuote(profileRoot.absolutePath)}
+                eta_current=${shellQuote(current.absolutePath)}
+                eta_installing=${shellQuote(installing.absolutePath)}
+                eta_previous=${shellQuote(previous.absolutePath)}
+                eta_marker=${shellQuote(marker.absolutePath)}
+                ${linkCommandsScript(rootfs)}
+                eta_restore_previous() {
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_current" || {
+                    eta_cleanup_failed_restore
+                    return 1
+                  }
+                  if [ -d "${'$'}eta_previous" ]; then
+                    "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_current" || {
+                      eta_cleanup_failed_restore
+                      return 1
+                    }
+                    eta_link_commands || {
+                      eta_cleanup_failed_restore
+                      return 1
+                    }
+                  else
+                    eta_remove_links || {
+                      eta_cleanup_failed_restore
+                      return 1
+                    }
+                  fi
+                  # marker 必须与回滚后的 profile 状态一致，删不掉就按回滚失败上报。
+                  "${'$'}eta_busybox" rm -f "${'$'}eta_marker" || return 1
+                  return 0
+                }
+                eta_cleanup_failed_restore() {
+                  eta_cleanup_links
+                  "${'$'}eta_busybox" rm -f "${'$'}eta_marker"
+                  return 0
+                }
+                "${'$'}eta_busybox" mkdir -p "${'$'}eta_profile" || exit 70
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_installing" || exit 70
+                "${'$'}eta_busybox" mv "${'$'}eta_staging" "${'$'}eta_installing" || exit 71
+                "${'$'}eta_busybox" chmod 0755 $executables || {
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_installing"
+                  "${'$'}eta_busybox" rm -f "${'$'}eta_marker" || exit $ROLLBACK_FAILED_EXIT_CODE
+                  exit 72
+                }
+                if [ -d "${'$'}eta_current" ]; then
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || exit 73
+                  "${'$'}eta_busybox" mv "${'$'}eta_current" "${'$'}eta_previous" || exit 73
+                fi
+                "${'$'}eta_busybox" mv "${'$'}eta_installing" "${'$'}eta_current" || {
+                  eta_restore_previous || exit $ROLLBACK_FAILED_EXIT_CODE
+                  exit 74
+                }
+                eta_link_commands || {
+                  eta_restore_previous || exit $ROLLBACK_FAILED_EXIT_CODE
+                  exit 76
+                }
+                "${'$'}eta_busybox" rm -f "${'$'}eta_marker" || {
+                  eta_restore_previous || exit $ROLLBACK_FAILED_EXIT_CODE
+                  exit 77
+                }
+            """.trimIndent()
+        }
+
+        internal fun apkAnalysisRollbackCommand(rootfs: File): String {
+            val profileRoot = File(rootfs, PROFILE_DIRECTORY)
+            val current = File(profileRoot, "current")
+            val previous = File(profileRoot, "previous")
+            val marker = File(rootfs, AlpineEnvironmentPaths.APK_ANALYSIS_MARKER)
+            return """
+                ${AndroidBusyBox.discoveryScript()}
+                [ -n "${'$'}eta_busybox" ] || exit 127
+                eta_current=${shellQuote(current.absolutePath)}
+                eta_previous=${shellQuote(previous.absolutePath)}
+                eta_marker=${shellQuote(marker.absolutePath)}
+                ${linkCommandsScript(rootfs)}
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_current" || exit 81
+                "${'$'}eta_busybox" rm -f "${'$'}eta_marker" || exit 82
+                if [ -d "${'$'}eta_previous" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_current" || exit 83
+                  eta_link_commands || exit 84
+                else
+                  eta_remove_links || exit 85
+                fi
+            """.trimIndent()
+        }
+
+        private fun linkCommandsScript(rootfs: File): String {
+            val localBin = File(rootfs, "usr/local/bin")
+            val binPath = shellQuote(localBin.absolutePath)
+            return """
+                eta_remove_links() {
+                  "${'$'}eta_busybox" mkdir -p $binPath || return 1
+                  for eta_command in java jadx apktool smali baksmali; do
+                    "${'$'}eta_busybox" rm -f $binPath/"${'$'}eta_command" || return 1
+                  done
+                  return 0
+                }
+                eta_link_commands() {
+                  eta_remove_links || return 1
+                  "${'$'}eta_busybox" ln -s ../../../$PROFILE_DIRECTORY/current/bin/java ${shellQuote(File(localBin, "java").absolutePath)} || {
+                    eta_cleanup_links
+                    return 1
+                  }
+                  "${'$'}eta_busybox" ln -s ../../../$PROFILE_DIRECTORY/current/jadx/bin/jadx ${shellQuote(File(localBin, "jadx").absolutePath)} || {
+                    eta_cleanup_links
+                    return 1
+                  }
+                  for eta_command in apktool smali baksmali; do
+                    "${'$'}eta_busybox" ln -s ../../../$PROFILE_DIRECTORY/current/bin/"${'$'}eta_command" $binPath/"${'$'}eta_command" || {
+                      eta_cleanup_links
+                      return 1
+                    }
+                  done
+                  return 0
+                }
+                eta_cleanup_links() {
+                  eta_remove_links
+                  return 0
+                }
+            """.trimIndent()
+        }
 
         private fun githubReleaseArtifact(
             id: String,

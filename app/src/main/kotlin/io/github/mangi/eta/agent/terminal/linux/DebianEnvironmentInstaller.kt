@@ -138,6 +138,7 @@ internal class DebianEnvironmentInstaller(
             return@withContext DebianInstallResult.Failed(DebianInstallStage.EXTRACTING, "INVALID_ARCHIVE", "环境归档无效或包含不安全路径，请重新下载后重试")
         } finally {
             archive.delete()
+            cleanupStaging(rootfs)
         }
 
         onProgress(DebianInstallProgress(DebianInstallStage.COMPLETE))
@@ -203,7 +204,7 @@ internal class DebianEnvironmentInstaller(
             return RootlessLinuxInstaller.installBase(artifact, archive, rootfs, LinuxDistribution.DEBIAN)
         }
         val parent = rootfs.parentFile ?: return false
-        val temporaryRootfs = File(parent, "rootfs.installing")
+        val temporaryRootfs = File(parent, STAGING_DIRECTORY_NAME)
         val markerBody = "version=${artifact.version}\\ndistribution=debian\\nsha256=${artifact.sha256}\\n"
         val command = """
             ${AndroidBusyBox.discoveryScript()}
@@ -215,7 +216,7 @@ internal class DebianEnvironmentInstaller(
             eta_actual_sha=${'$'}("${'$'}eta_busybox" sha256sum "${'$'}eta_archive" | "${'$'}eta_busybox" awk '{print ${'$'}1}')
             [ "${'$'}eta_actual_sha" = ${shellQuote(artifact.sha256)} ] || exit 65
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_parent" || exit 66
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary"
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary" || exit 66
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary" || exit 66
             "${'$'}eta_busybox" tar -xJf "${'$'}eta_archive" -C "${'$'}eta_temporary" --strip-components=1 || exit 67
             "${'$'}eta_busybox" mkdir -p \
@@ -225,17 +226,17 @@ internal class DebianEnvironmentInstaller(
               "${'$'}eta_temporary/workspace" \
               "${'$'}eta_temporary/storage/emulated/0" \
               "${'$'}eta_temporary/data/local/tmp" \
-              "${'$'}eta_temporary/tmp"
-            "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp"
-            "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard"
-            "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard"
-            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF'
+              "${'$'}eta_temporary/tmp" || exit 66
+            "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp" || exit 66
+            "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard" || exit 66
+            "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard" || exit 66
+            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF' || exit 66
             nameserver 223.5.5.5
             nameserver 119.29.29.29
             nameserver 1.1.1.1
             ETA_RESOLV_EOF
-            "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/etc/apt/apt.conf.d" "${'$'}eta_temporary/usr/local/bin"
-            cat > "${'$'}eta_temporary/etc/apt/apt.conf.d/99eta-network" <<'ETA_APT_CONFIG_EOF'
+            "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/etc/apt/apt.conf.d" "${'$'}eta_temporary/usr/local/bin" || exit 66
+            cat > "${'$'}eta_temporary/etc/apt/apt.conf.d/99eta-network" <<'ETA_APT_CONFIG_EOF' || exit 66
             Acquire::Retries "2";
             Acquire::http::Pipeline-Depth "0";
             Acquire::https::Pipeline-Depth "0";
@@ -243,14 +244,12 @@ internal class DebianEnvironmentInstaller(
             printf '%s\n' \
               ${shellQuote("deb ${APT_MIRRORS.first().archiveBaseUrl} trixie main")} \
               ${shellQuote("deb ${APT_MIRRORS.first().archiveBaseUrl} trixie-updates main")} \
-              ${shellQuote("deb ${APT_MIRRORS.first().securityBaseUrl} trixie-security main")} > "${'$'}eta_temporary/etc/apt/sources.list"
+              ${shellQuote("deb ${APT_MIRRORS.first().securityBaseUrl} trixie-security main")} > "${'$'}eta_temporary/etc/apt/sources.list" || exit 66
             printf '%s\n' ${aptMirrorScriptLines()} > "${'$'}eta_temporary/usr/local/bin/eta-apt" || exit 67
-            "${'$'}eta_busybox" chmod 0755 "${'$'}eta_temporary/usr/local/bin/eta-apt"
-            printf ${shellQuote(markerBody)} > "${'$'}eta_temporary/${LinuxEnvironmentPaths.READY_MARKER}"
-            "${'$'}eta_busybox" chmod 0644 "${'$'}eta_temporary/${LinuxEnvironmentPaths.READY_MARKER}"
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_rootfs"
-            "${'$'}eta_busybox" mv "${'$'}eta_temporary" "${'$'}eta_rootfs" || exit 69
-        """.trimIndent()
+            "${'$'}eta_busybox" chmod 0755 "${'$'}eta_temporary/usr/local/bin/eta-apt" || exit 67
+            printf ${shellQuote(markerBody)} > "${'$'}eta_temporary/${LinuxEnvironmentPaths.READY_MARKER}" || exit 66
+            "${'$'}eta_busybox" chmod 0644 "${'$'}eta_temporary/${LinuxEnvironmentPaths.READY_MARKER}" || exit 66
+        """.trimIndent() + "\n" + rootfsActivationScript()
         val result = InstallerShellRunner.run(command, 180, TerminalEnvironment.ANDROID)
         AndroidAgentLogger.info(
             "Debian environment action=extract outcome=${if (result.exitCode == 0) "succeeded" else "failed"} " +
@@ -263,17 +262,17 @@ internal class DebianEnvironmentInstaller(
         val packages = AGENT_PACKAGES.joinToString(" ")
         val command = """
             export DEBIAN_FRONTEND=noninteractive
-            mkdir -p /usr/local/bin
+            mkdir -p /usr/local/bin || exit 70
             printf '%s\n' ${aptMirrorScriptLines()} > /usr/local/bin/eta-apt || exit 70
             chmod 0755 /usr/local/bin/eta-apt || exit 70
             /usr/local/bin/eta-apt install $packages || exit ${'$'}?
             if command -v fdfind >/dev/null 2>&1; then ln -sf /usr/bin/fdfind /usr/local/bin/fd; fi
-            cat > /${COMMON_TOOLS_MARKER} <<'ETA_TOOLSET_EOF'
+            cat > /${COMMON_TOOLS_MARKER} <<'ETA_TOOLSET_EOF' || exit 70
             debian=$DEBIAN_VERSION
             toolset=$TOOLSET_REVISION
             profiles=agent
             ETA_TOOLSET_EOF
-            chmod 0644 /${COMMON_TOOLS_MARKER}
+            chmod 0644 /${COMMON_TOOLS_MARKER} || exit 70
         """.trimIndent()
         val result = InstallerShellRunner.run(
             command,
@@ -310,6 +309,7 @@ internal class DebianEnvironmentInstaller(
         private const val COMMON_TOOLS_MARKER = ".eta-common-tools-ready"
         private const val TOOLSET_REVISION = 1
         private const val COMMON_TOOLS_TIMEOUT_SECONDS = 900L
+        private const val STAGING_DIRECTORY_NAME = "rootfs.installing"
         internal const val APT_REPAIR_FAILED_EXIT_CODE = 72
         private const val PREFLIGHT_ROOT_UNAVAILABLE = 40
         private const val PREFLIGHT_BUSYBOX_UNAVAILABLE = 41
@@ -343,6 +343,35 @@ internal class DebianEnvironmentInstaller(
 
         /** 逐个尝试镜像并把成功者写回 sources.list，后续 apt 操作复用它。 */
         internal fun aptMirrorScript(): String = "#!/bin/sh\n${aptMirrorScriptBody()}"
+
+        /**
+         * 原子切换 rootfs：旧环境先备份为 .previous，激活失败回滚，成功后才清理备份。
+         * 激活前的清理/切换失败必须中止；激活成功后的备份清理失败只留下残留，不能改判安装失败。
+         * 依赖调用方已定义 eta_busybox / eta_rootfs / eta_temporary。
+         */
+        internal fun rootfsActivationScript(): String = """
+            eta_previous="${'$'}{eta_rootfs}.previous"
+            # 残留的旧备份必须先清干净，否则下面的 mv 会把新 rootfs 挪进旧目录里。
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || exit 66
+            if [ -e "${'$'}eta_rootfs" ]; then
+              "${'$'}eta_busybox" mv "${'$'}eta_rootfs" "${'$'}eta_previous" || exit 68
+            fi
+            if ! "${'$'}eta_busybox" mv "${'$'}eta_temporary" "${'$'}eta_rootfs"; then
+              "${'$'}eta_busybox" rm -rf "${'$'}eta_temporary" || true
+              if [ -e "${'$'}eta_previous" ]; then
+                "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_rootfs" || exit 71
+              fi
+              exit 69
+            fi
+            # 新环境已经激活：备份清理失败只会留下可清理的残留，不能覆盖成功结果。
+            "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || true
+        """.trimIndent()
+
+        /** 清理上次失败安装遗留的 staging 目录。 */
+        internal fun cleanupStaging(rootfs: File) {
+            val parent = rootfs.parentFile ?: return
+            File(parent, STAGING_DIRECTORY_NAME).takeIf { it.exists() }?.deleteRecursively()
+        }
 
         private fun aptMirrorScriptLines(): String =
             aptMirrorScript().trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)

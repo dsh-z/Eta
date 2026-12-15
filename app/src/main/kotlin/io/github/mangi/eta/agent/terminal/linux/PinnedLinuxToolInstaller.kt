@@ -3,8 +3,15 @@ package io.github.mangi.eta.agent.terminal.linux
 import android.content.Context
 import android.os.Build
 import io.github.mangi.eta.core.AndroidAgentLogger
+import io.github.mangi.eta.core.safeLogType
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.LinuxExecutionBackend
@@ -73,102 +80,410 @@ internal class PinnedLinuxToolInstaller(
         return result.exitCode == 0
     }
 
-    private suspend fun activateRootless(tool: ManagedLinuxTool, artifact: VerifiedArtifact, archive: File, rootfs: File): Boolean {
-        val name = tool.name.lowercase()
-        val versions = File(rootfs, "opt/eta/$name")
-        val target = File(versions, artifact.version)
-        val staging = File(rootfs, "opt/eta/$name.installing")
-        try {
-            if (staging.exists() && !staging.deleteRecursively()) return false
-            RootlessLinuxInstaller.extract(archive, staging, xz = tool == ManagedLinuxTool.NODE, stripComponents = 1)
-            require(versions.mkdirs() || versions.isDirectory)
-            if (target.exists() && !target.deleteRecursively()) return false
-            if (!staging.renameTo(target)) return false
-            val localBin = File(rootfs, "usr/local/bin").apply { mkdirs() }
-            when (tool) {
-                ManagedLinuxTool.UV -> listOf("uv", "uvx").forEach { command ->
-                    File(localBin, command).apply { writeText(uvWrapper(artifact.version, command)); require(setExecutable(true, false)) }
+    private suspend fun activateRootless(tool: ManagedLinuxTool, artifact: VerifiedArtifact, archive: File, rootfs: File): Boolean =
+        activateRootlessProfile(tool, artifact.version, archive, rootfs)
+
+    companion object {
+        private const val ROLLBACK_FAILED_EXIT_CODE = 75
+
+        internal suspend fun activateRootlessProfile(
+            tool: ManagedLinuxTool,
+            version: String,
+            archive: File,
+            rootfs: File,
+        ): Boolean {
+            val name = tool.name.lowercase()
+            val versions = File(rootfs, "opt/eta/$name")
+            val target = File(versions, version)
+            val previous = File(versions, "$version.previous")
+            val staging = File(rootfs, "opt/eta/$name.installing")
+            try {
+                if (staging.exists() && !staging.deleteRecursively()) return false
+                RootlessLinuxInstaller.extract(archive, staging, xz = tool == ManagedLinuxTool.NODE, stripComponents = 1)
+                if (!versions.mkdirs() && !versions.isDirectory) return false
+                if (previous.exists()) {
+                    if (target.exists()) {
+                        if (!previous.deleteRecursively()) {
+                            AndroidAgentLogger.warn(
+                                "Managed Linux tool action=activate_rootless tool=$name outcome=failed step=cleanup_previous",
+                            )
+                            return false
+                        }
+                    } else if (!previous.renameTo(target)) {
+                        // target 缺失时 .previous 是唯一旧版本，先恢复为 target 再走备份切换，避免误删。
+                        AndroidAgentLogger.warn(
+                            "Managed Linux tool action=activate_rootless tool=$name outcome=failed step=preserve_previous",
+                        )
+                        return false
+                    }
                 }
-                ManagedLinuxTool.NODE -> listOf("node", "npm", "npx").forEach { command ->
-                    val link = File(localBin, command).toPath()
-                    java.nio.file.Files.deleteIfExists(link)
-                    java.nio.file.Files.createSymbolicLink(link, java.nio.file.Paths.get("../../../opt/eta/node/${artifact.version}/bin/$command"))
+                val hadTarget = target.exists()
+                if (hadTarget && !target.renameTo(previous)) {
+                    AndroidAgentLogger.warn(
+                        "Managed Linux tool action=activate_rootless tool=$name outcome=failed step=backup_target",
+                    )
+                    return false
+                }
+                if (!staging.renameTo(target)) {
+                    restoreRootlessPrevious(target, previous, hadTarget, name)
+                    return false
+                }
+                val linked = try {
+                    linkRootlessCommands(tool, rootfs, version)
+                } catch (cancellation: CancellationException) {
+                    // 取消也要把版本目录恢复到切换前，避免留下半激活状态。
+                    restoreRootlessPrevious(target, previous, hadTarget, name)
+                    throw cancellation
+                } catch (error: Exception) {
+                    AndroidAgentLogger.warn(
+                        "Managed Linux tool action=activate_rootless tool=$name outcome=failed step=link errorType=${error.safeLogType()}",
+                    )
+                    false
+                }
+                if (!linked) {
+                    restoreRootlessPrevious(target, previous, hadTarget, name)
+                    return false
+                }
+                if (hadTarget && previous.exists() && !previous.deleteRecursively()) {
+                    AndroidAgentLogger.warn(
+                        "Managed Linux tool action=cleanup_previous tool=$name outcome=failed step=remove_previous",
+                    )
+                }
+                return true
+            } finally {
+                if (staging.exists()) staging.deleteRecursively()
+            }
+        }
+
+        private fun restoreRootlessPrevious(
+            target: File,
+            previous: File,
+            hadTarget: Boolean,
+            name: String,
+        ): Boolean {
+            var restored = true
+            if (target.exists() && !target.deleteRecursively()) {
+                AndroidAgentLogger.warn(
+                    "Managed Linux tool action=rollback tool=$name outcome=failed step=remove_partial_target",
+                )
+                restored = false
+            }
+            if (hadTarget && previous.exists() && !previous.renameTo(target)) {
+                AndroidAgentLogger.warn(
+                    "Managed Linux tool action=rollback tool=$name outcome=failed step=restore_previous",
+                )
+                restored = false
+            }
+            return restored
+        }
+
+        private fun linkRootlessCommands(
+            tool: ManagedLinuxTool,
+            rootfs: File,
+            version: String,
+        ): Boolean {
+            val localBin = File(rootfs, "usr/local/bin")
+            if (!localBin.mkdirs() && !localBin.isDirectory) return false
+            val commands = when (tool) {
+                ManagedLinuxTool.UV -> listOf("uv", "uvx")
+                ManagedLinuxTool.NODE -> listOf("node", "npm", "npx")
+            }
+            val backups = linkedMapOf<File, File>()
+            val touched = mutableListOf<File>()
+            var succeeded = false
+            try {
+                for (command in commands) {
+                    val entry = File(localBin, command)
+                    backupRootlessEntry(entry)?.let { backup -> backups[entry] = backup }
+                    touched += entry
+                    installRootlessEntry(tool, entry, version, command)
+                }
+                succeeded = true
+                return true
+            } finally {
+                if (succeeded) {
+                    backups.values.forEach(::deleteRootlessEntryQuietly)
+                } else {
+                    // 激活失败时先移除本次可能只写了一半的入口，再恢复被覆盖的旧入口，避免留下悬空链接。
+                    touched.forEach(::deleteRootlessEntryQuietly)
+                    backups.forEach { (entry, backup) -> restoreRootlessEntry(entry, backup) }
                 }
             }
-            return true
-        } finally {
-            if (staging.exists()) staging.deleteRecursively()
         }
-    }
 
-    private fun uvActivationCommand(
-        artifact: VerifiedArtifact,
-        archive: File,
-        rootfs: File,
-    ): String {
-        val target = File(rootfs, "opt/eta/uv/${artifact.version}")
-        val staging = File(rootfs, "opt/eta/uv.installing")
-        val versionsRoot = target.parentFile!!
-        val uvWrapper = uvWrapper(artifact.version, "uv")
-        val uvxWrapper = uvWrapper(artifact.version, "uvx")
-        val uvPath = File(rootfs, "usr/local/bin/uv")
-        val uvxPath = File(rootfs, "usr/local/bin/uvx")
-        return """
-            ${AndroidBusyBox.discoveryScript()}
-            [ -n "${'$'}eta_busybox" ] || exit 127
-            eta_archive=${shellQuote(archive.absolutePath)}
-            eta_staging=${shellQuote(staging.absolutePath)}
-            eta_target=${shellQuote(target.absolutePath)}
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_staging"
-            "${'$'}eta_busybox" mkdir -p "${'$'}eta_staging" || exit 66
-            "${'$'}eta_busybox" tar -xzf "${'$'}eta_archive" -C "${'$'}eta_staging" --strip-components=1 || exit 67
-            "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.parentFile!!.absolutePath)} ${shellQuote(File(rootfs, "usr/local/bin").absolutePath)} || exit 66
-            "${'$'}eta_busybox" rm -rf ${shellQuote(versionsRoot.absolutePath)}
-            "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.absolutePath)} || exit 66
-            "${'$'}eta_busybox" mv "${'$'}eta_staging" "${'$'}eta_target" || exit 69
-            "${'$'}eta_busybox" chmod 0755 "${'$'}eta_target/uv" "${'$'}eta_target/uvx" || exit 70
-            printf %s ${shellQuote(uvWrapper)} > ${shellQuote(uvPath.absolutePath)} || exit 71
-            printf %s ${shellQuote(uvxWrapper)} > ${shellQuote(uvxPath.absolutePath)} || exit 71
-            "${'$'}eta_busybox" chmod 0755 ${shellQuote(uvPath.absolutePath)} ${shellQuote(uvxPath.absolutePath)} || exit 71
-        """.trimIndent()
-    }
+        private fun backupRootlessEntry(entry: File): File? {
+            val path = entry.toPath()
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return null
+            if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+                throw IOException("入口路径被目录占用: ${entry.name}")
+            }
+            val backup = File(entry.parentFile, "${entry.name}.eta-previous")
+            Files.deleteIfExists(backup.toPath())
+            Files.move(path, backup.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            return backup
+        }
 
-    private fun uvWrapper(version: String, command: String): String = """
-        #!/bin/sh
-        export UV_PYTHON_INSTALL_DIR=/opt/eta/python
-        export UV_PYTHON_BIN_DIR=/usr/local/bin
-        export UV_PYTHON_INSTALL_BIN=1
-        export UV_TOOL_DIR=/opt/eta/uv-tools
-        export UV_TOOL_BIN_DIR=/usr/local/bin
-        exec /opt/eta/uv/$version/$command "${'$'}@"
-    """.trimIndent() + "\n"
+        private fun installRootlessEntry(
+            tool: ManagedLinuxTool,
+            entry: File,
+            version: String,
+            command: String,
+        ) {
+            // 先写临时入口再原子替换，避免中途失败留下半截 wrapper 或悬空链接。
+            val staging = File(entry.parentFile, "${entry.name}.eta-new")
+            Files.deleteIfExists(staging.toPath())
+            try {
+                when (tool) {
+                    ManagedLinuxTool.UV -> {
+                        staging.writeText(uvWrapper(version, command))
+                        if (!staging.setExecutable(true, false)) {
+                            throw IOException("无法设置入口权限: $command")
+                        }
+                    }
+                    ManagedLinuxTool.NODE -> Files.createSymbolicLink(
+                        staging.toPath(),
+                        Paths.get("../../../opt/eta/node/$version/bin/$command"),
+                    )
+                }
+                Files.move(staging.toPath(), entry.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                try {
+                    Files.deleteIfExists(staging.toPath())
+                } catch (error: Exception) {
+                    AndroidAgentLogger.warn(
+                        "Managed Linux tool action=cleanup_entry_staging outcome=failed " +
+                            "target=${staging.name} errorType=${error.safeLogType()}",
+                    )
+                }
+            }
+        }
 
-    private fun nodeActivationCommand(
-        artifact: VerifiedArtifact,
-        archive: File,
-        rootfs: File,
-    ): String {
-        val target = File(rootfs, "opt/eta/node/${artifact.version}")
-        val staging = File(rootfs, "opt/eta/node.installing")
-        val versionsRoot = target.parentFile!!
-        val localBin = File(rootfs, "usr/local/bin")
-        return """
-            ${AndroidBusyBox.discoveryScript()}
-            [ -n "${'$'}eta_busybox" ] || exit 127
-            eta_archive=${shellQuote(archive.absolutePath)}
-            eta_staging=${shellQuote(staging.absolutePath)}
-            eta_target=${shellQuote(target.absolutePath)}
-            "${'$'}eta_busybox" rm -rf "${'$'}eta_staging"
-            "${'$'}eta_busybox" mkdir -p "${'$'}eta_staging" || exit 66
-            "${'$'}eta_busybox" tar -xJf "${'$'}eta_archive" -C "${'$'}eta_staging" --strip-components=1 || exit 67
-            "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.parentFile!!.absolutePath)} ${shellQuote(localBin.absolutePath)} || exit 66
-            "${'$'}eta_busybox" rm -rf ${shellQuote(versionsRoot.absolutePath)}
-            "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.absolutePath)} || exit 66
-            "${'$'}eta_busybox" mv "${'$'}eta_staging" "${'$'}eta_target" || exit 69
-            "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/node")} ${shellQuote(File(localBin, "node").absolutePath)} || exit 71
-            "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/npm")} ${shellQuote(File(localBin, "npm").absolutePath)} || exit 71
-            "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/npx")} ${shellQuote(File(localBin, "npx").absolutePath)} || exit 71
-        """.trimIndent()
+        private fun deleteRootlessEntryQuietly(entry: File) {
+            try {
+                val path = entry.toPath()
+                // 目录不是本次创建的入口（例如预先存在的同名目录），保留原样以免误删用户数据。
+                if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return
+                Files.deleteIfExists(path)
+            } catch (error: Exception) {
+                AndroidAgentLogger.warn(
+                    "Managed Linux tool action=cleanup_entry outcome=failed target=${entry.name} " +
+                        "errorType=${error.safeLogType()}",
+                )
+            }
+        }
+
+        private fun restoreRootlessEntry(entry: File, backup: File) {
+            try {
+                Files.move(backup.toPath(), entry.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (error: Exception) {
+                AndroidAgentLogger.warn(
+                    "Managed Linux tool action=restore_entry outcome=failed target=${entry.name} " +
+                        "errorType=${error.safeLogType()}",
+                )
+            }
+        }
+
+        private fun uvWrapper(version: String, command: String): String = """
+            #!/bin/sh
+            export UV_PYTHON_INSTALL_DIR=/opt/eta/python
+            export UV_PYTHON_BIN_DIR=/usr/local/bin
+            export UV_PYTHON_INSTALL_BIN=1
+            export UV_TOOL_DIR=/opt/eta/uv-tools
+            export UV_TOOL_BIN_DIR=/usr/local/bin
+            exec /opt/eta/uv/$version/$command "${'$'}@"
+        """.trimIndent() + "\n"
+
+        internal fun uvActivationCommand(
+            artifact: VerifiedArtifact,
+            archive: File,
+            rootfs: File,
+        ): String {
+            val target = File(rootfs, "opt/eta/uv/${artifact.version}")
+            val staging = File(rootfs, "opt/eta/uv.installing")
+            val versionsRoot = target.parentFile!!
+            val previous = File(versionsRoot.parentFile!!, "${versionsRoot.name}.previous")
+            val localBin = File(rootfs, "usr/local/bin")
+            val uvWrapperText = uvWrapper(artifact.version, "uv")
+            val uvxWrapperText = uvWrapper(artifact.version, "uvx")
+            val uvPath = File(localBin, "uv")
+            val uvxPath = File(localBin, "uvx")
+            val uvBackup = File(localBin, "uv.eta-previous")
+            val uvxBackup = File(localBin, "uvx.eta-previous")
+            return """
+                ${AndroidBusyBox.discoveryScript()}
+                [ -n "${'$'}eta_busybox" ] || exit 127
+                eta_archive=${shellQuote(archive.absolutePath)}
+                eta_staging=${shellQuote(staging.absolutePath)}
+                eta_target=${shellQuote(target.absolutePath)}
+                eta_versions=${shellQuote(versionsRoot.absolutePath)}
+                eta_previous=${shellQuote(previous.absolutePath)}
+                eta_uv=${shellQuote(uvPath.absolutePath)}
+                eta_uvx=${shellQuote(uvxPath.absolutePath)}
+                eta_uv_backup=${shellQuote(uvBackup.absolutePath)}
+                eta_uvx_backup=${shellQuote(uvxBackup.absolutePath)}
+                eta_uv_touched=0
+                eta_uvx_touched=0
+                eta_restore_entries() {
+                  eta_restore_failed=0
+                  if [ "${'$'}eta_uv_touched" = 1 ]; then
+                    "${'$'}eta_busybox" rm -f "${'$'}eta_uv" || eta_restore_failed=1
+                    if [ -e "${'$'}eta_uv_backup" ] || [ -L "${'$'}eta_uv_backup" ]; then
+                      "${'$'}eta_busybox" mv "${'$'}eta_uv_backup" "${'$'}eta_uv" || eta_restore_failed=1
+                    fi
+                  fi
+                  if [ "${'$'}eta_uvx_touched" = 1 ]; then
+                    "${'$'}eta_busybox" rm -f "${'$'}eta_uvx" || eta_restore_failed=1
+                    if [ -e "${'$'}eta_uvx_backup" ] || [ -L "${'$'}eta_uvx_backup" ]; then
+                      "${'$'}eta_busybox" mv "${'$'}eta_uvx_backup" "${'$'}eta_uvx" || eta_restore_failed=1
+                    fi
+                  fi
+                  return "${'$'}eta_restore_failed"
+                }
+                eta_rollback() {
+                  eta_rollback_failed=0
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_staging" || eta_rollback_failed=1
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_versions" || eta_rollback_failed=1
+                  eta_restore_entries || eta_rollback_failed=1
+                  if [ -d "${'$'}eta_previous" ]; then
+                    "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_versions" || eta_rollback_failed=1
+                  fi
+                  return "${'$'}eta_rollback_failed"
+                }
+                eta_fail() {
+                  if eta_rollback; then
+                    exit "${'$'}1"
+                  fi
+                  exit $ROLLBACK_FAILED_EXIT_CODE
+                }
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_staging" || exit 65
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || exit 65
+                "${'$'}eta_busybox" mkdir -p "${'$'}eta_staging" || exit 66
+                "${'$'}eta_busybox" tar -xzf "${'$'}eta_archive" -C "${'$'}eta_staging" --strip-components=1 || exit 67
+                "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.parentFile!!.absolutePath)} ${shellQuote(localBin.absolutePath)} || exit 66
+                if [ -d "${'$'}eta_versions" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_versions" "${'$'}eta_previous" || exit 68
+                fi
+                "${'$'}eta_busybox" mkdir -p "${'$'}eta_versions" || eta_fail 69
+                "${'$'}eta_busybox" mv "${'$'}eta_staging" "${'$'}eta_target" || eta_fail 70
+                "${'$'}eta_busybox" chmod 0755 "${'$'}eta_target/uv" "${'$'}eta_target/uvx" || eta_fail 71
+                "${'$'}eta_busybox" rm -f "${'$'}eta_uv_backup" "${'$'}eta_uvx_backup" || true
+                if [ -e "${'$'}eta_uv" ] || [ -L "${'$'}eta_uv" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_uv" "${'$'}eta_uv_backup" || eta_fail 72
+                fi
+                eta_uv_touched=1
+                if [ -e "${'$'}eta_uvx" ] || [ -L "${'$'}eta_uvx" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_uvx" "${'$'}eta_uvx_backup" || eta_fail 72
+                fi
+                eta_uvx_touched=1
+                printf %s ${shellQuote(uvWrapperText)} > "${'$'}eta_uv" || eta_fail 72
+                printf %s ${shellQuote(uvxWrapperText)} > "${'$'}eta_uvx" || eta_fail 72
+                "${'$'}eta_busybox" chmod 0755 "${'$'}eta_uv" "${'$'}eta_uvx" || eta_fail 72
+                "${'$'}eta_busybox" rm -f "${'$'}eta_uv_backup" "${'$'}eta_uvx_backup" || true
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || true
+            """.trimIndent()
+        }
+
+        internal fun nodeActivationCommand(
+            artifact: VerifiedArtifact,
+            archive: File,
+            rootfs: File,
+        ): String {
+            val target = File(rootfs, "opt/eta/node/${artifact.version}")
+            val staging = File(rootfs, "opt/eta/node.installing")
+            val versionsRoot = target.parentFile!!
+            val previous = File(versionsRoot.parentFile!!, "${versionsRoot.name}.previous")
+            val localBin = File(rootfs, "usr/local/bin")
+            val nodePath = File(localBin, "node")
+            val npmPath = File(localBin, "npm")
+            val npxPath = File(localBin, "npx")
+            val nodeBackup = File(localBin, "node.eta-previous")
+            val npmBackup = File(localBin, "npm.eta-previous")
+            val npxBackup = File(localBin, "npx.eta-previous")
+            return """
+                ${AndroidBusyBox.discoveryScript()}
+                [ -n "${'$'}eta_busybox" ] || exit 127
+                eta_archive=${shellQuote(archive.absolutePath)}
+                eta_staging=${shellQuote(staging.absolutePath)}
+                eta_target=${shellQuote(target.absolutePath)}
+                eta_versions=${shellQuote(versionsRoot.absolutePath)}
+                eta_previous=${shellQuote(previous.absolutePath)}
+                eta_node=${shellQuote(nodePath.absolutePath)}
+                eta_npm=${shellQuote(npmPath.absolutePath)}
+                eta_npx=${shellQuote(npxPath.absolutePath)}
+                eta_node_backup=${shellQuote(nodeBackup.absolutePath)}
+                eta_npm_backup=${shellQuote(npmBackup.absolutePath)}
+                eta_npx_backup=${shellQuote(npxBackup.absolutePath)}
+                eta_node_touched=0
+                eta_npm_touched=0
+                eta_npx_touched=0
+                eta_restore_entries() {
+                  eta_restore_failed=0
+                  if [ "${'$'}eta_node_touched" = 1 ]; then
+                    "${'$'}eta_busybox" rm -f "${'$'}eta_node" || eta_restore_failed=1
+                    if [ -e "${'$'}eta_node_backup" ] || [ -L "${'$'}eta_node_backup" ]; then
+                      "${'$'}eta_busybox" mv "${'$'}eta_node_backup" "${'$'}eta_node" || eta_restore_failed=1
+                    fi
+                  fi
+                  if [ "${'$'}eta_npm_touched" = 1 ]; then
+                    "${'$'}eta_busybox" rm -f "${'$'}eta_npm" || eta_restore_failed=1
+                    if [ -e "${'$'}eta_npm_backup" ] || [ -L "${'$'}eta_npm_backup" ]; then
+                      "${'$'}eta_busybox" mv "${'$'}eta_npm_backup" "${'$'}eta_npm" || eta_restore_failed=1
+                    fi
+                  fi
+                  if [ "${'$'}eta_npx_touched" = 1 ]; then
+                    "${'$'}eta_busybox" rm -f "${'$'}eta_npx" || eta_restore_failed=1
+                    if [ -e "${'$'}eta_npx_backup" ] || [ -L "${'$'}eta_npx_backup" ]; then
+                      "${'$'}eta_busybox" mv "${'$'}eta_npx_backup" "${'$'}eta_npx" || eta_restore_failed=1
+                    fi
+                  fi
+                  return "${'$'}eta_restore_failed"
+                }
+                eta_rollback() {
+                  eta_rollback_failed=0
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_staging" || eta_rollback_failed=1
+                  "${'$'}eta_busybox" rm -rf "${'$'}eta_versions" || eta_rollback_failed=1
+                  eta_restore_entries || eta_rollback_failed=1
+                  if [ -d "${'$'}eta_previous" ]; then
+                    "${'$'}eta_busybox" mv "${'$'}eta_previous" "${'$'}eta_versions" || eta_rollback_failed=1
+                  fi
+                  return "${'$'}eta_rollback_failed"
+                }
+                eta_fail() {
+                  if eta_rollback; then
+                    exit "${'$'}1"
+                  fi
+                  exit $ROLLBACK_FAILED_EXIT_CODE
+                }
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_staging" || exit 65
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || exit 65
+                "${'$'}eta_busybox" mkdir -p "${'$'}eta_staging" || exit 66
+                "${'$'}eta_busybox" tar -xJf "${'$'}eta_archive" -C "${'$'}eta_staging" --strip-components=1 || exit 67
+                "${'$'}eta_busybox" mkdir -p ${shellQuote(versionsRoot.parentFile!!.absolutePath)} ${shellQuote(localBin.absolutePath)} || exit 66
+                if [ -d "${'$'}eta_versions" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_versions" "${'$'}eta_previous" || exit 68
+                fi
+                "${'$'}eta_busybox" mkdir -p "${'$'}eta_versions" || eta_fail 69
+                "${'$'}eta_busybox" mv "${'$'}eta_staging" "${'$'}eta_target" || eta_fail 70
+                "${'$'}eta_busybox" rm -f "${'$'}eta_node_backup" "${'$'}eta_npm_backup" "${'$'}eta_npx_backup" || true
+                if [ -e "${'$'}eta_node" ] || [ -L "${'$'}eta_node" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_node" "${'$'}eta_node_backup" || eta_fail 71
+                fi
+                eta_node_touched=1
+                if [ -e "${'$'}eta_npm" ] || [ -L "${'$'}eta_npm" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_npm" "${'$'}eta_npm_backup" || eta_fail 71
+                fi
+                eta_npm_touched=1
+                if [ -e "${'$'}eta_npx" ] || [ -L "${'$'}eta_npx" ]; then
+                  "${'$'}eta_busybox" mv "${'$'}eta_npx" "${'$'}eta_npx_backup" || eta_fail 71
+                fi
+                eta_npx_touched=1
+                "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/node")} "${'$'}eta_node" || eta_fail 71
+                "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/npm")} "${'$'}eta_npm" || eta_fail 71
+                "${'$'}eta_busybox" ln -sfn ${shellQuote("/opt/eta/node/${artifact.version}/bin/npx")} "${'$'}eta_npx" || eta_fail 71
+                "${'$'}eta_busybox" rm -f "${'$'}eta_node_backup" "${'$'}eta_npm_backup" "${'$'}eta_npx_backup" || true
+                "${'$'}eta_busybox" rm -rf "${'$'}eta_previous" || true
+            """.trimIndent()
+        }
     }
 }
 
