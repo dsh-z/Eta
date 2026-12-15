@@ -1076,6 +1076,8 @@
   <string name="provider_context_tag">%1$s context</string>
   <string name="provider_sync_failed">Sync failed</string>
   <string name="linux_installing">Installing</string>
+  <string name="linux_cancel_installation">Cancel installation</string>
+  <string name="linux_installation_cancelled">Installation cancelled. Temporary files have been cleaned up</string>
   <string name="linux_ready">Ready</string>
   <string name="linux_distribution_title">Linux distribution</string>
   <string name="linux_distribution_alpine">Alpine</string>

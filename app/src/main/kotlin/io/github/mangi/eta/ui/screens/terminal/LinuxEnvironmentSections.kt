@@ -34,6 +34,8 @@ internal fun LinuxEnvironmentStatusCard(
     actionText: String?,
     actionEnabled: Boolean,
     onAction: () -> Unit,
+    cancelText: String? = null,
+    onCancel: (() -> Unit)? = null,
 ) {
     Card(
         modifier = Modifier
@@ -69,6 +71,14 @@ internal fun LinuxEnvironmentStatusCard(
                     text = it,
                     style = MiuixTheme.textStyles.footnote1,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+            if (busy && cancelText != null && onCancel != null) {
+                TextButton(
+                    text = cancelText,
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.textButtonColors(),
                 )
             }
             actionText?.let {

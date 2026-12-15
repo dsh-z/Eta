@@ -44,7 +44,18 @@ import io.github.mangi.eta.ui.state.rememberDeviceCapabilities
 import io.github.mangi.eta.ui.app.rememberExecutionNotificationRequest
 import io.github.mangi.eta.ui.components.ScaffoldPage
 import io.github.mangi.eta.ui.navigation.AppRoute
+import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -136,6 +147,8 @@ internal fun LinuxEnvironmentScreen(
     var status by remember(installer) { mutableStateOf(installer.status()) }
     var debianStatus by remember(debianInstaller) { mutableStateOf(debianInstaller.status()) }
     var busyTarget by remember { mutableStateOf<InstallTarget?>(null) }
+    var activeInstallJob by remember { mutableStateOf<Job?>(null) }
+    var cancelRequested by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<AlpineInstallProgress?>(null) }
     var debianProgress by remember { mutableStateOf<DebianInstallProgress?>(null) }
     var profileProgressSummary by remember { mutableStateOf<String?>(null) }
@@ -160,26 +173,44 @@ internal fun LinuxEnvironmentScreen(
         val operation: suspend () -> Unit = {
             try {
                 block()
+            } catch (e: CancellationException) {
+                // 任务已取消：清理必须在 NonCancellable 中执行，否则会立刻被中断而留下残留。
+                withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { cleanupLinuxInstallArtifacts(appContext.filesDir, appContext.cacheDir) }
+                }
+                withContext(NonCancellable) {
+                    progress = null
+                    debianProgress = null
+                    profileProgressSummary = null
+                    apkAnalysisProgress = null
+                    // 取消属于用户预期操作，提示为已取消而不是异常报错。
+                    resultMessage = appContext.getString(R.string.linux_installation_cancelled)
+                }
+                throw e
             } finally {
                 progress = null
                 debianProgress = null
                 profileProgressSummary = null
                 apkAnalysisProgress = null
                 busyTarget = null
+                activeInstallJob = null
+                cancelRequested = false
             }
         }
         if (backend == LinuxExecutionBackend.PROOT) {
             requestExecutionNotifications()
-            coroutineScope.launchForegroundExecution(
+            activeInstallJob = coroutineScope.launchForegroundExecution(
                 context = appContext,
                 onUnavailable = {
                     busyTarget = null
+                    activeInstallJob = null
+                    cancelRequested = false
                     resultMessage = context.getString(R.string.capability_background_failed)
                 },
                 block = operation,
             )
         } else {
-            coroutineScope.launch { operation() }
+            activeInstallJob = coroutineScope.launch { operation() }
         }
     }
 
@@ -276,6 +307,13 @@ internal fun LinuxEnvironmentScreen(
                 onAction = {
                     if (requiresRoot) onNavigate(AppRoute.SystemEnhance)
                     else if (selectedBaseReady) installTools() else installBase()
+                },
+                cancelText = stringResource(R.string.linux_cancel_installation),
+                onCancel = {
+                    if (busyTarget != null && !cancelRequested) {
+                        cancelRequested = true
+                        activeInstallJob?.cancel()
+                    }
                 },
             )
         }
@@ -457,6 +495,194 @@ internal fun LinuxEnvironmentScreen(
 }
 
 private fun Long.toReadableSize(context: Context): String = Formatter.formatShortFileSize(context, this)
+
+/**
+ * 取消安装后清理暂存目录与孤立缓存。
+ *
+ * 覆盖真实生产布局：
+ * - 普通模式 `terminal-user/proot/<distro>/rootfs.installing`（旧版 `terminal/proot/<distro>` 一并兼容）；
+ * - Root 模式 `terminal/<distro>/rootfs.installing`；
+ * - 历史布局 `linux/rootfs.installing` 与各级 `profiles／*.installing`；
+ * - `linux-installer/profiles／*.installing` 暂存与 `.part`/`.download`/`.tmp` 未完成缓存。
+ *
+ * 只删除 `.installing` 暂存与未完成下载文件；所有真实 `rootfs` 目录（含其内部文件）与
+ * 已校验完成的缓存保持原样，删除过程不跟随符号链接，也不触碰 `rootfs.previous` 备份。
+ *
+ * 符号链接语义（与实现一致）：
+ * - 访问 `terminal-user`、`proot`、`terminal`、`linux`、`linux-installer`、`profiles`、
+ *   `artifacts` 等路径层级时，任意一级自身是符号链接即整体跳过该路径，不进入、不遍历其目标；
+ * - 对确实进入的暂存目录或清理树，树内的符号链接只作为叶子处理：仅删除链接自身（或按守卫跳过），
+ *   绝不跟随链接进入其指向的目标目录，也绝不删除链接目标中的内容；
+ * - 链接指向的目标内容在任何情况下都不会被本次清理读取或删除。
+ */
+internal fun cleanupLinuxInstallArtifacts(filesDir: File, cacheDir: File) {
+    // 防误删守卫绑定真实生产 rootfs：普通模式（新/旧布局）、Root 模式与历史 linux 布局。
+    val guard = RootfsGuard(linuxRootfsDirs(filesDir))
+
+    fun deleteStaging(target: File) {
+        if (guard.isProtected(target)) return
+        deleteTreeWithoutFollowingLinks(target, guard::isProtected)
+    }
+
+    // 只清理 .installing 暂存；rootfs 与 rootfs.previous（唯一可恢复的旧环境）绝不触碰。
+    // 逐级下钻前先做符号链接检查，避免链接把清理引到 rootfs 或用户目录。
+    for (segments in linuxEnvironmentParentSegments()) {
+        val parent = filesDir.resolveWithoutFollowingLinks(*segments.toTypedArray()) ?: continue
+        deleteStaging(File(parent, STAGING_DIRECTORY_NAME))
+        parent.resolveWithoutFollowingLinks("profiles")?.listFiles()?.forEach { child ->
+            if (child.name.endsWith(STAGING_SUFFIX)) deleteStaging(child)
+        }
+    }
+
+    val installerCacheDir = cacheDir.resolveWithoutFollowingLinks("linux-installer")
+    installerCacheDir?.resolveWithoutFollowingLinks("profiles")?.listFiles()?.forEach { child ->
+        when {
+            child.name.endsWith(STAGING_SUFFIX) -> deleteStaging(child)
+            child.isRegularFileSafely() && child.name.isIncompleteCacheName() ->
+                runCatching { child.delete() }
+            else -> Unit
+        }
+    }
+
+    val artifactDir = installerCacheDir?.resolveWithoutFollowingLinks("artifacts")
+    artifactDir?.listFiles()?.forEach { child ->
+        if (child.isRegularFileSafely() && child.name.isIncompleteCacheName()) runCatching { child.delete() }
+    }
+    // 临时文件清完且目录已空才移除空壳；仍有已校验缓存时保留目录。
+    if (artifactDir != null && artifactDir.isDirectory && artifactDir.listFiles().isNullOrEmpty()) {
+        runCatching { artifactDir.delete() }
+    }
+    val safeCacheDir = cacheDir.takeUnless { it.isSymlink() }
+    safeCacheDir?.listFiles()?.forEach { child ->
+        if (child.isRegularFileSafely() && child.name.isIncompleteCacheName()) runCatching { child.delete() }
+    }
+}
+
+private const val STAGING_DIRECTORY_NAME = "rootfs.installing"
+private const val STAGING_SUFFIX = ".installing"
+
+/** 各发行版真实环境目录：普通模式优先 `terminal-user/proot`，并兼容旧版 `terminal/proot` 与 Root 模式。 */
+private fun linuxEnvironmentParentSegments(): List<List<String>> = buildList {
+    LinuxDistribution.entries.forEach { distribution ->
+        val name = distribution.wireName
+        add(listOf("terminal-user", "proot", name))
+        add(listOf("terminal", "proot", name))
+        add(listOf("terminal", name))
+    }
+    // 历史布局，仅作兼容。
+    add(listOf("linux"))
+}
+
+private fun linuxEnvironmentParents(filesDir: File): List<File> =
+    linuxEnvironmentParentSegments().map { segments ->
+        segments.fold(filesDir) { dir, segment -> File(dir, segment) }
+    }
+
+/**
+ * 枚举需要保护的真实 rootfs 目录：已知发行版路径，外加 `proot` 下任意发行版目录中的
+ * `rootfs`，避免将来新增发行版时守卫漏掉。
+ */
+private fun linuxRootfsDirs(filesDir: File): List<File> = buildList {
+    linuxEnvironmentParents(filesDir).forEach { parent -> add(File(parent, "rootfs")) }
+    listOf("terminal-user/proot", "terminal/proot").forEach { prootRoot ->
+        val segments = prootRoot.split('/')
+        filesDir.resolveWithoutFollowingLinks(*segments.toTypedArray())?.listFiles()?.forEach { distroDir ->
+            if (!distroDir.isSymlink() && distroDir.isDirectory) add(File(distroDir, "rootfs"))
+        }
+    }
+}
+
+/**
+ * 就绪 rootfs 目录的防误删守卫。
+ *
+ * 只登记词法归一（[lexicalPath]：`toAbsolutePath().normalize()`）后的绝对路径，待删路径也用
+ * 同一方式归一后做前缀比较。因此判定过程**纯词法**：不解析符号链接、不调用 `canonicalPath`、
+ * 不触发任何文件系统 IO，链接的解析与“不进入链接目标”完全由调用方
+ * [deleteTreeWithoutFollowingLinks] 负责。守卫只回答“给定路径词法上是否落在受保护 rootfs 内”，
+ * 与 [isProtected] 的实现一一对应。
+ */
+private class RootfsGuard(rootfsDirs: List<File>) {
+    private val roots: List<Path> = rootfsDirs.mapNotNull(::lexicalPath).distinct()
+
+    fun isProtected(target: File): Boolean {
+        val path = lexicalPath(target) ?: return true
+        return roots.any { root -> path.startsWith(root) }
+    }
+}
+
+private fun lexicalPath(file: File): Path? =
+    runCatching { file.toPath().toAbsolutePath().normalize() }.getOrNull()
+
+/** 自身即为符号链接（不解析目标）；检查失败时按链接处理，宁可跳过也不跟随。 */
+private fun File.isSymlink(): Boolean = runCatching { Files.isSymbolicLink(toPath()) }.getOrDefault(true)
+
+/** 仅在自身不是符号链接时才认为它是普通文件，避免通过链接删除或读取链接目标。 */
+private fun File.isRegularFileSafely(): Boolean = !isSymlink() && isFile
+
+/**
+ * 逐级拼接并下钻目录：任意一级（含起点 `this`）是符号链接或不存在时返回 null，
+ * 调用方据此跳过，绝不跟随链接进入其目标。
+ */
+private fun File.resolveWithoutFollowingLinks(vararg segments: String): File? {
+    var current = this
+    if (current.isSymlink()) return null
+    segments.forEach { segment ->
+        current = File(current, segment)
+        if (current.isSymlink()) return null
+        if (!current.isDirectory) return null
+    }
+    return current
+}
+
+/**
+ * 删除目录树时不跟随符号链接：不进入链接指向的目标目录，也绝不删除链接目标中的内容。
+ *
+ * 遍历使用 [LinkOption.NOFOLLOW_LINKS] 语义（未开启 `FOLLOW_LINKS`），因此树内链接只会作为
+ * 叶子文件被访问，处理方式仅为删除链接自身（或按 [isProtected] 跳过），不会穿透到其目标。
+ */
+private fun deleteTreeWithoutFollowingLinks(target: File, isProtected: (File) -> Boolean) {
+    val root = target.toPath()
+    if (!Files.exists(root, LinkOption.NOFOLLOW_LINKS)) return
+    if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) {
+        runCatching { Files.deleteIfExists(root) }
+        return
+    }
+    runCatching {
+        Files.walkFileTree(
+            root,
+            object : SimpleFileVisitor<Path>() {
+                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult =
+                    when {
+                        isProtected(dir.toFile()) -> FileVisitResult.SKIP_SUBTREE
+                        // 未开启 FOLLOW_LINKS 时链接不会被当作目录遍历；这里显式兜底，
+                        // 即便未来属性判定异常也绝不进入链接目标。
+                        attrs.isSymbolicLink -> FileVisitResult.SKIP_SUBTREE
+                        else -> FileVisitResult.CONTINUE
+                    }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    // 符号链接作为叶子文件访问，只删除链接自身（deleteIfExists 不解析链接），
+                    // 绝不跟随进入其目标目录，与 LinuxEnvironmentCleanupTest 的语义一致。
+                    if (!isProtected(file.toFile())) runCatching { Files.deleteIfExists(file) }
+                    return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+                    FileVisitResult.CONTINUE
+
+                override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                    if (!isProtected(dir.toFile())) runCatching { Files.deleteIfExists(dir) }
+                    return FileVisitResult.CONTINUE
+                }
+            },
+        )
+    }
+}
+
+private fun String.isIncompleteCacheName(): Boolean =
+    endsWith(".part", ignoreCase = true) ||
+        endsWith(".tmp", ignoreCase = true) ||
+        endsWith(".download", ignoreCase = true)
 
 private fun AlpineInstallProgress.summary(context: Context): String {
     val stageName = stage.displayName(context)

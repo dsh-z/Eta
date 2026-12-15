@@ -1044,6 +1044,8 @@
   <string name="provider_context_tag">%1$s 內容脈絡</string>
   <string name="provider_sync_failed">同步失敗</string>
   <string name="linux_installing">安裝中</string>
+  <string name="linux_cancel_installation">取消安裝</string>
+  <string name="linux_installation_cancelled">已取消安裝，暫存檔案已清理</string>
   <string name="linux_ready">已就緒</string>
   <string name="linux_distribution_title">Linux 發行版</string>
   <string name="linux_distribution_alpine">Alpine</string>
