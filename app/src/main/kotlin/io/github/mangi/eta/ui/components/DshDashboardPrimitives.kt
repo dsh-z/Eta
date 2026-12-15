@@ -190,9 +190,11 @@ internal fun DshTagBadge(
     color: Color,
     modifier: Modifier = Modifier,
     selected: Boolean = false,
+    icon: VariableSymbol? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val isDark = DshPalette.isDark()
+    val contentColor = color
     val shape = RoundedCornerShape(6.dp)
     val bgColor = if (selected) {
         color.copy(alpha = if (isDark) 0.24f else 0.14f)
@@ -210,17 +212,30 @@ internal fun DshTagBadge(
         modifier = baseModifier,
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            style = MiuixTheme.textStyles.footnote2.copy(
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Medium,
-                fontFeatureSettings = "tnum",
-            ),
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (icon != null) {
+                Icon(
+                    painter = rememberSymbolPainter(icon),
+                    contentDescription = null,
+                    modifier = Modifier.size(12.dp),
+                    tint = contentColor,
+                )
+            }
+            Text(
+                text = text,
+                style = MiuixTheme.textStyles.footnote2.copy(
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = color,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

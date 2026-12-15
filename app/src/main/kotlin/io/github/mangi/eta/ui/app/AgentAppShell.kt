@@ -74,6 +74,7 @@ import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
 import io.github.mangi.eta.ui.components.rememberSymbolVector
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Computer
+import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
 import top.yukonga.miuix.kmp.icon.symbol.Edit
 import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
 import top.yukonga.miuix.kmp.icon.symbol.GridView
@@ -540,7 +541,7 @@ private fun TopBarOverflowMenu(
                 if (onOpenContextInspector != null) {
                     GlassPopupItem(
                         text = "上下文洞察",
-                        icon = rememberSymbolVector(MiuixIcons.Symbol.Sidebar),
+                        icon = rememberSymbolVector(MiuixIcons.Symbol.DigitalStatistics),
                         onClick = {
                             showMenu = false
                             onOpenContextInspector()

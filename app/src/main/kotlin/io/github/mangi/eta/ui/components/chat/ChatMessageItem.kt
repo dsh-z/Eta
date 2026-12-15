@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -474,10 +473,10 @@ private fun UserMessageBubble(
         modifier = modifier
             .fillMaxWidth()
             .padding(
-                start = if (assistantOverlay) 16.dp else 20.dp,
-                end = if (assistantOverlay) 16.dp else 20.dp,
-                top = if (assistantOverlay) 4.dp else 16.dp,
-                bottom = if (assistantOverlay) 4.dp else 6.dp,
+                start = if (assistantOverlay) ChatItemTokens.OverlayHorizontal else ChatItemTokens.ContentHorizontal,
+                end = if (assistantOverlay) ChatItemTokens.OverlayHorizontal else ChatItemTokens.ContentHorizontal,
+                top = if (assistantOverlay) ChatItemTokens.CompactVertical else 16.dp,
+                bottom = if (assistantOverlay) ChatItemTokens.CompactVertical else ChatItemTokens.ContentBottom,
             ),
         horizontalArrangement = Arrangement.End,
     ) {
@@ -939,10 +938,10 @@ private fun AgentMessageBlock(
         modifier = modifier
             .fillMaxWidth()
             .padding(
-                start = if (assistantOverlay) 16.dp else 20.dp,
-                end = if (assistantOverlay) 16.dp else 20.dp,
-                top = 4.dp,
-                bottom = 6.dp,
+                start = if (assistantOverlay) ChatItemTokens.OverlayHorizontal else ChatItemTokens.ContentHorizontal,
+                end = if (assistantOverlay) ChatItemTokens.OverlayHorizontal else ChatItemTokens.ContentHorizontal,
+                top = ChatItemTokens.CompactVertical,
+                bottom = ChatItemTokens.ContentBottom,
             ),
     ) {
         when {
@@ -1026,14 +1025,12 @@ private fun AgentMessageBlock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    // 抵消首个按钮的内部水平留白，使图标与上方正文及工作过程图标共用左侧中心线。
-                    .offset(x = -AnswerActionCenterOffset)
-                    .padding(top = 4.dp),
+                    .padding(top = ChatItemTokens.CompactVertical),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(ChatItemTokens.ActionGap),
             ) {
                 AnswerActionButton(
-                    icon = if (copied) ChatActionIcons.Check else ChatActionIcons.Copy,
+                    icon = if (copied) MiuixIcons.Symbol.Ok else MiuixIcons.Symbol.Copy,
                     contentDescription = stringResource(
                         if (copied) R.string.copy_copied else R.string.copy_answer,
                     ),
@@ -1053,7 +1050,7 @@ private fun AgentMessageBlock(
                             enabled = messageActionsEnabled,
                         ) {
                             AnswerActionButton(
-                                icon = ChatActionIcons.Edit,
+                                icon = MiuixIcons.Symbol.Edit,
                                 contentDescription = stringResource(R.string.chat_edit_character_reply),
                                 onClick = onEdit,
                                 enabled = messageActionsEnabled,
@@ -1062,7 +1059,7 @@ private fun AgentMessageBlock(
                     }
                     TooltipBox(text = stringResource(R.string.ui_regenerate_2e1905), enabled = messageActionsEnabled) {
                         AnswerActionButton(
-                            icon = ChatActionIcons.Refresh,
+                            icon = MiuixIcons.Symbol.Refresh,
                             contentDescription = stringResource(R.string.ui_regenerate_reply_84a7d9),
                             onClick = onRegenerate,
                             enabled = messageActionsEnabled,
@@ -1070,7 +1067,7 @@ private fun AgentMessageBlock(
                     }
                     TooltipBox(text = stringResource(R.string.ui_delete_3755f5), enabled = messageActionsEnabled) {
                         AnswerActionButton(
-                            icon = ChatActionIcons.Trash,
+                            icon = MiuixIcons.Symbol.Delete,
                             contentDescription = stringResource(R.string.ui_delete_this_conversation_3f351b),
                             onClick = onDelete,
                             enabled = messageActionsEnabled,
@@ -1111,9 +1108,23 @@ private fun AgentMessageBlock(
 private val ChatCardCorner = 12.dp
 private const val ChatCardOutlineAlpha = 0.5f
 
-/** 回答操作按钮的紧凑触控尺寸（28.dp 盒 + 16.dp 图标）；行整体左移 6.dp 对齐正文左边缘。 */
+private object ChatItemTokens {
+    val ContentHorizontal = 20.dp
+    val OverlayHorizontal = 16.dp
+    val CompactHorizontal = 10.dp
+    val CompactVertical = 4.dp
+    val ContentBottom = 6.dp
+    val ActionGap = 4.dp
+    val CardVertical = 4.dp
+    val CardPadding = 12.dp
+    val InnerGap = 6.dp
+    val HeaderGap = 8.dp
+    val FlowGap = 6.dp
+    val SuggestionGap = 8.dp
+}
+
+/** 回答操作按钮的紧凑触控尺寸（28.dp 盒 + 16.dp 图标）。 */
 internal val AnswerActionSize = 28.dp
-private val AnswerActionCenterOffset = 6.dp
 
 /** 回答下方的轻量操作：图标显式着色，因此禁用态需要自己换成禁用色，否则看起来仍可点。 */
 @Composable
@@ -1266,7 +1277,7 @@ internal fun ThinkingRow(
     } else {
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp)
+            .padding(horizontal = ChatItemTokens.ContentHorizontal, vertical = ChatItemTokens.CardVertical)
             .squircleSurface(
                 color = MiuixTheme.colorScheme.surface,
                 cornerRadius = ChatCardCorner,
@@ -1293,7 +1304,7 @@ internal fun ThinkingRow(
                     if (compact) {
                         Modifier.heightIn(min = WorkRowHeight)
                     } else {
-                        Modifier.padding(horizontal = 12.dp, vertical = 12.dp)
+                        Modifier.padding(horizontal = ChatItemTokens.CardPadding, vertical = ChatItemTokens.CardPadding)
                     },
                 ),
             verticalAlignment = Alignment.CenterVertically,
@@ -1311,7 +1322,7 @@ internal fun ThinkingRow(
                         MiuixTheme.colorScheme.onSurfaceVariantSummary
                     },
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(ChatItemTokens.HeaderGap))
             }
             ShimmerText(
                 active = message.isStreaming,
@@ -1451,7 +1462,7 @@ private fun RunTraceRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 4.dp)
+            .padding(horizontal = ChatItemTokens.ContentHorizontal, vertical = ChatItemTokens.CardVertical)
             .squircleSurface(color = MiuixTheme.colorScheme.surface, cornerRadius = ChatCardCorner)
             .squircleBorder(
                 width = 0.5.dp,
@@ -1496,9 +1507,9 @@ private fun ToolSummaryInline(
     FlowRow(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = if (compact) 10.dp else 20.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = if (compact) ChatItemTokens.CompactHorizontal else ChatItemTokens.ContentHorizontal, vertical = ChatItemTokens.CardVertical),
+        horizontalArrangement = Arrangement.spacedBy(ChatItemTokens.FlowGap),
+        verticalArrangement = Arrangement.spacedBy(ChatItemTokens.FlowGap),
     ) {
         message.tools.forEach { tool ->
             Row(
@@ -1519,7 +1530,7 @@ private fun ToolSummaryInline(
                     modifier = Modifier.size(12.dp),
                     tint = MiuixTheme.colorScheme.primary
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(ChatItemTokens.InnerGap))
                 Text(
                     text = toolDisplayName(tool),
                     style = MiuixTheme.textStyles.footnote2,
@@ -1542,9 +1553,9 @@ private fun SuggestionChipsRow(
     FlowRow(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = ChatItemTokens.ContentHorizontal, vertical = ChatItemTokens.CompactVertical + 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(ChatItemTokens.SuggestionGap),
+        verticalArrangement = Arrangement.spacedBy(ChatItemTokens.SuggestionGap),
     ) {
         message.prompts.forEach { prompt ->
             Row(
@@ -1566,7 +1577,7 @@ private fun SuggestionChipsRow(
                     modifier = Modifier.size(12.dp),
                     tint = MiuixTheme.colorScheme.primary
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(ChatItemTokens.InnerGap))
                 Text(
                     text = prompt,
                     style = MiuixTheme.textStyles.footnote1,
