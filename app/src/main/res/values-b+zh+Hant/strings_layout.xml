@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_home_common">常用</string>
+    <string name="settings_home_tasks">任務與工具</string>
+    <string name="settings_home_app">應用程式</string>
+    <string name="settings_home_automation_summary">工作流程、排程任務</string>
+    <string name="settings_home_subagent_summary">看板、設定</string>
+    <string name="settings_home_tools_summary">Linux、Skills、MCP</string>
+    <string name="settings_section_model">模型</string>
+    <string name="settings_section_conversation">對話</string>
+    <string name="settings_section_device">裝置與權限</string>
+    <string name="settings_section_automation">自動化</string>
+    <string name="settings_section_subagent">子代理</string>
+    <string name="settings_section_tools">工具與擴充</string>
+    <string name="settings_section_appearance">外觀與語言</string>
+    <string name="settings_section_about">更新與關於</string>
+    <string name="settings_accessibility_on">無障礙已啟用</string>
+    <string name="settings_accessibility_off">無障礙未啟用</string>
+    <string name="settings_subagent_configuration">子代理設定</string>
+    <string name="settings_device_permissions_section">權限</string>
+    <string name="settings_device_assistant_section">助理與手勢</string>
+    <string name="settings_device_runtime_section">執行</string>
+    <string name="settings_about_updates_section">更新</string>
+    <string name="settings_about_support_section">支援</string>
+    <string name="settings_conversation_inline_title">對話內按鈕與表單</string>
+    <string name="settings_conversation_inline_summary">允許助理輸出可互動的內容</string>
+    <string name="chat_menu_title">對話選單</string>
+    <string name="chat_menu_context">上下文洞察</string>
+    <string name="chat_menu_share">分享對話</string>
+    <string name="chat_menu_research">深度研究</string>
+    <string name="chat_menu_back_to_conversation">返回對話選單</string>
+</resources>

@@ -1,6 +1,11 @@
 package io.github.mangi.eta.ui.app
 
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.mandatorySystemGestures
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,12 +21,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.key
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -32,6 +39,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -58,26 +67,27 @@ import io.github.mangi.eta.ui.model.ConversationPaneUiState
 import io.github.mangi.eta.ui.model.ConversationSummaryUi
 import io.github.mangi.eta.ui.navigation.AppRoute
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.glass.GlassPopupItem
+import top.yukonga.miuix.kmp.glass.GlassBottomSheet
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
-import top.yukonga.miuix.kmp.glass.GlassTransformPopup
-import top.yukonga.miuix.kmp.glass.glassPopupAnchor
-import top.yukonga.miuix.kmp.glass.glassPopupAnchorContent
-import top.yukonga.miuix.kmp.glass.rememberGlassPopupAnchor
-import io.github.mangi.eta.ui.components.rememberSymbolVector
+import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.symbol.VariableSymbol
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.symbol.ChevronBackward
 import top.yukonga.miuix.kmp.icon.symbol.Computer
 import top.yukonga.miuix.kmp.icon.symbol.DigitalStatistics
 import top.yukonga.miuix.kmp.icon.symbol.Edit
 import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
 import top.yukonga.miuix.kmp.icon.symbol.GridView
+import top.yukonga.miuix.kmp.icon.symbol.Maintenance
 import top.yukonga.miuix.kmp.icon.symbol.More
 import top.yukonga.miuix.kmp.icon.symbol.NewMessage
 import top.yukonga.miuix.kmp.icon.symbol.Search
@@ -181,7 +191,7 @@ internal fun AgentAppShell(
                 WindowInsetsSides.Top + WindowInsetsSides.Horizontal,
             ),
             topBar = {
-                if (currentRoute !is AppRoute.Settings) {
+                if (currentRoute !is AppRoute.Settings && currentRoute !is AppRoute.SettingsSection) {
                     AgentTopBar(
                         route = currentRoute,
                         isCurrentRoute = isCurrentRoute,
@@ -462,147 +472,166 @@ private fun TopBarOverflowMenu(
     onEditCurrentProject: (() -> Unit)? = null,
     onOpenShareExport: (() -> Unit)? = null,
 ) {
-    var showMenu by remember { mutableStateOf(false) }
+    var page by remember { mutableStateOf<ChatMenuPage?>(null) }
     LaunchedEffect(isCurrentRoute) {
-        if (!isCurrentRoute) showMenu = false
+        if (!isCurrentRoute) page = null
     }
-    val moreAnchor = rememberGlassPopupAnchor()
     val scope = rememberCoroutineScope()
     val speechSettings by remember { SpeechSettingsRepository.settingsFlow() }.collectAsStateWithLifecycle(initialValue = null)
-    val hasSpeechPlayback = speechSettings?.let { it.tts != TtsProvider.NONE } == true
-    val autoReadEnabled = speechSettings?.chatAutoSpeak == true
-    val newConversationText = stringResource(R.string.action_new_conversation)
-    val openTerminalText = stringResource(R.string.action_open_terminal)
-    val openBrowserText = stringResource(R.string.action_open_browser)
-    val autoReadText = stringResource(
-        if (autoReadEnabled) R.string.speech_disable_auto_read else R.string.speech_enable_auto_read,
-    )
+    val speechPlayback = speechSettings?.takeIf { it.tts != TtsProvider.NONE }
     val overlayBackdrop = currentGlassOverlayBackdrop() ?: backdrop
+    val progressiveBlur = LocalAppearanceSettings.current.progressiveBlurEnabled
 
     EtaGlassIconButton(
-        onClick = { showMenu = true },
+        onClick = { page = ChatMenuPage.Conversation },
         backdrop = backdrop,
-        modifier = Modifier.glassPopupAnchor(
-            anchor = moreAnchor,
-            cornerRadius = GlassTopAppBarDefaults.ButtonSize / 2,
-            floating = true,
-        ),
     ) {
         Icon(
             painter = rememberSymbolPainter(MiuixIcons.Symbol.More),
-            modifier = Modifier
-                .size(28.dp)
-                .glassPopupAnchorContent(moreAnchor),
+            modifier = Modifier.size(28.dp),
             tint = MiuixTheme.colorScheme.onSurface,
             contentDescription = stringResource(R.string.action_more),
         )
     }
 
     if (isCurrentRoute) {
+        val openAction: (() -> Unit) -> Unit = { action ->
+            page = null
+            action()
+        }
+        // Retain the displayed page during the dismissal animation.
+        var displayedPage by remember { mutableStateOf(ChatMenuPage.Conversation) }
+        val currentPage = page ?: displayedPage
+        LaunchedEffect(page) {
+            page?.let { displayedPage = it }
+        }
         TopLayer {
-            GlassTransformPopup(
-                show = showMenu,
-                onDismissRequest = { showMenu = false },
-                anchor = moreAnchor,
+            GlassBottomSheet(
+                show = page != null,
+                onDismissRequest = { page = null },
                 backdrop = overlayBackdrop,
-                anchorContent = {
-                    Icon(
-                        painter = rememberSymbolPainter(MiuixIcons.Symbol.More),
-                        contentDescription = null,
-                        modifier = Modifier.size(28.dp),
-                        tint = MiuixTheme.colorScheme.onSurface,
-                    )
-                },
-            ) {
-                GlassPopupItem(
-                    text = newConversationText,
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.NewMessage),
-                    onClick = {
-                        showMenu = false
-                        onNewConversation()
-                    },
+                progressiveBlur = progressiveBlur,
+                title = stringResource(
+                    if (currentPage == ChatMenuPage.Tools) R.string.route_tools else R.string.chat_menu_title,
+                ),
+            ) { innerPadding ->
+                val windowHeight = LocalWindowInfo.current.containerSize.height
+                val maxHeight = with(LocalDensity.current) { windowHeight.toDp() } * 0.65f
+                val menuScroll = key(currentPage) { rememberScrollState() }
+                val navigationInsets = WindowInsets.navigationBars.union(
+                    WindowInsets.mandatorySystemGestures.only(WindowInsetsSides.Bottom),
                 )
-                GlassPopupItem(
-                    text = stringResource(R.string.arena_title),
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.GridView),
-                    onClick = {
-                        showMenu = false
-                        onOpenModelArena()
-                    },
-                )
-                GlassPopupItem(
-                    text = "深度研究",
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.Search),
-                    onClick = {
-                        showMenu = false
-                        onOpenDeepResearch()
-                    },
-                )
-                if (onOpenContextInspector != null) {
-                    GlassPopupItem(
-                        text = "上下文洞察",
-                        icon = rememberSymbolVector(MiuixIcons.Symbol.DigitalStatistics),
-                        onClick = {
-                            showMenu = false
-                            onOpenContextInspector()
-                        },
-                    )
-                }
-                GlassPopupItem(
-                    text = openTerminalText,
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.Computer),
-                    onClick = {
-                        showMenu = false
-                        onOpenTerminal()
-                    },
-                )
-                if (onOpenShareExport != null) {
-                    GlassPopupItem(
-                        text = "分享长图 / MD",
-                        icon = rememberSymbolVector(MiuixIcons.Symbol.Share),
-                        onClick = {
-                            showMenu = false
-                            onOpenShareExport()
-                        },
-                    )
-                }
-                if (onEditCurrentProject != null) {
-                    GlassPopupItem(
-                        text = stringResource(R.string.project_edit),
-                        icon = rememberSymbolVector(MiuixIcons.Symbol.Edit),
-                        onClick = {
-                            showMenu = false
-                            onEditCurrentProject()
-                        },
-                    )
-                }
-                GlassPopupItem(
-                    text = openBrowserText,
-                    icon = rememberSymbolVector(MiuixIcons.Symbol.GlobalVpn),
-                    onClick = {
-                        showMenu = false
-                        onOpenBrowser()
-                    },
-                )
-                if (hasSpeechPlayback) {
-                    GlassPopupItem(
-                        text = autoReadText,
-                        icon = rememberSymbolVector(
-                            if (autoReadEnabled) MiuixIcons.Symbol.VolumeUp else MiuixIcons.Symbol.VolumeOff,
-                        ),
-                        onClick = {
-                            showMenu = false
-                            speechSettings?.let { current ->
-                                scope.launch {
-                                    SpeechSettingsRepository.save(current.copy(chatAutoSpeak = !current.chatAutoSpeak))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = maxHeight)
+                        .padding(innerPadding)
+                        .windowInsetsPadding(navigationInsets)
+                        .padding(bottom = 8.dp)
+                        .verticalScroll(menuScroll),
+                ) {
+                    when (currentPage) {
+                        ChatMenuPage.Conversation -> {
+                            ChatMenuSectionTitle(R.string.settings_section_conversation)
+                            ChatMenuAction(R.string.action_new_conversation, MiuixIcons.Symbol.NewMessage) {
+                                openAction(onNewConversation)
+                            }
+                            if (onOpenContextInspector != null) {
+                                ChatMenuAction(R.string.chat_menu_context, MiuixIcons.Symbol.DigitalStatistics) {
+                                    openAction(onOpenContextInspector)
                                 }
                             }
-                        },
-                    )
+                            if (onOpenShareExport != null) {
+                                ChatMenuAction(R.string.chat_menu_share, MiuixIcons.Symbol.Share) {
+                                    openAction(onOpenShareExport)
+                                }
+                            }
+                            if (onEditCurrentProject != null) {
+                                ChatMenuAction(R.string.project_edit, MiuixIcons.Symbol.Edit) {
+                                    openAction(onEditCurrentProject)
+                                }
+                            }
+                            if (speechPlayback != null) {
+                                val autoReadEnabled = speechPlayback.chatAutoSpeak
+                                ChatMenuAction(
+                                    if (autoReadEnabled) R.string.speech_disable_auto_read else R.string.speech_enable_auto_read,
+                                    if (autoReadEnabled) MiuixIcons.Symbol.VolumeUp else MiuixIcons.Symbol.VolumeOff,
+                                ) {
+                                    openAction {
+                                        scope.launch {
+                                            SpeechSettingsRepository.save(
+                                                speechPlayback.copy(chatAutoSpeak = !autoReadEnabled),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            ChatMenuSectionTitle(R.string.settings_home_tasks)
+                            ChatMenuAction(R.string.chat_menu_research, MiuixIcons.Symbol.Search) {
+                                openAction(onOpenDeepResearch)
+                            }
+                            ChatMenuAction(R.string.arena_title, MiuixIcons.Symbol.GridView) {
+                                openAction(onOpenModelArena)
+                            }
+                            ArrowPreference(
+                                title = stringResource(R.string.route_tools),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                startAction = { ChatMenuIcon(MiuixIcons.Symbol.Maintenance) },
+                                insideMargin = ChatMenuRowPadding,
+                                onClick = { page = ChatMenuPage.Tools },
+                            )
+                        }
+
+                        ChatMenuPage.Tools -> {
+                            ChatMenuAction(R.string.action_open_terminal, MiuixIcons.Symbol.Computer) {
+                                openAction(onOpenTerminal)
+                            }
+                            ChatMenuAction(R.string.action_open_browser, MiuixIcons.Symbol.GlobalVpn) {
+                                openAction(onOpenBrowser)
+                            }
+                            ChatMenuAction(R.string.chat_menu_back_to_conversation, MiuixIcons.Symbol.ChevronBackward) {
+                                page = ChatMenuPage.Conversation
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+private enum class ChatMenuPage { Conversation, Tools }
+
+private val ChatMenuRowPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+
+@Composable
+private fun ChatMenuSectionTitle(title: Int) {
+    SmallTitle(
+        stringResource(title),
+        insideMargin = PaddingValues(start = 14.dp, top = 8.dp, end = 14.dp, bottom = 4.dp),
+    )
+}
+
+@Composable
+private fun ChatMenuAction(title: Int, symbol: VariableSymbol, onClick: () -> Unit) {
+    BasicComponent(
+        title = stringResource(title),
+        modifier = Modifier.heightIn(min = 48.dp),
+        startAction = { ChatMenuIcon(symbol) },
+        insideMargin = ChatMenuRowPadding,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun ChatMenuIcon(symbol: VariableSymbol) {
+    Icon(
+        painter = rememberSymbolPainter(symbol),
+        contentDescription = null,
+        modifier = Modifier.size(22.dp),
+        tint = MiuixTheme.colorScheme.onSurface,
+    )
 }
 
 @Composable

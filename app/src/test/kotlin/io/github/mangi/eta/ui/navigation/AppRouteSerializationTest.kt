@@ -77,10 +77,11 @@ class AppRouteSerializationTest {
             AppRoute.ModelArena,
             AppRoute.ScheduledTaskEditor(initialName = "每日巡检", initialPrompt = "workflow:wf-1"),
         )
+        val allRoutes = routes + SettingsCategory.entries.map { AppRoute.SettingsSection(it) }
         val json = Json { ignoreUnknownKeys = true }
 
-        val encoded = json.encodeToString(routes)
+        val encoded = json.encodeToString(allRoutes)
 
-        assertEquals(routes, json.decodeFromString<List<AppRoute>>(encoded))
+        assertEquals(allRoutes, json.decodeFromString<List<AppRoute>>(encoded))
     }
 }

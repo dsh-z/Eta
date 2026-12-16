@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_home_common">Essentials</string>
+    <string name="settings_home_tasks">Tasks &amp; Tools</string>
+    <string name="settings_home_app">App</string>
+    <string name="settings_home_automation_summary">Workflows and scheduled tasks</string>
+    <string name="settings_home_subagent_summary">Dashboard and configuration</string>
+    <string name="settings_home_tools_summary">Linux, Skills, and MCP</string>
+    <string name="settings_section_model">Models</string>
+    <string name="settings_section_conversation">Conversation</string>
+    <string name="settings_section_device">Device &amp; Permissions</string>
+    <string name="settings_section_automation">Automation</string>
+    <string name="settings_section_subagent">Subagents</string>
+    <string name="settings_section_tools">Tools &amp; Extensions</string>
+    <string name="settings_section_appearance">Appearance &amp; Language</string>
+    <string name="settings_section_about">Updates &amp; About</string>
+    <string name="settings_accessibility_on">Accessibility enabled</string>
+    <string name="settings_accessibility_off">Accessibility disabled</string>
+    <string name="settings_subagent_configuration">Subagent configuration</string>
+    <string name="settings_device_permissions_section">Permissions</string>
+    <string name="settings_device_assistant_section">Assistant &amp; Gestures</string>
+    <string name="settings_device_runtime_section">Runtime</string>
+    <string name="settings_about_updates_section">Updates</string>
+    <string name="settings_about_support_section">Support</string>
+    <string name="settings_conversation_inline_title">Buttons and forms in chat</string>
+    <string name="settings_conversation_inline_summary">Let the assistant respond with interactive controls</string>
+    <string name="chat_menu_title">Conversation menu</string>
+    <string name="chat_menu_context">Context insights</string>
+    <string name="chat_menu_share">Share conversation</string>
+    <string name="chat_menu_research">Deep research</string>
+    <string name="chat_menu_back_to_conversation">Back to conversation menu</string>
+</resources>

@@ -81,6 +81,9 @@ sealed interface AppRoute : NavKey {
     data object Settings : AppRoute
 
     @Serializable
+    data class SettingsSection(val category: SettingsCategory) : AppRoute
+
+    @Serializable
     data object AppearanceSettings : AppRoute
 
     @Serializable
@@ -161,3 +164,6 @@ sealed interface AppRoute : NavKey {
 
 @Serializable
 enum class NewProviderType { Custom, OpenAiCompatible, Anthropic, Gemini }
+
+@Serializable
+enum class SettingsCategory { Model, Conversation, Device, Automation, Subagent, Tools, Appearance, About }

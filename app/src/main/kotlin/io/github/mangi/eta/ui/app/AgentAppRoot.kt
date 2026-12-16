@@ -658,6 +658,7 @@ fun AgentAppRoot(
                             AgentHomeAction.OpenPermissions -> pushRoute(AppRoute.Permissions)
                             AgentHomeAction.OpenSystemEnhance -> pushRoute(AppRoute.SystemEnhance)
                             AgentHomeAction.OpenSettings -> pushRoute(AppRoute.Settings)
+                            AgentHomeAction.OpenTerminal -> pushRoute(AppRoute.Terminal)
                             AgentHomeAction.OpenBrowser -> openConversationBrowser()
                             AgentHomeAction.ExpandRunTrace -> Unit
                         }
@@ -971,6 +972,15 @@ fun AgentAppRoot(
                             onNavigate = { route -> pushRoute(route) },
                             onBack = ::popRoute,
                             onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
+                        )
+                    }
+                    entry<AppRoute.SettingsSection>(swipeDismiss = activeSwipeDismiss) { route ->
+                        SettingsScreen(
+                            context = context,
+                            onNavigate = { destination -> pushRoute(destination) },
+                            onBack = ::popRoute,
+                            onOpenWorkflows = { pushRoute(AppRoute.Workflows) },
+                            category = route.category,
                         )
                     }
                     entry<AppRoute.SpeechSettings>(swipeDismiss = activeSwipeDismiss) {

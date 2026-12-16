@@ -80,9 +80,11 @@ import io.github.mangi.eta.ui.components.rememberSymbolVector
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Add
 import top.yukonga.miuix.kmp.icon.symbol.Close1
+import top.yukonga.miuix.kmp.icon.symbol.Computer
 import top.yukonga.miuix.kmp.icon.symbol.Edit
 import top.yukonga.miuix.kmp.icon.symbol.File
 import top.yukonga.miuix.kmp.icon.symbol.Folder
+import top.yukonga.miuix.kmp.icon.symbol.GlobalVpn
 import top.yukonga.miuix.kmp.icon.symbol.Image
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.squircle.squircleBorder
@@ -188,6 +190,8 @@ internal fun AgentAttachmentPickerButton(
     onAttachFiles: (List<String>) -> Unit,
     onAttachFolder: (String) -> Unit,
     onAttachFilePath: (String) -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenBrowser: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -308,6 +312,22 @@ internal fun AgentAttachmentPickerButton(
                         },
                     )
                 }
+                GlassPopupItem(
+                    text = stringResource(R.string.action_open_terminal),
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.Computer),
+                    onClick = {
+                        showPopup = false
+                        onOpenTerminal()
+                    },
+                )
+                GlassPopupItem(
+                    text = stringResource(R.string.action_open_browser),
+                    icon = rememberSymbolVector(MiuixIcons.Symbol.GlobalVpn),
+                    onClick = {
+                        showPopup = false
+                        onOpenBrowser()
+                    },
+                )
             }
         }
     }

@@ -166,6 +166,8 @@ internal fun AgentChatInputBar(
     onAttachFiles: (List<String>) -> Unit,
     onAttachFolder: (String) -> Unit,
     onAttachFilePath: (String) -> Unit,
+    onOpenTerminal: () -> Unit,
+    onOpenComposerBrowser: () -> Unit,
     onRemoveFileReference: (String) -> Unit,
     onCancelMessageEdit: () -> Unit,
     onOpenModelArena: () -> Unit = {},
@@ -527,6 +529,8 @@ internal fun AgentChatInputBar(
                                 onAttachFiles = onAttachFiles,
                                 onAttachFolder = onAttachFolder,
                                 onAttachFilePath = onAttachFilePath,
+                                onOpenTerminal = onOpenTerminal,
+                                onOpenBrowser = onOpenComposerBrowser,
                             )
 
                             Spacer(modifier = Modifier.width(2.dp))

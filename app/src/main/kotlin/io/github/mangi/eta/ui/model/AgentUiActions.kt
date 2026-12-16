@@ -33,6 +33,7 @@ sealed interface AgentHomeAction {
     data object OpenPermissions : AgentHomeAction
     data object OpenSystemEnhance : AgentHomeAction
     data object OpenSettings : AgentHomeAction
+    data object OpenTerminal : AgentHomeAction
     data object OpenBrowser : AgentHomeAction
     data object ExpandRunTrace : AgentHomeAction
 }
