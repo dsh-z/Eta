@@ -445,12 +445,9 @@ internal class RootShellTerminalController(
             val marker = SessionStatusProtocol.newMarker()
             val stdoutStart = session.stdout.text().length
             val stderrStart = session.stderr.text().length
-            val commandBlock = buildString {
-                append(command)
-                append('\n')
-                append(SessionStatusProtocol.statusCommand(marker))
-                append('\n')
-            }
+            // 单逻辑行协议：状态 printf 与用户命令合并在同一逻辑行，由 shell 在命令退出后自己输出。
+            // 独立的 marker 行会留在 stdin 上，被 read/top/vim/less/REPL 等交互式命令当作输入吞掉。
+            val commandBlock = SessionStatusProtocol.commandBlock(marker, command)
             runCatching {
                 session.process.outputStream.write(commandBlock.toByteArray(Charsets.UTF_8))
                 session.process.outputStream.flush()
@@ -477,17 +474,22 @@ internal class RootShellTerminalController(
                         timedOut = false
                     )
                 }
-                val status = stdoutDelta.lineSequence()
-                    .firstOrNull { SessionStatusProtocol.isStatusLine(it, marker) }
-                    ?.let { SessionStatusProtocol.parseStatusLine(it, marker) }
-                if (status != null) {
-                    val exitCode = status.exitCode
-                    val cwd = status.cwd ?: session.cwd
-                    val cleanedStdout = stdoutDelta
-                        .lineSequence()
-                        .filterNot { SessionStatusProtocol.isStatusLine(it, marker) }
-                        .joinToString("\n")
-                        .trimEnd()
+                // 尾部半行扣留：末尾未以换行结束的残片可能是被 50ms 轮询窗口拆开的 marker 行，
+                // 先扣住等完整，只对已完整的行做匹配，避免把截断的 marker 当成完整状态行。
+                val committed = stdoutDelta.substring(
+                    0,
+                    SessionStatusProtocol.committedLineEnd(stdoutDelta),
+                )
+                val located = SessionStatusProtocol.findCompletedStatus(committed, marker)
+                if (located != null) {
+                    val exitCode = located.status.exitCode
+                    val cwd = located.status.cwd ?: session.cwd
+                    // 清洗时连同 marker 行前的回车覆盖/控制符残片一起剔除，只保留其后的完整行。
+                    val trailing = stdoutDelta.substring(located.lineEndExclusive)
+                    val cleanedStdout = buildString {
+                        append(committed, 0, located.lineStart)
+                        append(trailing, 0, SessionStatusProtocol.committedLineEnd(trailing))
+                    }.trimEnd()
                     val stderrDelta = session.stderr.text().drop(stderrStart).trimEnd()
                     session.stdout.clear()
                     session.stderr.clear()
@@ -536,6 +538,8 @@ internal class RootShellTerminalController(
             command = fullCommand,
             timeoutSeconds = timeout.toLong(),
             environment = environment,
+            // 读取上限在正文预算之外另加探针元数据预留，避免正文打满预算时把 begin/end marker 截断。
+            maxOutputBytes = TerminalExecutionProbe.readLimit(MAX_COMMAND_OUTPUT_BYTES),
         )
         val outcome = when (result.exitCode) {
             0 -> "succeeded"
@@ -552,10 +556,14 @@ internal class RootShellTerminalController(
             logger.warn(logMessage)
         }
         val observation = TerminalExecutionProbe.extract(result.output, probeMarker, normalizedIdentity, environment)
+        // 元数据剥离后再按正文预算截断：marker 不会被切断，未解析的元数据也不会混进 stdout。
+        val bodyTruncated = result.outputTruncated || observation.truncated ||
+            observation.text.toByteArray(Charsets.UTF_8).size > MAX_COMMAND_OUTPUT_BYTES
+        val body = observation.text.takeUtf8Bytes(MAX_COMMAND_OUTPUT_BYTES)
         val rawStdout = if (mergeStderr && result.stderr.isNotBlank()) {
-            observation.text + "\n[stderr]\n" + result.stderr
+            body + "\n[stderr]\n" + result.stderr
         } else {
-            observation.text
+            body
         }
         val stdout = rawStdout.truncateForJson()
         val stderr = if (mergeStderr) "" else result.stderr.truncateForJson()
@@ -572,9 +580,9 @@ internal class RootShellTerminalController(
             .put("timed_out", result.exitCode == -2)
             .put("stdout", stdout)
             .put("stderr", stderr)
-            .put("stdout_truncated", result.outputTruncated || rawStdout.length > MAX_OUTPUT_CHARS || (mergeStderr && result.stderrTruncated))
+            .put("stdout_truncated", bodyTruncated || rawStdout.length > MAX_OUTPUT_CHARS || (mergeStderr && result.stderrTruncated))
             .put("stderr_truncated", !mergeStderr && (result.stderrTruncated || result.stderr.length > MAX_OUTPUT_CHARS))
-            .put("output_truncated", result.outputTruncated || result.stderrTruncated || rawStdout.length > MAX_OUTPUT_CHARS || result.stderr.length > MAX_OUTPUT_CHARS)
+            .put("output_truncated", bodyTruncated || result.stderrTruncated || rawStdout.length > MAX_OUTPUT_CHARS || result.stderr.length > MAX_OUTPUT_CHARS)
             .toString()
     }
 
@@ -752,6 +760,7 @@ internal class RootShellTerminalController(
         command: String,
         timeoutSeconds: Long,
         environment: TerminalEnvironment,
+        maxOutputBytes: Int = MAX_COMMAND_OUTPUT_BYTES,
     ): ShellTextResult {
         val result = runProcess(
             identity = identity,
@@ -759,7 +768,7 @@ internal class RootShellTerminalController(
             timeoutSeconds = timeoutSeconds,
             stdin = null,
             environment = environment,
-            maxOutputBytes = MAX_COMMAND_OUTPUT_BYTES,
+            maxOutputBytes = maxOutputBytes,
         )
         return ShellTextResult(
             exitCode = result.exitCode,
@@ -792,6 +801,17 @@ internal class RootShellTerminalController(
 
     private fun String.truncateForJson(): String =
         if (length <= MAX_OUTPUT_CHARS) this else take(MAX_OUTPUT_CHARS) + "\n...[truncated]"
+
+    /** 按 UTF-8 字节预算截断文本，并在多字节字符边界回退，不产生半个字符。 */
+    private fun String.takeUtf8Bytes(maxBytes: Int): String {
+        val bytes = toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return this
+        var cut = maxBytes
+        while (cut > 0 && (bytes[cut].toInt() and 0xC0) == 0x80) {
+            cut--
+        }
+        return String(bytes, 0, cut, Charsets.UTF_8)
+    }
 
     private fun errorJson(code: String, message: String): String =
         JSONObject()

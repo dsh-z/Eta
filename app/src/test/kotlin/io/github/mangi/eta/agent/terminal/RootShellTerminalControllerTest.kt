@@ -2,9 +2,12 @@ package io.github.mangi.eta.agent.terminal
 
 import io.github.mangi.eta.core.AgentLogger
 import java.io.File
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -326,6 +329,143 @@ class RootShellTerminalControllerTest {
         } finally {
             debianController.closeAll()
         }
+    }
+
+    @Test
+    fun interactiveStdinReaderDoesNotConsumeStatusMarker() {
+        val marker = SessionStatusProtocol.newMarker()
+        val block = SessionStatusProtocol.commandBlock(
+            marker,
+            "read -r eta_answer; printf 'answer=%s' \"\${eta_answer:-eof}\"",
+        )
+        // 单逻辑行协议：stdin 上不存在可被 read 吞掉的独立 marker 行，状态 printf 在命令之后同处一行。
+        assertEquals(1, block.count { it == '\n' })
+        assertEquals(block.length - 1, block.indexOf('\n'))
+        assertTrue(block, block.indexOf(marker) > block.indexOf("read -r eta_answer"))
+
+        val process = ProcessBuilder("sh").redirectErrorStream(true).start()
+        try {
+            process.outputStream.use { it.write(block.toByteArray(Charsets.UTF_8)) }
+            assertTrue("sh 未在超时内退出", process.waitFor(10, TimeUnit.SECONDS))
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            assertTrue(output, output.contains("answer=eof"))
+            val located = SessionStatusProtocol.findCompletedStatus(output, marker)
+            assertNotNull(output, located)
+            assertEquals(0, located!!.status.exitCode)
+            assertFalse(output, output.contains("answer=printf"))
+        } finally {
+            process.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun statusMarkerSplitAcrossPollWindowsIsHeldUntilComplete() {
+        val marker = SessionStatusProtocol.newMarker()
+        val output = "visible\n$marker:0:/data/work\n"
+        val split = output.indexOf(":/data/work")
+        val firstWindow = output.substring(0, split)
+        // 尾部半行被扣留：未以换行结束的 marker 残片不算完整状态行，cwd 不会被截断。
+        assertEquals("visible\n".length, SessionStatusProtocol.committedLineEnd(firstWindow))
+        assertNull(SessionStatusProtocol.findCompletedStatus(firstWindow, marker))
+        // 下一窗口补齐整行后正确识别。
+        val completedWindow = output.substring(0, output.indexOf('\n', split + 1) + 1)
+        val located = SessionStatusProtocol.findCompletedStatus(completedWindow, marker)
+        assertNotNull(located)
+        assertEquals(0, located!!.status.exitCode)
+        assertEquals("/data/work", located.status.cwd)
+        assertEquals(completedWindow.length, located.lineEndExclusive)
+    }
+
+    @Test
+    fun statusMarkerToleratesControlSequencesAndCarriageReturnWrapping() {
+        val marker = SessionStatusProtocol.newMarker()
+        val cases = listOf(
+            "\u001B[?2004l\u001B[0m$marker:0:/data/work\n" to 0,
+            "\u001B]0;window title\u0007$marker:7:/data/space\n" to 7,
+            "progress 10%\r$marker:0:/data/work\n" to 0,
+            "$marker:0:/data/work\r\n" to 0,
+        )
+        for ((line, expectedExit) in cases) {
+            val located = SessionStatusProtocol.findCompletedStatus("body\n$line", marker)
+            assertNotNull(line, located)
+            assertEquals(line, expectedExit, located!!.status.exitCode)
+            assertTrue(line, located.status.cwd?.startsWith("/data/") == true)
+        }
+        // 回显的命令行里出现 marker 字面量不算状态行；只有清洗后位于行首的 marker 才算。
+        val echoed = "eval 'printf x'; eta_ec=\$?; printf '\\n$marker:%s:%s\\n' \"\$eta_ec\" \"\$PWD\"\n"
+        assertNull(echoed, SessionStatusProtocol.findCompletedStatus(echoed, marker))
+        assertTrue(SessionStatusProtocol.isStatusLine("$marker:1:/x", marker))
+        assertFalse(SessionStatusProtocol.isStatusLine("\u001B[31mnot-status", marker))
+    }
+
+    @Test
+    fun sessionExecDetectsMarkerAfterAnsiStyledOutput() {
+        val controller = RootShellTerminalController(NoopLogger, rootAvailable = { false })
+        try {
+            val open = JSONObject(controller.executeTool("terminal", JSONObject()
+                .put("action", "open").put("identity", "user").put("cwd", temporaryFolder.root.path)))
+            assertTrue(open.toString(), open.getBoolean("ok"))
+            val result = JSONObject(controller.executeTool("terminal", JSONObject()
+                .put("action", "exec")
+                .put("command", "printf '\\033[31mred\\033[0m'")
+                .put("session_id", open.getString("session_id"))
+                .put("timeout_ms", 10_000)))
+            assertTrue(result.toString(), result.getBoolean("ok"))
+            assertEquals(0, result.getInt("exit_code"))
+            assertFalse(result.toString(), result.getBoolean("timed_out"))
+            assertTrue(result.toString(), result.getString("stdout").contains("red"))
+            assertFalse(result.toString(), result.getString("stdout").contains("__ETA_STATUS_"))
+        } finally {
+            controller.closeAll()
+        }
+    }
+
+    @Test
+    fun largeOutputKeepsProbeMetadataIntactAndOutOfStdout() {
+        val controller = RootShellTerminalController(NoopLogger, rootAvailable = { false })
+        try {
+            val result = JSONObject(controller.executeTool("terminal", JSONObject()
+                .put("action", "exec")
+                .put("command", "awk 'BEGIN { for (i=0;i<300001;i++) printf \"x\" }'")
+                .put("identity", "user")
+                .put("cwd", temporaryFolder.root.absolutePath)
+                .put("timeout_ms", 20_000)))
+            assertTrue(result.toString(), result.getBoolean("ok"))
+            assertTrue(result.toString(), result.getBoolean("stdout_truncated"))
+            assertFalse(result.getString("stdout").contains("__ETA_RUNTIME_"))
+            val runtime = result.getJSONObject("runtime")
+            assertEquals("user", runtime.getString("host_identity"))
+            assertTrue(runtime.toString(), runtime.getInt("uid") >= 0)
+            assertFalse(runtime.getString("shell_provider").isBlank())
+        } finally {
+            controller.closeAll()
+        }
+    }
+
+    @Test
+    fun probeExtractionSurvivesTruncatedMetadataWithoutLeaking() {
+        val marker = TerminalExecutionProbe.marker()
+        val metadata = "$marker:begin\nuid=0\nexecutable=/bin/busybox\nprovider=busybox_ash\ncommand=sh\n$marker:end\n"
+        val full = TerminalExecutionProbe.extract(metadata + "x".repeat(300_000), marker, "user", TerminalEnvironment.ANDROID)
+        assertNotNull(full.runtime)
+        assertEquals("busybox_ash", full.runtime!!.getString("shell_provider"))
+        assertEquals(300_000, full.text.length)
+        assertFalse(full.text.contains("__ETA_RUNTIME_"))
+        assertFalse(full.truncated)
+
+        // 元数据在 end marker 前被截断：正文丢失可以接受，但未解析的元数据不能泄漏进 stdout。
+        val cutBeforeEnd = metadata.substring(0, metadata.indexOf("$marker:end")) + "body"
+        val truncated = TerminalExecutionProbe.extract(cutBeforeEnd, marker, "user", TerminalEnvironment.ANDROID)
+        assertTrue(truncated.truncated)
+        assertNull(truncated.runtime)
+        assertFalse(truncated.text.contains("__ETA_RUNTIME_"))
+        assertFalse(truncated.text.contains("uid=0"))
+
+        // begin marker 本身被截断成前缀：残片也要剥离。
+        val partial = TerminalExecutionProbe.extract("prefix $marker:beg", marker, "user", TerminalEnvironment.ANDROID)
+        assertTrue(partial.truncated)
+        assertNull(partial.runtime)
+        assertEquals("prefix ", partial.text)
     }
 
     private object NoopLogger : AgentLogger {

@@ -12,6 +12,11 @@ import io.github.mangi.eta.agent.terminal.linux.ProotCommandBuilder
 import io.github.mangi.eta.agent.terminal.linux.SharedFolderMount
 import io.github.mangi.eta.agent.terminal.linux.SharedFolderMounts
 
+internal const val PROCESS_SIGNAL_TIMEOUT_MS = 1_000L
+internal const val PROCESS_REAP_TIMEOUT_MS = 1_000L
+private const val PROCESS_OWNERSHIP_WAIT_MS = 500L
+private const val PROCESS_TERM_GRACE_MS = 250L
+
 /** 负责 Shell 进程的启动接纳、所有权识别、进程树终止与回收。 */
 internal class ShellProcessSupervisor(
     private val allowTreeFallback: Boolean = !isAndroidRuntime(),
@@ -20,9 +25,6 @@ internal class ShellProcessSupervisor(
     private val ptyExecutable: () -> File? = { TerminalRuntime.nativeExecutable(PTY_EXECUTABLE) },
 ) {
     private companion object {
-        const val PROCESS_REAP_TIMEOUT_MS = 1_000L
-        const val PROCESS_OWNERSHIP_WAIT_MS = 500L
-        const val PROCESS_SIGNAL_TIMEOUT_MS = 1_000L
         const val DEFAULT_PTY_COLS = 120
         const val DEFAULT_PTY_ROWS = 40
         const val PTY_TERM_TYPE = "xterm-256color"
@@ -160,9 +162,9 @@ internal class ShellProcessSupervisor(
     }
 
     fun reapProcess(process: Process) {
-        runCatching { process.outputStream.close() }
-        runCatching { process.inputStream.close() }
-        runCatching { process.errorStream.close() }
+        closeProcessStreams(process)
+        if (runCatching { process.waitFor(PROCESS_REAP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)) return
+        runCatching { if (process.isAlive) process.destroyForcibly() }
         runCatching { process.waitFor(PROCESS_REAP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
     }
 
@@ -240,7 +242,7 @@ internal class ShellProcessSupervisor(
         val treeScript =
             "printf '%s tree\\n' \"${'$'}${'$'}\" > $path; $payload"
         val fallback = if (allowTreeFallback) {
-            treeScript
+            "exec sh -c ${shellQuote(treeScript)}"
         } else {
             "printf '%s unavailable\\n' \"${'$'}${'$'}\" > $path; exit 126"
         }
@@ -422,6 +424,8 @@ internal class ShellProcessSupervisor(
         }
         runCatching { if (process.isAlive) process.destroy() }
         runCatching { if (process.isAlive) process.destroyForcibly() }
+        // 强杀后回收直接子进程句柄：调用方即使只终止不单独 reap，也不会留下僵尸进程。
+        runCatching { process.waitFor(PROCESS_REAP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
     }
 
     private fun terminateAndReap(
@@ -464,24 +468,15 @@ internal class ShellProcessSupervisor(
         runSignalCommand(
             metadata = metadata,
             ownership = ownership,
-            command = "kill -9 -${ownership.pid} 2>/dev/null || true",
-            requireOwnershipProof = true,
+            command = buildProcessGroupKillCommand(ownership.pid),
         )
     }
 
     private fun signalProcessTree(metadata: ProcessMetadata, ownership: ProcessOwnership) {
-        val script =
-            "kill_tree() { " +
-                "children=${'$'}(ps -axo pid=,ppid= | " +
-                "awk -v parent=\"${'$'}1\" '${'$'}2 == parent { print ${'$'}1 }'); " +
-                "for child in ${'$'}children; do kill_tree \"${'$'}child\"; done; " +
-                "kill -9 \"${'$'}1\" 2>/dev/null || true; " +
-                "}; kill_tree ${ownership.pid}"
         runSignalCommand(
             metadata = metadata,
             ownership = ownership,
-            command = script,
-            requireOwnershipProof = false,
+            command = buildProcessTreeKillCommand(ownership.pid),
         )
     }
 
@@ -489,34 +484,9 @@ internal class ShellProcessSupervisor(
         metadata: ProcessMetadata,
         ownership: ProcessOwnership,
         command: String,
-        requireOwnershipProof: Boolean,
     ) {
-        val procPath = "/proc/${ownership.pid}"
-        val expectedOwner = shellQuote("$ETA_PROCESS_OWNER_ENV=${metadata.ownershipToken}")
-        val guardedCommand = if (requireOwnershipProof) {
-            "[ -e $procPath ] || exit 0; " +
-                "[ -r $procPath/environ ] || exit 0; " +
-                "tr '\\000' '\\n' < $procPath/environ | grep -Fqx $expectedOwner || exit 0; " +
-                command
-        } else {
-            command
-        }
-        val process = runCatching {
-            val builder = if (metadata.identity == "root") {
-                ProcessBuilder("su", "-c", guardedCommand)
-            } else {
-                ProcessBuilder("sh", "-c", guardedCommand)
-            }
-            builder
-                .redirectOutput(File("/dev/null"))
-                .redirectError(File("/dev/null"))
-                .start()
-        }.getOrNull() ?: return
-        runCatching { process.outputStream.close() }
-        val finished = runCatching {
-            process.waitFor(PROCESS_SIGNAL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-        }.getOrDefault(false)
-        if (!finished) runCatching { process.destroyForcibly() }
+        val guardedCommand = guardProcessOwnershipCommand(ownership.pid, metadata.ownershipToken, command)
+        runProcessSignalCommand(metadata.identity, guardedCommand, PROCESS_SIGNAL_TIMEOUT_MS)
     }
 
     private class ProcessMetadata(
@@ -532,6 +502,139 @@ internal class ShellProcessSupervisor(
         val pid: Long,
         val isolatedGroup: Boolean,
     )
+}
+
+private const val KILL_TREE_FUNCTION =
+    "eta_kill_tree() { " +
+        "eta_children=\$(ps -axo pid=,ppid= | " +
+        "awk -v parent=\"\$1\" '\$2 == parent { print \$1 }'); " +
+        "for eta_child in \$eta_children; do eta_kill_tree \"\$eta_child\"; done; " +
+        "kill -9 \"\$1\" 2>/dev/null || true; " +
+        "}; "
+
+/** 递归强杀整棵进程树：先杀子孙再杀根，避免杀根后子孙被 init 收养而漏杀。 */
+internal fun buildProcessTreeKillCommand(rootPid: Long): String =
+    "$KILL_TREE_FUNCTION eta_kill_tree $rootPid"
+
+/** 独立 PGID 优先整组 SIGKILL；整组信号失败时回退递归杀子孙。 */
+internal fun buildProcessGroupKillCommand(pgid: Long): String =
+    "$KILL_TREE_FUNCTION" +
+        "kill -9 -$pgid 2>/dev/null || eta_kill_tree $pgid"
+
+/**
+ * 自动判别目标 PID 是否自任独立进程组组长：是则 `kill -9 -<pgid>` 整组强杀，
+ * 否则递归杀子孙进程。目标不存在时安全退出，不误伤复用 PID。
+ */
+internal fun buildProcessTreeKillCommandByPgid(pid: Long): String =
+    "$KILL_TREE_FUNCTION" +
+        "if [ -d /proc/$pid ]; then " +
+        "eta_pgid=; " +
+        "if [ -r /proc/$pid/stat ]; then " +
+        "IFS= read -r eta_stat < /proc/$pid/stat || eta_stat=; " +
+        "eta_rest=\${eta_stat##*) }; set -- \$eta_rest; eta_pgid=\$3; " +
+        "fi; " +
+        "if [ -n \"\$eta_pgid\" ] && [ \"\$eta_pgid\" = \"$pid\" ]; then " +
+        "kill -9 -$pid 2>/dev/null || eta_kill_tree $pid; " +
+        "else eta_kill_tree $pid; fi; " +
+        "fi"
+
+/** 终止前校验目标进程 environ 内的随机 ownership token，避免陈旧 PID/PGID 复用后误杀无关进程。 */
+internal fun guardProcessOwnershipCommand(pid: Long, ownershipToken: String, command: String): String {
+    val procPath = "/proc/$pid"
+    val expectedOwner = shellQuote("$ETA_PROCESS_OWNER_ENV=$ownershipToken")
+    return "[ -e $procPath ] || exit 0; " +
+        "[ -r $procPath/environ ] || exit 0; " +
+        "tr '\\000' '\\n' < $procPath/environ | grep -Fqx $expectedOwner || exit 0; " +
+        command
+}
+
+internal fun closeProcessStreams(process: Process) {
+    runCatching { process.outputStream.close() }
+    runCatching { process.inputStream.close() }
+    runCatching { process.errorStream.close() }
+}
+
+/**
+ * 以目标身份执行强杀脚本，并在 finally 阶段等待信号助手退出并回收句柄，
+ * 避免助手进程在 destroyForcibly 之后成为未回收的僵尸。
+ */
+internal fun runProcessSignalCommand(
+    identity: String,
+    command: String,
+    timeoutMillis: Long = PROCESS_SIGNAL_TIMEOUT_MS,
+) {
+    val process = runCatching {
+        val builder = if (identity == "root") {
+            ProcessBuilder("su", "-c", command)
+        } else {
+            ProcessBuilder("sh", "-c", command)
+        }
+        builder
+            .redirectOutput(File("/dev/null"))
+            .redirectError(File("/dev/null"))
+            .start()
+    }.getOrNull() ?: return
+    try {
+        runCatching { process.outputStream.close() }
+        val finished = runCatching {
+            process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        if (!finished && process.isAlive) runCatching { process.destroyForcibly() }
+    } finally {
+        runCatching { process.waitFor(PROCESS_REAP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+        closeProcessStreams(process)
+    }
+}
+
+/**
+ * 销毁一次性 Root 命令进程树并完整回收：优先按独立 PGID 整组强杀，
+ * 非独立 PGID 时递归杀子孙，最后 destroyForcibly + waitFor 防止孤儿与僵尸。
+ */
+internal fun terminateOneShotRootProcess(
+    process: Process,
+    pid: Long?,
+    ownershipToken: String? = null,
+    identity: String = "root",
+) {
+    if (process.isAlive && pid != null && pid > 1) {
+        val command = buildProcessTreeKillCommandByPgid(pid)
+        val guarded = if (ownershipToken != null) {
+            guardProcessOwnershipCommand(pid, ownershipToken, command)
+        } else {
+            command
+        }
+        runProcessSignalCommand(identity, guarded, PROCESS_SIGNAL_TIMEOUT_MS)
+    }
+    if (process.isAlive) {
+        runCatching { process.destroy() }
+        runCatching { process.waitFor(PROCESS_TERM_GRACE_MS, TimeUnit.MILLISECONDS) }
+    }
+    runCatching { if (process.isAlive) process.destroyForcibly() }
+    runCatching { process.waitFor(PROCESS_REAP_TIMEOUT_MS, TimeUnit.MILLISECONDS) }
+    closeProcessStreams(process)
+}
+
+/**
+ * 为一次性 Root 命令附加 PID 归属记录：优先 setsid 建立独立进程组（PGID == PID），
+ * 并把真实 Shell PID 写入临时文件；无法建立独立进程组时由终止逻辑递归杀子孙。
+ */
+internal fun buildTrackedRootCommandScript(
+    script: String,
+    pidFile: File?,
+    ownershipToken: String? = null,
+): String {
+    if (pidFile == null) return script
+    val path = shellQuote(pidFile.absolutePath)
+    val exportOwner = ownershipToken?.let {
+        "export $ETA_PROCESS_OWNER_ENV=${shellQuote(it)}; "
+    }.orEmpty()
+    val tracked = shellQuote("printf '%s\\n' \"${'$'}${'$'}\" > $path 2>/dev/null; $script")
+    // export 必须发生在外层 Shell：/proc/<pid>/environ 只反映 exec 时的初始环境，
+    // 在目标 Shell 内部 export 无法被归属校验读取。
+    return "$exportOwner" +
+        "if command -v setsid >/dev/null 2>&1; then " +
+        "exec setsid -w sh -c $tracked; " +
+        "else exec sh -c $tracked; fi"
 }
 
 internal data class ShellProcessOwnership(val pid: Long, val token: String, val isolatedGroup: Boolean)
