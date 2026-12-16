@@ -8,4 +8,20 @@
     <string name="linux_debian_repair_failed">Debian 套件檢查或修復未完成。請確認沒有其他套件管理工作後重試；若仍失敗，可在 Debian 終端機執行 dpkg --configure -a 和 apt-get --fix-broken install 查看錯誤。</string>
     <string name="linux_debian_install_timeout">Debian 基礎工具安裝逾時，請重試；重試時會檢查並恢復未完成的套件操作。</string>
     <string name="linux_debian_install_failed">Debian 基礎工具安裝失敗，請在 Debian 終端機檢查軟體來源、套件管理員占用和儲存空間。</string>
+    <string name="linux_custom_dns">自訂 DNS</string>
+    <string name="linux_custom_dns_hint">以空格或逗號分隔 IPv4 或 IPv6 位址。</string>
+    <string name="linux_custom_dns_invalid">請輸入至少一個有效的 IP 位址。</string>
+    <string name="linux_custom_mirror">自訂鏡像來源</string>
+    <string name="linux_custom_mirror_hint">%1$s 鏡像來源前綴：%2$s</string>
+    <string name="linux_custom_mirror_invalid">請輸入有效的 HTTP 或 HTTPS 鏡像來源網址。</string>
+    <string name="linux_network_default">預設</string>
+    <string name="linux_network_restore_default">還原預設值</string>
+    <string name="linux_network_update_failed">網路設定更新未完成，請重試。</string>
+    <string name="linux_snapshot_export">匯出快照</string>
+    <string name="linux_snapshot_restore">還原快照</string>
+    <string name="linux_snapshot_export_success">快照已匯出</string>
+    <string name="linux_snapshot_restore_success">快照已還原</string>
+    <string name="linux_snapshot_export_failure">匯出失敗，請檢查環境是否就緒及目標檔案是否可寫。</string>
+    <string name="linux_snapshot_restore_terminal_active">請關閉執行中的終端工作階段並停止終端程序，再還原快照。</string>
+    <string name="linux_snapshot_restore_failure">還原失敗，請檢查快照是否可讀且格式有效。</string>
 </resources>

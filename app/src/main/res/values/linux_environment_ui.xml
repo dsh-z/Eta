@@ -8,4 +8,20 @@
     <string name="linux_debian_repair_failed">Debian package checks or recovery did not complete. Ensure no other package manager task is running, then retry. If it still fails, run dpkg --configure -a and apt-get --fix-broken install in the Debian terminal to inspect the error.</string>
     <string name="linux_debian_install_timeout">Debian base tool installation timed out. Retry to check and recover unfinished package operations.</string>
     <string name="linux_debian_install_failed">Debian base tool installation failed. Check repositories, other package manager tasks, and available storage in the Debian terminal.</string>
+    <string name="linux_custom_dns">Custom DNS</string>
+    <string name="linux_custom_dns_hint">Separate IPv4 or IPv6 addresses with spaces or commas.</string>
+    <string name="linux_custom_dns_invalid">Enter at least one valid IP address.</string>
+    <string name="linux_custom_mirror">Custom package mirror</string>
+    <string name="linux_custom_mirror_hint">%1$s mirror URL prefix: %2$s</string>
+    <string name="linux_custom_mirror_invalid">Enter a valid HTTP or HTTPS mirror URL.</string>
+    <string name="linux_network_default">Default</string>
+    <string name="linux_network_restore_default">Restore default</string>
+    <string name="linux_network_update_failed">Could not finish updating network settings. Please try again.</string>
+    <string name="linux_snapshot_export">Export snapshot</string>
+    <string name="linux_snapshot_restore">Restore snapshot</string>
+    <string name="linux_snapshot_export_success">Snapshot exported</string>
+    <string name="linux_snapshot_restore_success">Snapshot restored</string>
+    <string name="linux_snapshot_export_failure">Export failed. Check that the environment is ready and the destination is writable.</string>
+    <string name="linux_snapshot_restore_terminal_active">Close running terminal sessions and stop terminal processes before restoring a snapshot.</string>
+    <string name="linux_snapshot_restore_failure">Restore failed. Check that the snapshot is readable and valid.</string>
 </resources>

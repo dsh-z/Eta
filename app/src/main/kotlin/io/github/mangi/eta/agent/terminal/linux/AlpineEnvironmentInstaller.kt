@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import kotlin.coroutines.coroutineContext
+import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.LinuxExecutionBackend
 import io.github.mangi.eta.agent.terminal.ShellProcessSupervisor
@@ -252,14 +253,8 @@ internal class AlpineEnvironmentInstaller(
             "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp" || exit 66
             "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard" || exit 66
             "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard" || exit 66
-            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF' || exit 66
-            nameserver 223.5.5.5
-            nameserver 119.29.29.29
-            nameserver 1.1.1.1
-            ETA_RESOLV_EOF
-            printf '%s\n' \
-              ${shellQuote("${APK_MIRROR_BASE_URLS.first()}/v3.24/main")} \
-              ${shellQuote("${APK_MIRROR_BASE_URLS.first()}/v3.24/community")} > "${'$'}eta_temporary/etc/apk/repositories" || exit 66
+            printf '%s\n' ${RootlessLinuxInstaller.buildResolvConfContent(LinuxEnvironmentSettingsRepository.customDns()).trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)} > "${'$'}eta_temporary/etc/resolv.conf" || exit 66
+            printf '%s\n' ${RootlessLinuxInstaller.buildApkRepositoriesContent(LinuxEnvironmentSettingsRepository.customMirror(LinuxDistribution.ALPINE)).trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)} > "${'$'}eta_temporary/etc/apk/repositories" || exit 66
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/usr/local/bin" || exit 66
             printf '%s\n' '#!/bin/sh' > "${'$'}eta_temporary/usr/local/bin/eta-apk" || exit 66
             printf %s ${shellQuote(apkMirrorScriptBody())} >> "${'$'}eta_temporary/usr/local/bin/eta-apk" || exit 66
@@ -400,14 +395,17 @@ internal class AlpineEnvironmentInstaller(
         }
 
         private fun apkMirrorScriptBody(): String = buildString {
+            val mirrors = RootlessLinuxInstaller.effectiveApkMirrorUrls(
+                LinuxEnvironmentSettingsRepository.customMirror(LinuxDistribution.ALPINE),
+            ).joinToString(" ", transform = ::shellQuote)
             append("set -u; ")
             append("case \"${'$'}{1:-}\" in ")
             append("install) shift; [ \"${'$'}#\" -gt 0 ] || exit 64; ")
-            append("for eta_apk_mirror in ${APK_MIRROR_BASE_URLS.joinToString(" ")}; do ")
+            append("for eta_apk_mirror in $mirrors; do ")
             append("printf '%s\\n' \"${'$'}eta_apk_mirror/v3.24/main\" \"${'$'}eta_apk_mirror/v3.24/community\" > /etc/apk/repositories || exit 65; ")
             append("if apk update && apk add --no-cache \"${'$'}@\"; then exit 0; fi; ")
             append("done; exit 1;; ")
-            append("update) for eta_apk_mirror in ${APK_MIRROR_BASE_URLS.joinToString(" ")}; do ")
+            append("update) for eta_apk_mirror in $mirrors; do ")
             append("printf '%s\\n' \"${'$'}eta_apk_mirror/v3.24/main\" \"${'$'}eta_apk_mirror/v3.24/community\" > /etc/apk/repositories || exit 65; ")
             append("apk update && exit 0; done; exit 1;; ")
             append("*) echo \"usage: eta-apk install PACKAGE... | update\" >&2; exit 64;; esac")

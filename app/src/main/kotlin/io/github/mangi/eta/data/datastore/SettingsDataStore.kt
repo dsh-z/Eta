@@ -166,6 +166,7 @@ internal object SettingsDataStore {
     private val OFFICIAL_MODEL_CATALOG_REVISION = intPreferencesKey("official_model_catalog_revision")
     private val MEMORY_ENABLED = booleanPreferencesKey("memory_enabled")
     private val LINUX_DISTRIBUTION = stringPreferencesKey("linux_distribution")
+    private val LINUX_CUSTOM_DNS = stringPreferencesKey("linux_custom_dns")
     private val APPEARANCE_UI_STYLE = stringPreferencesKey("appearance_ui_style")
     private val APPEARANCE_BACKDROP_PRESET = stringPreferencesKey("appearance_backdrop_preset")
     private val APPEARANCE_GLASS_STRENGTH = stringPreferencesKey("appearance_glass_strength")
@@ -288,6 +289,28 @@ internal object SettingsDataStore {
             val key = stringPreferencesKey("linux_backend.$distribution")
             if (backend == null) preferences.remove(key) else preferences[key] = backend
         }
+    }
+
+    fun linuxCustomDnsFlow(): Flow<String> = linuxCustomValueFlow(LINUX_CUSTOM_DNS)
+
+    suspend fun setLinuxCustomDns(value: String) = setLinuxCustomValue(LINUX_CUSTOM_DNS, value)
+
+    fun linuxCustomMirrorFlow(distribution: String): Flow<String> =
+        linuxCustomValueFlow(stringPreferencesKey("linux_custom_mirror.$distribution"))
+
+    suspend fun setLinuxCustomMirror(distribution: String, value: String) =
+        setLinuxCustomValue(stringPreferencesKey("linux_custom_mirror.$distribution"), value)
+
+    private fun linuxCustomValueFlow(key: Preferences.Key<String>): Flow<String> {
+        ensureInitialized()
+        return dataStore.data.catch { cause ->
+            if (cause is IOException) emit(emptyPreferences()) else throw cause
+        }.map { it[key].orEmpty() }
+    }
+
+    private suspend fun setLinuxCustomValue(key: Preferences.Key<String>, value: String) {
+        ensureInitialized()
+        dataStore.edit { preferences -> preferences.putOrRemove(key, value.ifEmpty { null }) }
     }
 
     fun appearanceSettingsFlow(): Flow<AppearanceSettings> =

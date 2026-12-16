@@ -8,4 +8,20 @@
     <string name="linux_debian_repair_failed">Debian 软件包检查或修复未完成。请确认没有其他包管理任务后重试；若仍失败，可在 Debian 终端执行 dpkg --configure -a 和 apt-get --fix-broken install 查看错误。</string>
     <string name="linux_debian_install_timeout">Debian 基础工具安装超时，请重试；重试时会检查并恢复未完成的包操作。</string>
     <string name="linux_debian_install_failed">Debian 基础工具安装失败，请在 Debian 终端检查软件源、包管理器占用和存储空间。</string>
+    <string name="linux_custom_dns">自定义 DNS</string>
+    <string name="linux_custom_dns_hint">用空格或逗号分隔 IPv4 或 IPv6 地址。</string>
+    <string name="linux_custom_dns_invalid">请输入至少一个有效的 IP 地址。</string>
+    <string name="linux_custom_mirror">自定义镜像源</string>
+    <string name="linux_custom_mirror_hint">%1$s 镜像源前缀：%2$s</string>
+    <string name="linux_custom_mirror_invalid">请输入有效的 HTTP 或 HTTPS 镜像源网址。</string>
+    <string name="linux_network_default">默认</string>
+    <string name="linux_network_restore_default">恢复默认</string>
+    <string name="linux_network_update_failed">网络设置更新未完成，请重试。</string>
+    <string name="linux_snapshot_export">导出快照</string>
+    <string name="linux_snapshot_restore">恢复快照</string>
+    <string name="linux_snapshot_export_success">快照已导出</string>
+    <string name="linux_snapshot_restore_success">快照已恢复</string>
+    <string name="linux_snapshot_export_failure">导出失败，请检查环境是否就绪及目标文件是否可写。</string>
+    <string name="linux_snapshot_restore_terminal_active">请关闭正在运行的终端会话并停止终端进程，再恢复快照。</string>
+    <string name="linux_snapshot_restore_failure">恢复失败，请检查快照是否可读且格式有效。</string>
 </resources>

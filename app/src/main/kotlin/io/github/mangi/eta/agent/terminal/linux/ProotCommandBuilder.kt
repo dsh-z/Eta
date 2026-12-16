@@ -1,6 +1,7 @@
 package io.github.mangi.eta.agent.terminal.linux
 
 import java.io.File
+import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.TerminalRuntime
 import io.github.mangi.eta.agent.terminal.shellQuote
 
@@ -20,6 +21,10 @@ internal object ProotCommandBuilder {
         publicStorageGranted: Boolean = TerminalRuntime.publicStorageGranted,
     ): String {
         val native = nativeDirectory ?: return "echo ETA_PROOT_UNAVAILABLE >&2; exit 127"
+        val rootfs = File(rootfsPath)
+        LinuxDistribution.entries.firstOrNull { it.wireName == rootfs.parentFile?.name }?.let {
+            RootlessLinuxInstaller.syncNetworkConfigToRootfs(rootfs, it)
+        }
         val proot = File(native, "libproot_exec.so").absolutePath
         val loader = File(native, "libproot_loader.so").absolutePath
         val args = mutableListOf(proot, "--root-id", "--link2symlink", "--kill-on-exit", "--sysvipc", "-r", rootfsPath, "-w", "/workspace")

@@ -11,6 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.LinuxExecutionBackend
 import io.github.mangi.eta.agent.terminal.TerminalEnvironment
@@ -236,21 +237,14 @@ internal class DebianEnvironmentInstaller(
             "${'$'}eta_busybox" chmod 1777 "${'$'}eta_temporary/tmp" || exit 66
             "${'$'}eta_busybox" rm -f "${'$'}eta_temporary/sdcard" || exit 66
             "${'$'}eta_busybox" ln -s /storage/emulated/0 "${'$'}eta_temporary/sdcard" || exit 66
-            cat > "${'$'}eta_temporary/etc/resolv.conf" <<'ETA_RESOLV_EOF' || exit 66
-            nameserver 223.5.5.5
-            nameserver 119.29.29.29
-            nameserver 1.1.1.1
-            ETA_RESOLV_EOF
+            printf '%s\n' ${RootlessLinuxInstaller.buildResolvConfContent(LinuxEnvironmentSettingsRepository.customDns()).trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)} > "${'$'}eta_temporary/etc/resolv.conf" || exit 66
             "${'$'}eta_busybox" mkdir -p "${'$'}eta_temporary/etc/apt/apt.conf.d" "${'$'}eta_temporary/usr/local/bin" || exit 66
             cat > "${'$'}eta_temporary/etc/apt/apt.conf.d/99eta-network" <<'ETA_APT_CONFIG_EOF' || exit 66
             Acquire::Retries "2";
             Acquire::http::Pipeline-Depth "0";
             Acquire::https::Pipeline-Depth "0";
             ETA_APT_CONFIG_EOF
-            printf '%s\n' \
-              ${shellQuote("deb ${APT_MIRRORS.first().archiveBaseUrl} trixie main")} \
-              ${shellQuote("deb ${APT_MIRRORS.first().archiveBaseUrl} trixie-updates main")} \
-              ${shellQuote("deb ${APT_MIRRORS.first().securityBaseUrl} trixie-security main")} > "${'$'}eta_temporary/etc/apt/sources.list" || exit 66
+            printf '%s\n' ${RootlessLinuxInstaller.buildAptSourcesContent(LinuxEnvironmentSettingsRepository.customMirror(LinuxDistribution.DEBIAN)).trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)} > "${'$'}eta_temporary/etc/apt/sources.list" || exit 66
             printf '%s\n' ${aptMirrorScriptLines()} > "${'$'}eta_temporary/usr/local/bin/eta-apt" || exit 67
             "${'$'}eta_busybox" chmod 0755 "${'$'}eta_temporary/usr/local/bin/eta-apt" || exit 67
             printf ${shellQuote(markerBody)} > "${'$'}eta_temporary/${LinuxEnvironmentPaths.READY_MARKER}" || exit 66
@@ -383,7 +377,10 @@ internal class DebianEnvironmentInstaller(
             aptMirrorScript().trimEnd().lineSequence().joinToString(" ", transform = ::shellQuote)
 
         private fun aptMirrorScriptBody(): String {
-            val mirrorCases = APT_MIRRORS.joinToString("\n") { mirror ->
+            val mirrors = RootlessLinuxInstaller.effectiveAptMirrors(
+                LinuxEnvironmentSettingsRepository.customMirror(LinuxDistribution.DEBIAN),
+            )
+            val mirrorCases = mirrors.joinToString("\n") { mirror ->
                 "${mirror.id}) eta_apt_archive=${shellQuote(mirror.archiveBaseUrl)}; " +
                     "eta_apt_security=${shellQuote(mirror.securityBaseUrl)} ;;"
             }
@@ -420,7 +417,7 @@ internal class DebianEnvironmentInstaller(
                   update) eta_action=update ;;
                   *) echo 'usage: eta-apt install PACKAGE... | update' >&2; exit 64 ;;
                 esac
-                for eta_apt_mirror in ${APT_MIRRORS.joinToString(" ") { it.id }}; do
+                for eta_apt_mirror in ${mirrors.joinToString(" ") { it.id }}; do
                   eta_apt_write_sources "${'$'}eta_apt_mirror" || exit 65
                   eta_apt --error-on=any update || continue
                   [ "${'$'}eta_action" != update ] || exit 0

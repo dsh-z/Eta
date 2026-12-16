@@ -3,11 +3,15 @@ package io.github.mangi.eta.ui.screens.terminal
 import android.content.Context
 import android.text.format.Formatter
 import androidx.annotation.StringRes
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,7 +42,11 @@ import io.github.mangi.eta.agent.terminal.linux.LinuxPackageProfiles
 import io.github.mangi.eta.agent.terminal.linux.PackageProfileInstallProgress
 import io.github.mangi.eta.agent.terminal.linux.PackageProfileInstallResult
 import io.github.mangi.eta.agent.terminal.linux.PackageProfileInstallStage
+import io.github.mangi.eta.agent.terminal.linux.LinuxEnvironmentPaths
+import io.github.mangi.eta.agent.terminal.linux.LinuxSnapshotManager
+import io.github.mangi.eta.agent.terminal.linux.RootlessLinuxInstaller
 import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
+import io.github.mangi.eta.ui.app.TerminalSessionHost
 import io.github.mangi.eta.ui.app.launchForegroundExecution
 import io.github.mangi.eta.ui.state.rememberDeviceCapabilities
 import io.github.mangi.eta.ui.app.rememberExecutionNotificationRequest
@@ -130,6 +138,36 @@ internal fun LinuxEnvironmentScreen(
     }
     val backend by backendFlow.collectAsStateWithLifecycle(initialValue = LinuxEnvironmentSettingsRepository.backend(appContext, selectedDistribution),
     )
+    val dnsFlow = remember { LinuxEnvironmentSettingsRepository.customDnsFlow() }
+    val customDns by dnsFlow.collectAsStateWithLifecycle(LinuxEnvironmentSettingsRepository.customDns())
+    val customMirror = key(selectedDistribution) {
+        val mirrorFlow = remember { LinuxEnvironmentSettingsRepository.customMirrorFlow(selectedDistribution) }
+        mirrorFlow.collectAsStateWithLifecycle(LinuxEnvironmentSettingsRepository.customMirror(selectedDistribution)).value
+    }
+
+    var savingNetworkSettings by remember { mutableStateOf(false) }
+    fun saveNetworkSettings(save: suspend () -> Unit) {
+        if (savingNetworkSettings) return
+        val distribution = selectedDistribution
+        val targetBackend = backend
+        savingNetworkSettings = true
+        coroutineScope.launch {
+            try {
+                save()
+                withContext(Dispatchers.IO) {
+                    val rootfs = LinuxEnvironmentPaths.rootfsDir(appContext, distribution, targetBackend)
+                    RootlessLinuxInstaller.syncNetworkConfigToRootfs(rootfs, distribution)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(appContext, R.string.linux_network_update_failed, Toast.LENGTH_LONG).show()
+            } finally {
+                savingNetworkSettings = false
+            }
+        }
+    }
+
     val requiresRoot = backend == LinuxExecutionBackend.CHROOT && !capabilities.root.isGranted
     val installer = remember(appContext, backend) { AlpineEnvironmentInstaller(appContext) }
     val debianInstaller = remember(appContext, backend) { DebianEnvironmentInstaller(appContext) }
@@ -148,6 +186,7 @@ internal fun LinuxEnvironmentScreen(
     var status by remember(installer) { mutableStateOf(installer.status()) }
     var debianStatus by remember(debianInstaller) { mutableStateOf(debianInstaller.status()) }
     var busyTarget by remember { mutableStateOf<InstallTarget?>(null) }
+    var snapshotBusy by remember { mutableStateOf(false) }
     var activeInstallJob by remember { mutableStateOf<Job?>(null) }
     var cancelRequested by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf<AlpineInstallProgress?>(null) }
@@ -180,6 +219,61 @@ internal fun LinuxEnvironmentScreen(
     val selectedToolsReady = when (selectedDistribution) {
         LinuxDistribution.ALPINE -> status.state == AlpineEnvironmentState.READY
         LinuxDistribution.DEBIAN -> debianStatus.state == DebianEnvironmentState.READY
+    }
+
+    fun runSnapshot(@StringRes success: Int, @StringRes failure: Int, operation: suspend () -> Unit) {
+        snapshotBusy = true
+        coroutineScope.launch {
+            try {
+                val message = try {
+                    withContext(Dispatchers.IO, block = { operation() })
+                    success
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    failure
+                }
+                status = installer.status()
+                debianStatus = debianInstaller.status()
+                profileReady = profileInstallers.mapValues { it.value.isReady() }
+                apkAnalysisReady = apkAnalysisInstaller.isReady()
+                Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+            } finally {
+                snapshotBusy = false
+            }
+        }
+    }
+
+    val exportSnapshot = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
+        if (uri != null && busyTarget == null && !snapshotBusy && selectedBaseReady) {
+            val rootfs = LinuxEnvironmentPaths.rootfsDir(appContext, selectedDistribution, backend)
+            runSnapshot(R.string.linux_snapshot_export_success, R.string.linux_snapshot_export_failure) {
+                val stream = appContext.contentResolver.openOutputStream(uri) ?: throw IOException()
+                stream.use { LinuxSnapshotManager.exportSnapshot(rootfs, it).getOrThrow() }
+            }
+        }
+    }
+    fun canRestoreSnapshot(): Boolean {
+        val host = TerminalSessionHost.get(appContext)
+        val terminal = host.terminal.uiState.value
+        if (host.console.uiState.value.sessions.any { !it.exited } ||
+            terminal.sessions.any { it.alive || it.running } ||
+            terminal.daemonTasks.any { it.running }
+        ) {
+            Toast.makeText(appContext, R.string.linux_snapshot_restore_terminal_active, Toast.LENGTH_LONG).show()
+            return false
+        }
+        return true
+    }
+
+    val restoreSnapshot = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && busyTarget == null && !snapshotBusy && canRestoreSnapshot()) {
+            val environment = LinuxEnvironmentPaths.environmentDir(appContext, selectedDistribution, backend)
+            runSnapshot(R.string.linux_snapshot_restore_success, R.string.linux_snapshot_restore_failure) {
+                val stream = appContext.contentResolver.openInputStream(uri) ?: throw IOException()
+                stream.use { LinuxSnapshotManager.restoreSnapshot(environment, it).getOrThrow() }
+            }
+        }
     }
 
     fun launchInstallation(block: suspend () -> Unit) {
@@ -243,7 +337,7 @@ internal fun LinuxEnvironmentScreen(
     }
 
     fun installBase() {
-        if (busyTarget != null || requiresRoot) return
+        if (busyTarget != null || snapshotBusy || requiresRoot) return
         busyTarget = InstallTarget.BASE
         resultMessage = null
         resultDetailLog = null
@@ -267,7 +361,7 @@ internal fun LinuxEnvironmentScreen(
     }
 
     fun installTools() {
-        if (busyTarget != null || requiresRoot) return
+        if (busyTarget != null || snapshotBusy || requiresRoot) return
         busyTarget = InstallTarget.TOOLS
         resultMessage = null
         resultDetailLog = null
@@ -338,7 +432,7 @@ internal fun LinuxEnvironmentScreen(
                     selectedBaseReady -> stringResource(R.string.linux_install_base_tools)
                     else -> stringResource(R.string.linux_install_base)
                 },
-                actionEnabled = busyTarget == null,
+                actionEnabled = busyTarget == null && !snapshotBusy,
                 onAction = {
                     if (requiresRoot) onNavigate(AppRoute.SystemEnhance)
                     else if (selectedBaseReady) installTools() else installBase()
@@ -360,16 +454,25 @@ internal fun LinuxEnvironmentScreen(
                 distribution = selectedDistribution,
                 backend = backend,
                 rootGranted = capabilities.root.isGranted,
-                enabled = busyTarget == null,
+                enabled = busyTarget == null && !savingNetworkSettings,
+                customDns = customDns,
+                customMirror = customMirror,
+                onSaveDns = { raw ->
+                    saveNetworkSettings { LinuxEnvironmentSettingsRepository.setCustomDns(raw) }
+                },
+                onSaveMirror = { raw ->
+                    val distribution = selectedDistribution
+                    saveNetworkSettings { LinuxEnvironmentSettingsRepository.setCustomMirror(distribution, raw) }
+                },
                 onDistributionSelected = { distribution ->
-                    if (busyTarget == null && distribution != selectedDistribution) {
+                    if (busyTarget == null && !snapshotBusy && distribution != selectedDistribution) {
                         resultMessage = null
                         resultDetailLog = null
                         coroutineScope.launch { LinuxEnvironmentSettingsRepository.select(distribution) }
                     }
                 },
                 onBackendSelected = { selectedBackend ->
-                    if (busyTarget == null && selectedBackend != backend &&
+                    if (busyTarget == null && !snapshotBusy && selectedBackend != backend &&
                         (selectedBackend == LinuxExecutionBackend.PROOT || capabilities.root.isGranted)
                     ) {
                         resultMessage = null
@@ -394,6 +497,20 @@ internal fun LinuxEnvironmentScreen(
                     title = stringResource(R.string.capability_workspace),
                     summary = stringResource(R.string.capability_workspace_summary),
                     onClick = { onNavigate(AppRoute.Workspace) },
+                )
+                ArrowPreference(
+                    title = stringResource(R.string.linux_snapshot_export),
+                    enabled = selectedBaseReady && busyTarget == null && !snapshotBusy,
+                    onClick = { exportSnapshot.launch("eta-${selectedDistribution.wireName}-snapshot.tar.gz") },
+                )
+                ArrowPreference(
+                    title = stringResource(R.string.linux_snapshot_restore),
+                    enabled = busyTarget == null && !snapshotBusy,
+                    onClick = {
+                        if (canRestoreSnapshot()) {
+                            restoreSnapshot.launch(arrayOf("application/gzip", "application/x-gzip", "*/*"))
+                        }
+                    },
                 )
                 if (selectedBaseReady) {
                     ArrowPreference(
@@ -446,9 +563,9 @@ internal fun LinuxEnvironmentScreen(
                             busyTarget == profileUi.target -> stringResource(R.string.linux_installing)
                             else -> stringResource(R.string.linux_install)
                         }
-                        val primaryEnabled = !requiresRoot && busyTarget == null && !ready
+                        val primaryEnabled = !requiresRoot && busyTarget == null && !snapshotBusy && !ready
                         val onPrimaryClick: () -> Unit = {
-                            if (busyTarget == null && !ready) {
+                            if (busyTarget == null && !snapshotBusy && !ready) {
                                 busyTarget = profileUi.target
                                 resultMessage = null
                                 resultDetailLog = null
@@ -497,9 +614,9 @@ internal fun LinuxEnvironmentScreen(
                         busyTarget == InstallTarget.APK_ANALYSIS -> context.getString(R.string.linux_installing)
                         else -> context.getString(R.string.linux_install)
                     }
-                    val apkEnabled = busyTarget == null && !requiresRoot && !apkAnalysisReady
+                    val apkEnabled = busyTarget == null && !snapshotBusy && !requiresRoot && !apkAnalysisReady
                     val onApkInstall: () -> Unit = {
-                        if (busyTarget == null && !apkAnalysisReady) {
+                        if (busyTarget == null && !snapshotBusy && !apkAnalysisReady) {
                             busyTarget = InstallTarget.APK_ANALYSIS
                             resultMessage = null
                             resultDetailLog = null

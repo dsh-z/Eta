@@ -4,6 +4,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.ensureActive
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -12,6 +13,7 @@ import kotlin.coroutines.coroutineContext
 import io.github.mangi.eta.agent.terminal.LinuxDistribution
 import io.github.mangi.eta.agent.terminal.terminalEnvironment
 import io.github.mangi.eta.core.AndroidAgentLogger
+import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 
 internal class RootlessInstallFailure(val code: String, override val message: String) : IOException(message)
 
@@ -112,6 +114,64 @@ internal object RootlessLinuxInstaller {
         return path
     }
 
+    fun buildResolvConfContent(customDnsRaw: String): String =
+        LinuxEnvironmentSettingsRepository.parseDnsServers(customDnsRaw)
+            .ifEmpty { listOf("223.5.5.5", "119.29.29.29", "1.1.1.1") }
+            .joinToString("") { "nameserver $it\n" }
+
+    fun effectiveApkMirrorUrls(customMirrorRaw: String): List<String> =
+        (listOfNotNull(LinuxEnvironmentSettingsRepository.normalizeMirrorUrl(customMirrorRaw)) +
+            AlpineEnvironmentInstaller.APK_MIRROR_BASE_URLS).distinct()
+
+    fun effectiveAptMirrors(customMirrorRaw: String): List<DebianAptMirror> {
+        val custom = LinuxEnvironmentSettingsRepository.normalizeMirrorUrl(customMirrorRaw)?.let {
+            DebianAptMirror("custom", it, "http://security.debian.org/debian-security")
+        }
+        return (listOfNotNull(custom) + DebianEnvironmentInstaller.APT_MIRRORS)
+            .distinctBy { it.archiveBaseUrl }
+    }
+
+    fun buildApkRepositoriesContent(customMirrorRaw: String): String {
+        val mirror = effectiveApkMirrorUrls(customMirrorRaw).first()
+        return "$mirror/v3.24/main\n$mirror/v3.24/community\n"
+    }
+
+    fun buildAptSourcesContent(customMirrorRaw: String): String {
+        val mirror = effectiveAptMirrors(customMirrorRaw).first()
+        return "deb ${mirror.archiveBaseUrl} trixie main\n" +
+            "deb ${mirror.archiveBaseUrl} trixie-updates main\n" +
+            "deb ${mirror.securityBaseUrl} trixie-security main\n"
+    }
+
+    fun syncNetworkConfigToRootfs(rootfsDir: File, distribution: LinuxDistribution) {
+        if (!LinuxEnvironmentPaths.rootfsReady(rootfsDir.absolutePath) || !File(rootfsDir, "etc").isDirectory) return
+        writeNetworkConfig(rootfsDir, distribution)
+    }
+
+    private fun writeNetworkConfig(rootfsDir: File, distribution: LinuxDistribution) {
+        val mirror = LinuxEnvironmentSettingsRepository.customMirror(distribution)
+        val (sourcesPath, sourcesContent) = when (distribution) {
+            LinuxDistribution.ALPINE -> "etc/apk/repositories" to buildApkRepositoriesContent(mirror)
+            LinuxDistribution.DEBIAN -> "etc/apt/sources.list" to buildAptSourcesContent(mirror)
+        }
+        replaceNetworkFile(rootfsDir, "etc/resolv.conf", buildResolvConfContent(LinuxEnvironmentSettingsRepository.customDns()))
+        replaceNetworkFile(rootfsDir, sourcesPath, sourcesContent)
+    }
+
+    private fun replaceNetworkFile(rootfsDir: File, relativePath: String, content: String) {
+        val target = File(rootfsDir, relativePath)
+        val parent = target.parentFile!!.canonicalFile
+        require(parent.toPath().startsWith(rootfsDir.canonicalFile.toPath())) { "网络配置路径越界" }
+        if (!parent.mkdirs() && !parent.isDirectory) throw IOException("无法创建网络配置目录")
+        val staged = File.createTempFile(".eta-network-", ".tmp", parent)
+        try {
+            staged.writeText(content)
+            Files.move(staged.toPath(), File(parent, target.name).toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            Files.deleteIfExists(staged.toPath())
+        }
+    }
+
     suspend fun installBase(artifact: VerifiedArtifact, archive: File, rootfs: File, distribution: LinuxDistribution): Boolean {
         val staging = File(rootfs.parentFile, STAGING_DIRECTORY_NAME)
         val previous = File(rootfs.parentFile, PREVIOUS_DIRECTORY_NAME)
@@ -122,18 +182,12 @@ internal object RootlessLinuxInstaller {
             if (staging.exists() && !staging.deleteRecursively()) throw RootlessInstallFailure("STAGING_CLEANUP_FAILED", "无法清理未完成安装，请重启 Eta 后重试")
             extract(archive, staging, xz = distribution == LinuxDistribution.DEBIAN, stripComponents = if (distribution == LinuxDistribution.DEBIAN) 1 else 0)
             listOf("proc", "sys", "dev", "dev/shm", "workspace", "storage/emulated/0", "tmp", "usr/local/bin", "root").forEach { File(staging, it).mkdirs() }
-            File(staging, "etc/resolv.conf").apply {
-                Files.deleteIfExists(toPath())
-                writeText("nameserver 223.5.5.5\nnameserver 119.29.29.29\nnameserver 1.1.1.1\n")
-            }
+            writeNetworkConfig(staging, distribution)
             val helper = when (distribution) {
                 LinuxDistribution.ALPINE -> {
-                    File(staging, "etc/apk/repositories").writeText(AlpineEnvironmentInstaller.APK_MIRROR_BASE_URLS.first().let { "$it/v3.24/main\n$it/v3.24/community\n" })
                     "eta-apk" to AlpineEnvironmentInstaller.apkMirrorScript()
                 }
                 LinuxDistribution.DEBIAN -> {
-                    val mirror = DebianEnvironmentInstaller.APT_MIRRORS.first()
-                    File(staging, "etc/apt/sources.list").writeText("deb ${mirror.archiveBaseUrl} trixie main\ndeb ${mirror.archiveBaseUrl} trixie-updates main\ndeb ${mirror.securityBaseUrl} trixie-security main\n")
                     File(staging, "etc/apt/apt.conf.d").mkdirs()
                     File(staging, "etc/apt/apt.conf.d/99eta-rootless").writeText("APT::Sandbox::User \"root\";\nAcquire::Retries \"2\";\n")
                     File(staging, "usr/sbin/policy-rc.d").apply { writeText("#!/bin/sh\nexit 101\n"); setExecutable(true, false) }

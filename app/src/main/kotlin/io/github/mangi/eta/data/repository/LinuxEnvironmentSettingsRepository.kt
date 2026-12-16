@@ -10,12 +10,88 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** Linux 发行版选择的单一持久化入口。 */
 internal object LinuxEnvironmentSettingsRepository {
     @Volatile
     private var cachedSelection: LinuxDistribution? = null
     private val cachedBackends = java.util.concurrent.ConcurrentHashMap<LinuxDistribution, LinuxExecutionBackend>()
+    @Volatile
+    private var cachedCustomDns = ""
+    private val cachedCustomMirrors = java.util.concurrent.ConcurrentHashMap<LinuxDistribution, String>()
+    private val dnsSeparators = Regex("[\\s\\p{Z},;]+")
+    private val customSettingsMutex = Mutex()
+
+    fun customDnsFlow(): Flow<String> = SettingsDataStore.linuxCustomDnsFlow()
+
+    fun customDns(): String = cachedCustomDns
+
+    suspend fun setCustomDns(raw: String) {
+        val value = parseDnsServers(raw).joinToString(" ")
+        customSettingsMutex.withLock {
+            SettingsDataStore.setLinuxCustomDns(value)
+            cachedCustomDns = value
+        }
+    }
+
+    fun customMirrorFlow(distribution: LinuxDistribution): Flow<String> =
+        SettingsDataStore.linuxCustomMirrorFlow(distribution.wireName)
+
+    fun customMirror(distribution: LinuxDistribution): String = cachedCustomMirrors[distribution].orEmpty()
+
+    suspend fun setCustomMirror(distribution: LinuxDistribution, raw: String) {
+        val value = normalizeMirrorUrl(raw).orEmpty()
+        customSettingsMutex.withLock {
+            SettingsDataStore.setLinuxCustomMirror(distribution.wireName, value)
+            cachedCustomMirrors[distribution] = value
+        }
+    }
+
+    fun parseDnsServers(raw: String): List<String> =
+        dnsSeparators.splitToSequence(raw)
+            .filter { isIpv4Address(it) || isIpv6Address(it) }
+            .distinctBy { it.lowercase() }
+            .toList()
+
+    fun normalizeMirrorUrl(raw: String): String? {
+        val value = raw.trim().trimEnd('/')
+        if (value.any { it.isWhitespace() || it.isISOControl() }) return null
+        val uri = try {
+            java.net.URI(value)
+        } catch (_: java.net.URISyntaxException) {
+            return null
+        }
+        return value.takeIf {
+            (it.startsWith("http://") || it.startsWith("https://")) && uri.host != null
+        }
+    }
+
+    private fun isIpv4Address(value: String): Boolean {
+        val octets = value.split('.')
+        return octets.size == 4 && octets.all { octet ->
+            octet.length in 1..3 && octet.all { it in '0'..'9' } &&
+                (octet.length == 1 || octet[0] != '0') && octet.toInt() <= 255
+        }
+    }
+
+    private fun isIpv6Address(value: String): Boolean {
+        if (':' !in value) return false
+        val literal = if ('.' in value) {
+            if (!isIpv4Address(value.substringAfterLast(':'))) return false
+            value.substringBeforeLast(':') + ":0:0"
+        } else {
+            value
+        }
+        if (literal.any { it !in "0123456789abcdefABCDEF:" }) return false
+        return try {
+            java.net.URI("http://[$literal]/")
+            true
+        } catch (_: java.net.URISyntaxException) {
+            false
+        }
+    }
 
     fun backend(context: Context, distribution: LinuxDistribution): LinuxExecutionBackend =
         cachedBackends[distribution] ?: defaultBackend(context, distribution)
@@ -56,6 +132,12 @@ internal object LinuxEnvironmentSettingsRepository {
         cachedSelection ?: defaultSelection(context.applicationContext)
 
     suspend fun initialize(context: Context) {
+        customSettingsMutex.withLock {
+            cachedCustomDns = customDnsFlow().first()
+            LinuxDistribution.entries.forEach { distribution ->
+                cachedCustomMirrors[distribution] = customMirrorFlow(distribution).first()
+            }
+        }
         LinuxDistribution.entries.forEach { distribution ->
             val value = SettingsDataStore.linuxBackendFlow(distribution.wireName).first()
             val selected = LinuxExecutionBackend.entries.firstOrNull { it.wireName == value }
