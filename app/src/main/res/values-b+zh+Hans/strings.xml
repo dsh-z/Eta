@@ -1771,16 +1771,4 @@
   <plurals name="project_conversation_count">
     <item quantity="other">%1$d 条对话</item>
   </plurals>
-  <!-- 原生网关：保活通知与端口变更提示 -->
-  <string name="gateway_keepalive_title">原生网关运行中</string>
-  <string name="gateway_keepalive_text_port">监听端口 %1$d</string>
-  <string name="gateway_keepalive_text">后台保活运行中</string>
-  <string name="gateway_keepalive_stop">停止网关</string>
-  <string name="gateway_port_changed_title">端口已自动顺延</string>
-  <string name="gateway_port_changed_message">配置端口 %1$d 已被占用，网关已自动顺延至端口 %2$d 并同步内置模型。如非预期，可重新尝试原端口。</string>
-  <string name="gateway_retry_requested_port">重新尝试原端口 %1$d</string>
-  <string name="gateway_retry_start">重试启动</string>
-  <string name="gateway_restore_default_port">恢复默认端口 3425</string>
-  <string name="gateway_restarting_toast">正在按配置端口重启网关…</string>
-  <string name="gateway_default_port_applied">已保存并应用默认端口 3425</string>
 </resources>

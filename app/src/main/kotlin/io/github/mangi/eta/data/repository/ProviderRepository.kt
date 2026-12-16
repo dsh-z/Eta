@@ -180,6 +180,12 @@ internal object ProviderRepository {
 
     suspend fun ensureBuiltInsMerged() {
         mutationMutex.withLock {
+            val retiredProviderId = "builtin-local-gateway"
+            if (providerById(retiredProviderId) != null) {
+                forgetCredentials(retiredProviderId)
+                SettingsDataStore.clearSelectedModelIdForProvider(retiredProviderId)
+                dao().deleteProvider(retiredProviderId)
+            }
             val current = allProviders()
             if (current.isEmpty()) {
                 insertProviders(BuiltinProviders.PROVIDERS.map(::seedOfficialModelsIfEmpty))
@@ -225,76 +231,6 @@ internal object ProviderRepository {
         }
         repairSelection()
     }
-
-    /**
-     * 把本地原生网关的实际地址与虚拟模型同步到内置的 `builtin-local-gateway`。
-     *
-     * 启动钩子与控制台都会调用，因此这里做成幂等增量同步：
-     * - 地址只在真正变化时落库，避免每次冷启动都产生一次 Provider 写入；
-     * - 虚拟模型按网关分组顺序补齐并重排，用户手动添加或远端发现的模型保持原样；
-     * - 早先由网关同步写入、如今已不在网关配置里的模型会被移除，避免选择器残留必然 502 的模型；
-     * - 全新安装（Provider 表仍为空）不插入预设，交给 ensureBuiltInsMerged 按预设顺序补齐，避免抢占默认选中项；
-     * - 只有确实发生变更才修复选中项，冷启动的常见路径不产生额外写入。
-     */
-    suspend fun syncLocalGatewayProvider(baseUrl: String, virtualModels: List<String>) {
-        val preset = BuiltinProviders.providerById(BuiltinProviders.LOCAL_GATEWAY_ID)
-            as? OpenAiCompatibleProviderSetting ?: return
-        val targetBaseUrl = baseUrl.trim().trimEnd('/').ifBlank { return }
-        val names = virtualModels.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        var changed = false
-        mutationMutex.withLock {
-            val current = providerById(BuiltinProviders.LOCAL_GATEWAY_ID) as? OpenAiCompatibleProviderSetting
-            if (current == null) {
-                // 全新安装时 Provider 表还没被 ensureBuiltInsMerged 填充：此时抢先插入会顶掉默认选中项，
-                // 交给内置合并流程按预设顺序补齐即可；老用户则在这里补上带真实端口的预设行。
-                val existing = allProviders()
-                if (existing.isEmpty()) return@withLock
-                val nextOrder = (existing.maxOfOrNull { it.sortOrder } ?: -1) + 1
-                replaceProvider(
-                    preset.copy(
-                        baseUrl = targetBaseUrl,
-                        models = if (names.isEmpty()) {
-                            preset.models
-                        } else {
-                            names.mapIndexed { index, name -> localGatewayModel(name, index) }
-                        },
-                    ).withSortOrder(nextOrder),
-                )
-                changed = true
-                return@withLock
-            }
-            val syncedModels = if (names.isEmpty()) {
-                current.models
-            } else {
-                buildList {
-                    names.forEachIndexed { index, name ->
-                        val existing = current.models.firstOrNull { it.modelId == name }
-                        add(existing?.copy(sortOrder = index) ?: localGatewayModel(name, index))
-                    }
-                    current.models
-                        .filter { it.modelId !in names && it.ownedBy != BuiltinProviders.LOCAL_GATEWAY_OWNER }
-                        .forEachIndexed { index, model -> add(model.copy(sortOrder = names.size + index)) }
-                }
-            }
-            val updated = current.copy(baseUrl = targetBaseUrl, models = syncedModels)
-            if (updated != current) {
-                replaceProvider(updated)
-                changed = true
-            }
-        }
-        if (changed) repairSelection()
-    }
-
-    /** 网关同步生成的模型行；[BuiltinProviders.LOCAL_GATEWAY_OWNER] 作为可安全清理的来源标记。 */
-    private fun localGatewayModel(virtualModel: String, sortOrder: Int): Model = Model(
-        id = newId(),
-        modelId = virtualModel,
-        displayName = virtualModel,
-        ownedBy = BuiltinProviders.LOCAL_GATEWAY_OWNER,
-        isBuiltIn = true,
-        sortOrder = sortOrder,
-        source = ModelSource.MANUAL,
-    )
 
     private suspend fun refreshOpenAiPresets(provider: ProviderSetting, revision: Int) {
         val currentPresets = OfficialModelCatalog.modelsForProvider(provider)

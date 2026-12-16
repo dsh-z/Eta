@@ -1796,16 +1796,4 @@
     <item quantity="one">%1$d chat</item>
     <item quantity="other">%1$d chats</item>
   </plurals>
-  <!-- 原生网关：保活通知与端口变更提示 -->
-  <string name="gateway_keepalive_title">Local Gateway Running</string>
-  <string name="gateway_keepalive_text_port">Listening on port %1$d</string>
-  <string name="gateway_keepalive_text">Running in background</string>
-  <string name="gateway_keepalive_stop">Stop Gateway</string>
-  <string name="gateway_port_changed_title">Port changed automatically</string>
-  <string name="gateway_port_changed_message">Configured port %1$d is occupied; the gateway now listens on port %2$d and built-in models were synced. If this is unexpected, retry the original port.</string>
-  <string name="gateway_retry_requested_port">Retry original port %1$d</string>
-  <string name="gateway_retry_start">Retry start</string>
-  <string name="gateway_restore_default_port">Restore default port 3425</string>
-  <string name="gateway_restarting_toast">Restarting gateway on the configured port…</string>
-  <string name="gateway_default_port_applied">Default port 3425 saved and applied</string>
 </resources>

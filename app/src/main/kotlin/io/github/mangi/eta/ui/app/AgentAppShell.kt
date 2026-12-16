@@ -656,7 +656,6 @@ private fun titleForRoute(route: AppRoute?): String = when (route) {
     is AppRoute.Workflows -> "可视化工作流"
     is AppRoute.AssistantMarketplace -> "助手市场"
     is AppRoute.SecretVault -> "密钥保险箱"
-    is AppRoute.LocalGateway -> "原生网关"
     null -> stringResource(R.string.app_name)
     // Browser 由原生浏览器窗口接管、Settings 自带 TopAppBar，壳层都不会为它们取标题；
     // Browser 的已保存路由仍由 AgentAppRoot 的 entry<AppRoute.Browser> 负责恢复。

@@ -1668,16 +1668,4 @@
   <plurals name="project_conversation_count">
     <item quantity="other">%1$d 則對話</item>
   </plurals>
-  <!-- 原生網關：保活通知與埠變更提示 -->
-  <string name="gateway_keepalive_title">原生網關執行中</string>
-  <string name="gateway_keepalive_text_port">監聽埠 %1$d</string>
-  <string name="gateway_keepalive_text">背景保活執行中</string>
-  <string name="gateway_keepalive_stop">停止網關</string>
-  <string name="gateway_port_changed_title">埠已自動順延</string>
-  <string name="gateway_port_changed_message">設定埠 %1$d 已被佔用，網關已自動順延至埠 %2$d 並同步內建模型。如非預期，可重新嘗試原埠。</string>
-  <string name="gateway_retry_requested_port">重新嘗試原埠 %1$d</string>
-  <string name="gateway_retry_start">重試啟動</string>
-  <string name="gateway_restore_default_port">回復預設埠 3425</string>
-  <string name="gateway_restarting_toast">正在依設定埠重新啟動網關…</string>
-  <string name="gateway_default_port_applied">已儲存並套用預設埠 3425</string>
 </resources>

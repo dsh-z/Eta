@@ -57,7 +57,6 @@ import io.github.mangi.eta.data.repository.RuntimeConfigRepository
 import io.github.mangi.eta.ui.screens.settings.AppearanceSettingsScreen
 import io.github.mangi.eta.ui.screens.arena.ModelArenaScreen
 import io.github.mangi.eta.ui.screens.settings.SecretVaultScreen
-import io.github.mangi.eta.ui.screens.settings.LocalGatewayScreen
 import io.github.mangi.eta.ui.screens.settings.UsageDashboardScreen
 import io.github.mangi.eta.ui.IncomingShareRequest
 import io.github.mangi.eta.ui.screens.settings.SettingsScreen
@@ -1207,9 +1206,6 @@ fun AgentAppRoot(
                     // 密钥保险箱只做本地 AES-GCM 秘钥管理，读写全部走 SecretVaultRepository。
                     entry<AppRoute.SecretVault>(swipeDismiss = activeSwipeDismiss) {
                         SecretVaultScreen(onBack = ::popRoute)
-                    }
-                    entry<AppRoute.LocalGateway>(swipeDismiss = activeSwipeDismiss) {
-                        LocalGatewayScreen(onBack = ::popRoute)
                     }
                     entry<AppRoute.AssistantMarketplace>(swipeDismiss = activeSwipeDismiss) {
                         AssistantMarketplaceScreen(

@@ -95,7 +95,6 @@ import top.yukonga.miuix.kmp.icon.symbol.Phone
 import top.yukonga.miuix.kmp.icon.symbol.Processor
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Rocket
-import top.yukonga.miuix.kmp.icon.symbol.Router
 import top.yukonga.miuix.kmp.icon.symbol.Scan
 import top.yukonga.miuix.kmp.icon.symbol.Search
 import top.yukonga.miuix.kmp.icon.symbol.Security2
@@ -530,11 +529,10 @@ private fun SettingsPageContent(
             }
         },
     ) {
-        // ① 模型与网关：模型选择、思考强度与本地网关同屏，避免「网关」散落在扩展组里。
-        item(key = "section_model_gateway_title") {
-            SmallTitle("模型与网关")
+        item(key = "section_model_title") {
+            SmallTitle("模型")
         }
-        item(key = "section_model_gateway") {
+        item(key = "section_model") {
             SettingsGroupCard {
                 ArrowPreference(
                     title = stringResource(R.string.ui_model_provider_e8c7f5),
@@ -561,12 +559,6 @@ private fun SettingsPageContent(
                         enabled = false,
                     )
                 }
-                ArrowPreference(
-                    title = "原生网关",
-                    summary = "本地 OpenAI/Anthropic 兼容网关（127.0.0.1:3425）",
-                    startAction = { SettingsStartIcon(MiuixIcons.Symbol.Router) },
-                    onClick = { onNavigate(AppRoute.LocalGateway) },
-                )
             }
         }
 

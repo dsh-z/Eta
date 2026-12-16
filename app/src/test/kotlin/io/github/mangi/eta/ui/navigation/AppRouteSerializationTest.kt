@@ -73,7 +73,6 @@ class AppRouteSerializationTest {
             AppRoute.Workflows,
             AppRoute.AssistantMarketplace,
             AppRoute.SecretVault,
-            AppRoute.LocalGateway,
             AppRoute.UsageDashboard,
             AppRoute.ModelArena,
             AppRoute.ScheduledTaskEditor(initialName = "每日巡检", initialPrompt = "workflow:wf-1"),
