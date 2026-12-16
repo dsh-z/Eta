@@ -2,6 +2,7 @@ package io.github.mangi.eta.ui.screens.terminal
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -14,9 +15,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -28,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -36,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.mangi.eta.R
 import io.github.mangi.eta.agent.terminal.TerminalKey
@@ -46,6 +52,8 @@ import io.github.mangi.eta.ui.state.UserTerminalStore
 import io.github.mangi.eta.ui.components.EtaMonospace
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.symbol.Computer
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -65,13 +73,21 @@ internal fun TerminalEntryScreen(
         consoleStore.probePtySupport()
     }
     when {
-        // 探测只检查随包组件，结果几乎立即返回；期间留白，避免先闪出块式终端再切换。
-        consoleState.ptySupported == null -> Box(
+        !consoleState.fallbackToBlockTerminal &&
+            (consoleState.probingPty || consoleState.ptySupported == null) -> TerminalPlaceholder(
+            icon = MiuixIcons.Symbol.Computer,
+            message = stringResource(R.string.terminal_pty_probing),
             modifier = Modifier
                 .fillMaxSize()
                 .background(MiuixTheme.colorScheme.surface),
         )
-        consoleMode && consoleState.ptySupported == true -> ConsoleScreen(
+        consoleState.ptySupported == false && !consoleState.fallbackToBlockTerminal -> ConsoleProbeFailure(
+            diagnostic = consoleState.ptyProbeError,
+            onRetry = consoleStore::retryPtyProbe,
+            onFallback = consoleStore::continueWithBlockTerminal,
+            onOpenEnvironment = onOpenEnvironment,
+        )
+        consoleMode && consoleState.ptySupported == true && !consoleState.fallbackToBlockTerminal -> ConsoleScreen(
             store = consoleStore,
             terminalStore = terminalStore,
             onExitConsole = { consoleMode = false },
@@ -80,12 +96,43 @@ internal fun TerminalEntryScreen(
         else -> UserTerminalScreen(
             store = terminalStore,
             onOpenEnvironment = onOpenEnvironment,
-            onOpenConsole = if (consoleState.ptySupported == true) {
+            onOpenConsole = if (consoleState.ptySupported == true && !consoleState.fallbackToBlockTerminal) {
                 { consoleMode = true }
             } else {
                 null
             },
         )
+    }
+}
+
+@Composable
+private fun ConsoleProbeFailure(
+    diagnostic: String?,
+    onRetry: () -> Unit,
+    onFallback: () -> Unit,
+    onOpenEnvironment: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MiuixTheme.colorScheme.surface)
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+    ) {
+        Text(
+            text = stringResource(R.string.terminal_pty_probe_failed),
+            style = MiuixTheme.textStyles.title3,
+            textAlign = TextAlign.Center,
+        )
+        diagnostic?.let {
+            Text(text = it, textAlign = TextAlign.Center)
+        }
+        TextButton(text = stringResource(R.string.terminal_pty_retry), onClick = onRetry)
+        TextButton(text = stringResource(R.string.terminal_pty_use_block), onClick = onFallback)
+        TextButton(text = stringResource(R.string.terminal_pty_open_environment), onClick = onOpenEnvironment)
     }
 }
 

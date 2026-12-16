@@ -18,6 +18,7 @@ import io.github.mangi.eta.agent.terminal.terminalEnvironment
 import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.data.repository.LinuxEnvironmentSettingsRepository
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -25,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,8 +58,10 @@ internal data class ConsoleUiState(
     val linuxEnvironment: TerminalEnvironment = TerminalEnvironment.DEBIAN,
     val connected: Boolean = false,
     val exited: Boolean = false,
-    /** null = 探测中；false 时入口回退到块式终端。 */
     val ptySupported: Boolean? = null,
+    val probingPty: Boolean = false,
+    val ptyProbeError: String? = null,
+    val fallbackToBlockTerminal: Boolean = false,
     val failMessage: String? = null,
     /** 当前会话的画面；每个会话的屏幕缓冲区独立保存。 */
     val frame: ConsoleFrame = ConsoleFrame(),
@@ -71,6 +75,7 @@ internal data class ConsoleUiState(
 internal class ConsoleStore(
     context: Context,
     private val scope: CoroutineScope,
+    private val ptyProbeProvider: () -> Boolean = ::ptySupported,
 ) {
     private companion object {
         const val FLUSH_INTERVAL_MS = 50L
@@ -128,12 +133,42 @@ internal class ConsoleStore(
     private var lastCols = 0
     private var lastRows = 0
 
-    /** 探测 PTY 前提；结果缓存进状态，不支持时入口回退到块式终端。 */
-    fun probePtySupport() {
+    fun probePtySupport(force: Boolean = false) {
         scope.launch {
-            val supported = withContext(Dispatchers.IO) { ptySupported() }
-            _uiState.update { it.copy(ptySupported = supported) }
+            val previous = _uiState.getAndUpdate { state ->
+                if (state.probingPty || (!force && state.ptySupported != null)) {
+                    state
+                } else {
+                    state.copy(probingPty = true, ptyProbeError = null, fallbackToBlockTerminal = false)
+                }
+            }
+            if (previous.probingPty || (!force && previous.ptySupported != null)) return@launch
+
+            try {
+                val supported = withContext(Dispatchers.IO) { ptyProbeProvider() }
+                val error = if (supported) null else appContext.getString(R.string.terminal_pty_unavailable)
+                _uiState.update { it.copy(ptySupported = supported, probingPty = false, ptyProbeError = error) }
+            } catch (cancelled: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        probingPty = false,
+                        ptyProbeError = previous.ptyProbeError,
+                        fallbackToBlockTerminal = previous.fallbackToBlockTerminal,
+                    )
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                _uiState.update {
+                    it.copy(ptySupported = false, probingPty = false, ptyProbeError = error.toString())
+                }
+            }
         }
+    }
+
+    fun retryPtyProbe() = probePtySupport(force = true)
+
+    fun continueWithBlockTerminal() {
+        _uiState.update { it.copy(fallbackToBlockTerminal = true) }
     }
 
     fun refreshLinuxEnvironment() {

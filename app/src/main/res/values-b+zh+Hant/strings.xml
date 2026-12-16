@@ -78,6 +78,12 @@
   <string name="terminal_session_closed">工作階段已退出</string>
   <string name="terminal_reconnect">重新連線</string>
   <string name="terminal_console_mode">控制台模式</string>
+  <string name="terminal_pty_probing">正在偵測控制台 PTY 支援…</string>
+  <string name="terminal_pty_probe_failed">控制台探針失敗</string>
+  <string name="terminal_pty_unavailable">原生 PTY 執行檔（libeta_pty.so）無法使用。</string>
+  <string name="terminal_pty_retry">重新偵測</string>
+  <string name="terminal_pty_use_block">改用區塊式終端機</string>
+  <string name="terminal_pty_open_environment">開啟環境</string>
   <string name="terminal_block_mode">簡潔模式</string>
   <string name="terminal_key_paste">貼上</string>
   <string name="terminal_keyboard_show">顯示鍵盤</string>
